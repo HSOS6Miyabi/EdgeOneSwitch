@@ -70,7 +70,7 @@ pub(super) async fn read(client:&Client,cfg:&Config,creds:&Credentials,origin:&V
             for candidate in &cfg.origins{validate_switch_group(group_by_id(&v,&candidate.target)?,candidate)?;}
             Ok(Observed{target:id.into(),record_type:"ORIGIN_GROUP".into(),request_id:request_id(domain_response)?,metadata:origin.clone()})
         }
-        OriginMode::Direct=>bail!("无效源站模式")
+        OriginMode::Direct|OriginMode::LocalGroup=>bail!("无效源站模式")
     }
 }
 fn weight_payload(group:&Value,cfg:&Config,target:&str)->Result<Value>{
@@ -110,7 +110,7 @@ pub(super) async fn write(client:&Client,cfg:&Config,creds:&Credentials,target:&
             let v=tencent(client,creds,"ModifyAccelerationDomain",group_switch_payload(cfg,target,observed)?).await?;
             request_id(&v)
         }
-        OriginMode::Direct=>bail!("无效源站模式")
+        OriginMode::Direct|OriginMode::LocalGroup=>bail!("无效源站模式")
     }
 }
 pub(super) fn public_group(g:&Value)->Option<Value>{

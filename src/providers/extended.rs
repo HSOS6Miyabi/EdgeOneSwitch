@@ -34,7 +34,7 @@ fn cloudflare_record(config:&Config,record:&Value,trace:String)->Result<Observed
     ensure!(!nonempty(record.pointer("/meta/shadowed_by"))&&record.pointer("/meta/is_glue").and_then(Value::as_bool)!=Some(true),"Cloudflare DNS 记录受委派影响");
     let raw=record.get("content").and_then(Value::as_str).unwrap_or("");
     ensure!(record_matches(typ,raw),"Cloudflare DNS 记录类型或源站格式无效");
-    ensure!(config.origins.iter().all(|o|record_matches(typ,&o.target)),"所有候选源站必须与 Cloudflare 现有 DNS 记录类型一致");
+    ensure!(config.managed_origins().all(|o|record_matches(typ,&o.target)),"所有候选源站必须与 Cloudflare 现有 DNS 记录类型一致");
     Ok(Observed{target:canonical_target(raw),record_type:typ.into(),request_id:trace,metadata:json!({"id":record_id})})
 }
 fn cloudflare_list(config:&Config,value:&Value,trace:String)->Result<Observed>{
@@ -92,9 +92,9 @@ fn huawei_origin(config:&Config,value:&Value,trace:String)->Result<Observed>{
     let raw=source.get("origin_addr").and_then(Value::as_str).unwrap_or("");
     ensure!(matches!(typ,"ipaddr"|"domain")&&valid_target(raw),"华为云 CDN 源站类型不受支持");
     ensure!(if typ=="ipaddr"{raw.parse::<IpAddr>().is_ok_and(|ip|ip.is_ipv4())}else{raw.parse::<IpAddr>().is_err()},"华为云 CDN 源站地址类型不符");
-    ensure!(config.origins.iter().all(|o|!o.target.parse::<IpAddr>().is_ok_and(|ip|ip.is_ipv6())),"华为云 CDN IPv6 源站暂不支持");
+    ensure!(config.managed_origins().all(|o|!o.target.parse::<IpAddr>().is_ok_and(|ip|ip.is_ipv6())),"华为云 CDN IPv6 源站暂不支持");
     let observed=Observed{target:canonical_target(raw),record_type:typ.into(),request_id:trace,metadata:source.clone()};
-    for candidate in &config.origins {huawei_payload(config,&candidate.target,&observed)?;}
+    for candidate in config.managed_origins() {huawei_payload(config,&candidate.target,&observed)?;}
     Ok(observed)
 }
 fn huawei_payload(config:&Config,target:&str,old:&Observed)->Result<Value>{

@@ -1,5 +1,6 @@
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
+use rand::seq::SliceRandom;
 use std::{collections::{HashMap, HashSet}, net::IpAddr};
 use url::Url;
 use uuid::Uuid;
@@ -22,7 +23,11 @@ pub enum Mode { Monitor, Simulation, Automatic }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum OriginMode { #[default] Direct, GroupMembers, GroupSwitch }
+pub enum OriginMode { #[default] Direct, GroupMembers, GroupSwitch, LocalGroup }
+impl OriginMode {
+    pub fn grouped(self)->bool { matches!(self,Self::GroupSwitch|Self::LocalGroup) }
+    pub fn native(self)->bool { matches!(self,Self::GroupMembers|Self::GroupSwitch) }
+}
 pub fn valid_group_id(s:&str)->bool { (s.starts_with("og-")||s.starts_with("origin-")) && cloud_identifier(s,128) }
 fn one()->usize{1}
 
@@ -38,6 +43,7 @@ pub struct Origin {
     #[serde(default)] pub health_url: String,
     #[serde(default)] pub members: Vec<Origin>,
     #[serde(default = "one")] pub min_healthy: usize,
+    #[serde(default,skip_serializing_if="Option::is_none")] pub priority: Option<u32>,
     #[serde(default)] pub connect_mode: ConnectionMode,
     #[serde(default)] pub connect_ip: String,
     #[serde(default)] pub host_header: String,
@@ -214,9 +220,9 @@ impl Config {
         self.zone_id = self.zone_id.trim().to_owned();
         self.record_id = self.record_id.trim().to_owned();
         self.origin_group_id=self.origin_group_id.trim().to_owned();
-        ensure!(self.origin_mode==OriginMode::Direct||self.provider==Provider::Edgeone,"此供应商尚不支持原生源站组模式");
+        ensure!(!self.origin_mode.native()||self.provider==Provider::Edgeone,"此供应商尚不支持原生源站组模式");
         if self.origin_mode==OriginMode::GroupMembers {ensure!(valid_group_id(&self.origin_group_id),"请选择有效的源站组");}else{self.origin_group_id.clear();}
-        if self.origin_mode!=OriginMode::Direct {self.origin_host.clear();}
+        if self.origin_mode.native() {self.origin_host.clear();}
         ensure!(!self.name.is_empty() && self.name.chars().count() <= 100, "请输入站点名称（最多 100 个字符）");
         ensure!(is_domain(&self.domain), "请输入有效的加速域名（国际化域名使用 Punycode）");
         ensure!((5..=3600).contains(&self.interval), "检查间隔应为 5–3600 秒");
@@ -242,7 +248,6 @@ impl Config {
             Provider::Cloudfront => {
                 self.zone_id=self.zone_id.to_ascii_uppercase();
                 ensure!(cloud_identifier(&self.zone_id,64)&&self.zone_id.bytes().all(|b|b.is_ascii_alphanumeric()),"请输入 CloudFront Distribution ID");
-                ensure!(self.origins.iter().all(|o|is_domain(o.target.trim())),"CloudFront 自定义源站必须使用域名");
             }
             Provider::HuaweiCdn => ensure!(self.zone_id.is_empty()||cloud_identifier(&self.zone_id,64),"华为云企业项目 ID 格式无效"),
             Provider::Bunny => {
@@ -264,47 +269,99 @@ impl Config {
         let mut ids = HashSet::new();
         let mut targets = HashSet::new();
         let mut checks = HashSet::new();
-        if self.origin_mode==OriginMode::GroupSwitch {
+        if self.origin_mode.grouped() {
+            let local=self.origin_mode==OriginMode::LocalGroup;
             let mut group_ids=HashSet::new();
             let mut member_count=0usize;
-            for group in &mut self.origins {
+            for (index,group) in self.origins.iter_mut().enumerate() {
                 if group.id.is_empty(){group.id=id();}
                 ensure!(Uuid::parse_str(&group.id).is_ok()&&ids.insert(group.id.clone()),"源站组标识重复或无效");
-                group.name=group.name.trim().into();group.target=group.target.trim().into();
-                ensure!(!group.name.is_empty()&&group.name.chars().count()<=100&&valid_group_id(&group.target)&&group_ids.insert(group.target.clone()),"源站组名称或 ID 无效、重复");
+                group.name=group.name.trim().into();
+                ensure!(!group.name.is_empty()&&group.name.chars().count()<=100,"源站组名称无效");
+                if local {group.target.clear();} else {
+                    group.target=group.target.trim().into();
+                    ensure!(valid_group_id(&group.target)&&group_ids.insert(group.target.clone()),"源站组 ID 无效或重复");
+                }
+                let priority=group.priority.unwrap_or(index as u32+1);
+                ensure!((1..=65535).contains(&priority),"源站组优先级应为 1–65535");
+                group.priority=Some(priority);
                 ensure!((1..=16).contains(&group.members.len())&&(1..=group.members.len()).contains(&group.min_healthy),"每组需要 1–16 个成员，最低健康数不能超过成员数");
                 member_count+=group.members.len();ensure!(member_count<=64,"每个实例最多检查 64 个源站组成员");
                 let mut group_targets=HashSet::new();let mut group_checks=HashSet::new();
                 for member in &mut group.members {
-                    validate_origin(member,&self.domain,&mut ids,&mut group_targets,&mut group_checks)?;
-                    targets.insert(member.target.clone());
+                    if local {
+                        validate_origin(member,&self.domain,&mut ids,&mut targets,&mut checks)?;
+                    } else {
+                        validate_origin(member,&self.domain,&mut ids,&mut group_targets,&mut group_checks)?;
+                        targets.insert(member.target.clone());
+                    }
                 }
                 group.health_url.clear();group.connect_ip.clear();group.host_header.clear();group.body_contains.clear();group.failure_conditions.clear();
             }
+            self.origins.sort_by_key(|g|g.priority.unwrap_or(1));
         }else{for o in &mut self.origins {validate_origin(o,&self.domain,&mut ids,&mut targets,&mut checks)?;}}
         if !self.public_target.is_empty() {ensure!(!targets.contains(&self.public_target),"CDN 检查地址不得与源站地址相同");}
+        if self.provider==Provider::Cloudfront {
+            ensure!(self.managed_origins().all(|o|is_domain(&o.target)),"CloudFront 自定义源站必须使用域名");
+        }
         if matches!(self.provider,Provider::TencentCdn|Provider::HuaweiCdn) {
-            ensure!(self.origins.iter().all(|o| !o.target.parse::<IpAddr>().is_ok_and(|ip|ip.is_ipv6())),"此平台适配器目前仅支持 IPv4 或普通域名源站");
+            ensure!(self.managed_origins().all(|o| !o.target.parse::<IpAddr>().is_ok_and(|ip|ip.is_ipv6())),"此平台适配器目前仅支持 IPv4 或普通域名源站");
         }
         if matches!(self.provider,Provider::Esa|Provider::Cloudflare) {
-            let domains = self.origins.iter().all(|o| is_domain(&o.target));
-            let ips = self.origins.iter().all(|o| o.target.parse::<IpAddr>().is_ok());
+            let domains = self.managed_origins().all(|o| is_domain(&o.target));
+            let ips = self.managed_origins().all(|o| o.target.parse::<IpAddr>().is_ok());
             ensure!(domains || ips, "代理 DNS 源站必须全部为域名或全部为 IP；切换不改变记录类型");
             if self.provider==Provider::Cloudflare && ips {
-                let ipv4=self.origins[0].target.parse::<IpAddr>()?.is_ipv4();
-                ensure!(self.origins.iter().all(|o|o.target.parse::<IpAddr>().is_ok_and(|ip|ip.is_ipv4()==ipv4)),"Cloudflare 源站 IP 必须与现有 A 或 AAAA 记录类型一致");
+                let ipv4=self.managed_origins().next().expect("validated origins").target.parse::<IpAddr>()?.is_ipv4();
+                ensure!(self.managed_origins().all(|o|o.target.parse::<IpAddr>().is_ok_and(|ip|ip.is_ipv4()==ipv4)),"Cloudflare 源站 IP 必须与现有 A 或 AAAA 记录类型一致");
             }
         }
         Ok(())
     }
-    pub fn origin(&self, origin_id: &str) -> Option<&Origin> { self.origins.iter().find(|o| o.id == origin_id) }
+    // Managed origins are the objects that the provider can actually select.
+    pub fn managed_origins(&self)->impl Iterator<Item=&Origin> {
+        let local=self.origin_mode==OriginMode::LocalGroup;
+        self.origins.iter().flat_map(move |o| {
+            let (single,members)=if local {(None,o.members.as_slice())}else{(Some(o),&[][..])};
+            single.into_iter().chain(members.iter())
+        })
+    }
+    pub fn origin(&self, origin_id: &str) -> Option<&Origin> { self.managed_origins().find(|o| o.id == origin_id) }
     pub fn by_target(&self, target: &str) -> Option<&Origin> {
         let target = if self.origin_mode==OriginMode::GroupSwitch {target.to_owned()} else {canonical_target(target)};
-        self.origins.iter().find(|o| o.target == target)
+        self.managed_origins().find(|o| o.target == target)
+    }
+    pub fn group_priority(&self,index:usize)->u32 {
+        self.origins[index].priority.unwrap_or(index as u32+1)
+    }
+    fn group_index(&self,id:&str)->Option<usize>{
+        self.origins.iter().position(|g|g.id==id||self.origin_mode==OriginMode::LocalGroup&&g.members.iter().any(|m|m.id==id))
+    }
+    fn best_group<'a>(&'a self,mut eligible:impl FnMut(&Origin)->bool,rng:&mut impl rand::Rng)->Option<&'a Origin>{
+        let mut best=Vec::new();
+        let mut priority=u32::MAX;
+        for (index,group) in self.origins.iter().enumerate(){
+            let rank=self.group_priority(index);
+            if rank<=priority&&eligible(group){
+                if rank<priority {best.clear();priority=rank;}
+                best.push(group);
+            }
+        }
+        best.choose(rng).copied()
+    }
+    pub fn initial_origin(&self)->Option<&Origin>{
+        if !self.origin_mode.grouped(){return self.origins.first();}
+        let group=self.best_group(|_|true,&mut rand::thread_rng())?;
+        if self.origin_mode==OriginMode::LocalGroup {group.members.first()}else{Some(group)}
+    }
+    pub fn is_primary(&self,active:&str)->bool {
+        if !self.origin_mode.grouped(){return self.origins.first().is_some_and(|o|o.id==active);}
+        self.group_index(active).is_some_and(|i|(0..self.origins.len()).all(|j|self.group_priority(i)<=self.group_priority(j)))
     }
 }
 fn validate_origin(o:&mut Origin,domain:&str,ids:&mut HashSet<String>,targets:&mut HashSet<String>,checks:&mut HashSet<(String,String,String)>)->Result<()> {
             ensure!(o.members.is_empty(),"不支持嵌套源站组");
+            o.priority=None;
             if o.id.is_empty() { o.id = id(); }
             ensure!(Uuid::parse_str(&o.id).is_ok() && ids.insert(o.id.clone()), "源站标识重复或无效");
             o.name = o.name.trim().to_owned();
@@ -365,6 +422,9 @@ impl Health {
         self.last = Some(sample);
         old != self.status
     }
+    pub fn failed(&self,config:&Config,t:i64)->bool {
+        self.status==HealthStatus::Unhealthy&&self.failures>=config.failure_count&&self.last.as_ref().is_some_and(|s|!s.ok&&s.eligible&&t.saturating_sub(s.ts)<=(config.interval*3+config.timeout) as i64)
+    }
     pub fn ready(&self, config: &Config, t: i64, stable: bool) -> bool {
         self.status == HealthStatus::Healthy && self.successes >= config.recovery_count && self.last.as_ref().is_some_and(|l| l.ok && t.saturating_sub(l.ts) <= (config.interval * 3 + config.timeout) as i64) && (!stable || t.saturating_sub(self.good_since) >= config.recovery_seconds as i64)
     }
@@ -397,13 +457,59 @@ impl Runtime {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Decision { Stay, NoHealthy, Wait, Switch(String) }
 
-// The order of origins is the sole traffic preference. Backups never receive traffic while a stable higher-priority origin is selected.
+fn ready_member<'a>(group:&'a Origin,config:&Config,runtime:&Runtime,t:i64,stable:bool)->Option<&'a Origin>{
+    group.members.iter().find(|o|runtime.health.get(&o.id).is_some_and(|h|h.ready(config,t,stable)))
+}
+
+fn decide_grouped(config:&Config,runtime:&Runtime,t:i64,current:&str,rng:&mut impl rand::Rng)->Decision{
+    let Some(index)=config.group_index(current) else{return Decision::Wait;};
+    let group=&config.origins[index];
+    let Some(group_health)=runtime.health.get(&group.id) else{return Decision::Wait;};
+    let local=config.origin_mode==OriginMode::LocalGroup;
+    let Some(active)=runtime.health.get(current) else{return Decision::Wait;};
+    let ready_group=|g:&Origin,stable:bool|{
+        runtime.health.get(&g.id).is_some_and(|h|h.ready(config,t,stable))&&
+            (!local||ready_member(g,config,runtime,t,stable).is_some())
+    };
+    let group_target=|g:&Origin,stable:bool|->Option<String>{
+        if local {ready_member(g,config,runtime,t,stable).map(|m|m.id.clone())}else{Some(g.id.clone())}
+    };
+    if group_health.failed(config,t){
+        if let Some(next)=config.best_group(|g|g.id!=group.id&&ready_group(g,false),rng){
+            if let Some(target)=group_target(next,false){return Decision::Switch(target);}
+        }
+        // A healthy member can still serve traffic if no other group satisfies its threshold.
+        if local&&active.failed(config,t){
+            if let Some(next)=ready_member(group,config,runtime,t,false){return Decision::Switch(next.id.clone());}
+        }
+        return Decision::NoHealthy;
+    }
+    if local&&active.failed(config,t){
+        return ready_member(group,config,runtime,t,false)
+            .map(|m|Decision::Switch(m.id.clone())).unwrap_or(Decision::NoHealthy);
+    }
+    if group_health.status==HealthStatus::Unknown&&config.is_primary(current){return Decision::Wait;}
+    if t.saturating_sub(runtime.last_switch)<config.dwell_seconds as i64{return Decision::Stay;}
+    let priority=config.group_priority(index);
+    if let Some(next)=config.best_group(|g|config.origins.iter().position(|x|x.id==g.id).is_some_and(|i|config.group_priority(i)<priority)&&ready_group(g,true),rng){
+        if let Some(target)=group_target(next,true){return Decision::Switch(target);}
+    }
+    // Equal-priority groups keep the current selection until it fails.
+    if local&&group_health.ready(config,t,false){
+        if let Some(next)=group.members.iter().take_while(|m|m.id!=current).find(|m|runtime.health.get(&m.id).is_some_and(|h|h.ready(config,t,true))){
+            return Decision::Switch(next.id.clone());
+        }
+    }
+    Decision::Stay
+}
+
 pub fn decide(config: &Config, runtime: &Runtime, t: i64) -> Decision {
     if runtime.pending.is_some() { return Decision::Wait; }
     let Some(current) = runtime.active.as_deref() else { return Decision::Wait; };
+    if config.origin_mode.grouped(){return decide_grouped(config,runtime,t,current,&mut rand::thread_rng());}
     let Some(rank) = config.origins.iter().position(|o| o.id == current) else { return Decision::Wait; };
     let Some(active) = runtime.health.get(current) else { return Decision::Wait; };
-    if active.status == HealthStatus::Unhealthy && active.failures >= config.failure_count && active.last.as_ref().is_some_and(|s| !s.ok && s.eligible && t.saturating_sub(s.ts)<=(config.interval*3+config.timeout) as i64) {
+    if active.failed(config,t) {
         return config.origins.iter().filter(|o| o.id != current).find(|o| runtime.health.get(&o.id).is_some_and(|h| h.ready(config, t, false))).map(|o| Decision::Switch(o.id.clone())).unwrap_or(Decision::NoHealthy);
     }
     if active.status == HealthStatus::Unknown && rank == 0 { return Decision::Wait; }
