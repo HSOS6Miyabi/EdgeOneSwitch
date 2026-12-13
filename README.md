@@ -169,4 +169,4 @@ python3 tests/integration.py target/release/originpilot
 
 设置 `TEST_POSTGRES_URL` 可同时运行 PostgreSQL 数据库及服务集成测试。`tests/frontend.py` 使用 Python Playwright 和 Chromium 执行界面测试，`CHROMIUM_PATH` 可指定浏览器路径。
 
-GitHub Actions 在 `main` 分支提交和手动触发时构建 Linux amd64、arm64，运行测试，并上传各架构的可执行文件。独立 Chromium 任务验证八种加速服务、多个网站、复制配置、筛选及移动端界面，并上传 WebUI 截图供检查；全部测试通过后才执行发布。发布任务下载并复用这些构建产物，生成带 SHA-256 校验文件的 GitHub Release 和 Docker Hub 多架构镜像。Pull Request 只执行构建与测试。镜像发布需要仓库 Secret `DOCKER_USERNAME` 和 `DOCKER_PASSWORD`，镜像名称为 `kenvix/originpilot`，包含 `latest`、版本及构建号、提交 SHA 三类标签。
+GitHub Actions 在 `main` 分支提交和手动触发时构建 Linux amd64、arm64，运行测试，并上传各架构的可执行文件。独立 Chromium 任务验证八种加速服务的表单和资源发现交互，并复用构建任务生成的可执行文件，启动真实后端验证初始化、登录、源站组配置、故障切换与恢复、历史报告及 SMTP 测试邮件；同时上传桌面和移动端 WebUI 截图供检查。全部测试通过后才执行发布。发布任务下载并复用这些构建产物，生成带 SHA-256 校验文件的 GitHub Release 和 Docker Hub 多架构镜像。Pull Request 只执行构建与测试。镜像发布需要仓库 Secret `DOCKER_USERNAME` 和 `DOCKER_PASSWORD`，镜像名称为 `kenvix/originpilot`，包含 `latest`、版本及构建号、提交 SHA 三类标签。

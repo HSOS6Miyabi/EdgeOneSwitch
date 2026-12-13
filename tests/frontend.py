@@ -12,7 +12,7 @@ def main():
     base=f'http://127.0.0.1:{server.server_port}';sites=[];events=[];state={'init':False,'auth':False,'environment_database':os.getenv('TEST_ENV_DB')};saved=[];errors=[];smtp={'enabled':False,'host':'','port':587,'security':'starttls','username':'','sender':'','recipients':[],'event_types':['origin_down','public_down'],'window_seconds':60};smtp_test=[];smtp_saved=[]
     def handler(route):
         req=route.request;path=req.url.split('/api',1)[1];method=req.method
-        if path=='/status':res={'initialized':state['init'],'authenticated':state['auth'],'version':'0.5.0','environment_database':state['environment_database']}
+        if path=='/status':res={'initialized':state['init'],'authenticated':state['auth'],'version':'0.5.1','environment_database':state['environment_database']}
         elif path=='/setup':state.update(init=True,auth=True);saved.append(req.post_data_json);res={'ok':True}
         elif path=='/login':state['auth']=True;res={'ok':True}
         elif path=='/logout':state['auth']=False;res={'ok':True}
@@ -132,12 +132,12 @@ def main():
         mail.get_by_role('button',name='保存邮件设置').click();expect(page.locator('#modal')).not_to_be_visible()
         assert smtp_saved[-1]['recipients']==['ops@example.com','admin@example.com'] and smtp_saved[-1]['window_seconds']==90
         assert set(smtp_saved[-1]['event_types'])=={'origin_down','origin_up'}
-        page.get_by_role('button',name='设置',exact=True).click();expect(page.locator('#smtp-form')).to_be_visible();page.locator('#smtp-test').click();expect(page.get_by_text('SMTP 已受理测试邮件')).to_be_visible();assert smtp_test
+        page.get_by_role('button',name='设置',exact=True).click();expect(page.locator('#smtp-form')).to_be_visible();page.locator('#smtp-test').click();expect(page.get_by_text('SMTP 已受理测试邮件')).to_be_visible();expect(page.locator('#smtp-form .error')).to_have_text('');assert smtp_test
         page.locator('#modal').get_by_role('button',name='关闭').click()
         page.get_by_role('button',name='＋ 添加站点').click();form=page.locator('#editor');form.get_by_role('button',name='拉取云端资源').click();expect(page.locator('#discover-scope')).to_be_visible();page.locator('#discover-scope').select_option('zone-demo');form.get_by_role('button',name='读取该站点资源').click()
-        expect(page.locator('#discover-domain')).to_be_visible();page.locator('#discover-domain').select_option('0');form.get_by_role('button',name='使用所选加速实例').click();expect(form.locator('[name=domain]')).to_have_value('group.example.com')
+        expect(page.locator('#discover-domain')).to_be_visible();form.locator('[name=access_id]').fill('changed-fixture-id');expect(page.locator('#discover-domain')).to_have_count(0);form.locator('[name=access_id]').fill('');form.get_by_role('button',name='拉取云端资源').click();expect(page.locator('#discover-scope')).to_be_visible();page.locator('#discover-scope').select_option('zone-demo');form.get_by_role('button',name='读取该站点资源').click();expect(page.locator('#discover-domain')).to_be_visible();page.locator('#discover-domain').select_option('0');form.get_by_role('button',name='使用所选加速实例').click();expect(form.locator('[name=domain]')).to_have_value('group.example.com')
         page.locator('#discover-group').select_option('0');form.get_by_role('button',name='导入组内成员').click();expect(form.locator('[name=origin_mode]')).to_have_value('group_members');expect(form.locator('[name=origin_group_id]')).to_have_value('origin-primary');expect(form.locator('[data-origin="0"] [name=target]')).to_have_value('192.0.2.10')
-        page.locator('#discover-group').select_option('0');form.get_by_role('button',name='加入主备组列表').click();page.locator('#discover-group').select_option('1');form.get_by_role('button',name='加入主备组列表').click();expect(form.locator('[name=origin_mode]')).to_have_value('group_switch')
+        page.locator('#discover-group').select_option('0');form.get_by_role('button',name='加入主备组列表').click();page.locator('#discover-group').select_option('1');form.get_by_role('button',name='加入主备组列表').click();expect(form.locator('[name=origin_mode]')).to_have_value('group_switch');expect(form.locator('[name=origin_host]')).to_have_count(0)
         expect(form.locator('[data-origin="0"] [data-member]')).to_have_count(2);expect(form.locator('[data-origin="1"] [data-member]')).to_have_count(2)
         form.locator('[data-origin="0"] [name=min_healthy]').fill('2');form.locator('[data-origin="0"] [data-member="0"] [name=health_url]').fill('https://group.example.com/health')
         capture_modal(page,'group-discovery.png',page.locator('#modal').evaluate('el=>el.scrollTop'))

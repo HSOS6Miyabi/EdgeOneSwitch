@@ -8,7 +8,7 @@ use url::Url;
 
 pub fn client_builder() -> reqwest::ClientBuilder {
     Client::builder().redirect(Policy::none()).no_proxy().connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(15)).pool_idle_timeout(Duration::from_secs(60)).pool_max_idle_per_host(2).user_agent("OriginPilot/0.1")
+        .timeout(Duration::from_secs(15)).pool_idle_timeout(Duration::from_secs(60)).pool_max_idle_per_host(2).user_agent(concat!("OriginPilot/",env!("CARGO_PKG_VERSION")))
 }
 #[derive(Clone)]
 pub struct Prober {
@@ -146,12 +146,16 @@ fn apply_observation(site: &str,cfg:&Config,rt:&mut Runtime,obs:&providers::Obse
         events.push(Event::new(site,"cloud_observed",format!("读取云端源站：{}",obs.target)).transition(old.as_deref().unwrap_or(""),active.as_deref().unwrap_or(""),&obs.request_id));
     }
 }
+fn cloud_error_key(message:&str)->&str{
+    // Request IDs change on each failed call; compare the diagnostic part.
+    message.split("RequestId:").next().unwrap_or(message).trim()
+}
 async fn sync_cloud(app:&App,site:&str,cfg:&Config,rt:&mut Runtime,creds:&Credentials,events:&mut Vec<Event>)->Option<providers::Observed> {
     rt.last_cloud_attempt=now();
     match verify(app,cfg,creds).await {
         Ok(obs)=>{apply_observation(site,cfg,rt,&obs,events);Some(obs)},
         Err(e)=>{
-            let message=e.to_string(); if rt.cloud_error!=message {events.push(Event::new(site,"cloud_error",message.clone()));}
+            let message=e.to_string(); if cloud_error_key(&rt.cloud_error)!=cloud_error_key(&message) {events.push(Event::new(site,"cloud_error",message.clone()));}
             rt.cloud_error=message;None
         }
     }
@@ -244,5 +248,14 @@ pub async fn run(app:Arc<App>) {
             let id=s.id;inflight.insert(id.clone());launched.insert(id.clone(),now());let app=app.clone();let db=db.clone();
             jobs.spawn(async move{let result=cycle(app,db,id.clone()).await;(id,result)});
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]fn request_ids_do_not_create_duplicate_cloud_alerts(){
+        assert_eq!(cloud_error_key("腾讯云 API 错误：Unauthorized（RequestId: first）"),cloud_error_key("腾讯云 API 错误：Unauthorized（RequestId: second）"));
+        assert_ne!(cloud_error_key("腾讯云 API 错误：Unauthorized（RequestId: first）"),cloud_error_key("腾讯云 API 错误：LimitExceeded（RequestId: first）"));
     }
 }

@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""Run the real embedded frontend against a built OriginPilot binary.
+
+All origin and SMTP services are local fixtures. No production CDN API is called.
+"""
+import http.server
+import json
+import os
+import pathlib
+import socket
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+from playwright.sync_api import sync_playwright, expect
+from notifications import Relay
+
+class Origin(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        expected_host=f"{self.server.expected_domain}:{self.server.server_port}"
+        if self.headers.get("Host")!=expected_host:
+            self.send_error(421)
+            return
+        self.send_response(self.server.code)
+        if self.server.maintenance:
+            self.send_header("X-Maintenance","true")
+        self.end_headers()
+        self.wfile.write(b"healthy" if self.server.code==200 else b"unavailable")
+    def log_message(self,*_):
+        pass
+
+def serve(server):
+    threading.Thread(target=server.serve_forever,daemon=True).start()
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1",0))
+        return sock.getsockname()[1]
+
+def wait(check,seconds=40):
+    end=time.monotonic()+seconds
+    last=None
+    while time.monotonic()<end:
+        try:
+            last=check()
+            if last:return last
+        except (OSError,ValueError):
+            pass
+        time.sleep(.3)
+    raise AssertionError(f"condition not reached: {last!r}")
+
+def run(binary):
+    first=http.server.ThreadingHTTPServer(("127.0.0.1",0),Origin)
+    origins=[first]+[http.server.ThreadingHTTPServer((f"127.0.0.{i}",first.server_port),Origin) for i in (2,3)]
+    relay=socketserver.ThreadingTCPServer(("127.0.0.1",0),Relay)
+    relay.daemon_threads=True
+    relay.messages=[]
+    relay.reject=False
+    for s in origins:
+        s.code=200
+        s.maintenance=False
+        s.expected_domain="origin-live.example.invalid"
+        serve(s)
+    serve(relay)
+    screenshots=os.getenv("SCREENSHOT_DIR")
+    if screenshots:pathlib.Path(screenshots).mkdir(parents=True,exist_ok=True)
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            root=pathlib.Path(d)
+            port=free_port()
+            env=dict(os.environ,ORIGINPILOT_DATA=str(root),ORIGINPILOT_LISTEN=f"127.0.0.1:{port}",ORIGINPILOT_DATABASE_URL=f"sqlite://{root/'monitor.sqlite'}?mode=rwc")
+            env.pop("ORIGINPILOT_ADMIN_PASSWORD",None)
+            env.pop("ORIGINPILOT_SECURE_COOKIE",None)
+            url=f"http://127.0.0.1:{port}"
+            with open(root/"service.log","w+") as log:
+                process=subprocess.Popen([str(pathlib.Path(binary).resolve())],env=env,stdout=log,stderr=log)
+                try:
+                    import urllib.request
+                    def alive():
+                        if process.poll() is not None:
+                            raise RuntimeError("OriginPilot stopped")
+                        with urllib.request.urlopen(url+"/healthz",timeout=2) as r:
+                            return r.read()==b"ok"
+                    wait(alive,30)
+                    with sync_playwright() as p:
+                        exe=os.getenv("CHROMIUM_PATH") or ("/usr/bin/chromium" if pathlib.Path("/usr/bin/chromium").exists() else None)
+                        browser=p.chromium.launch(executable_path=exe,headless=True,args=["--no-sandbox"])
+                        context=browser.new_context(viewport={"width":1440,"height":1000})
+                        page=context.new_page()
+                        page.set_default_timeout(15000)
+                        errors=[]
+                        page.on("pageerror",lambda e:errors.append(str(e)))
+                        assert context.request.get(url+"/api/overview").status==401
+                        page.goto(url)
+                        expect(page.get_by_role("heading",name="初始化服务")).to_be_visible()
+                        expect(page.locator("[name=db_kind]")).to_have_count(0)
+                        page.locator("[name=token]").fill((root/"setup-token").read_text())
+                        page.locator("[name=password]").fill("live-ui-test-password")
+                        page.get_by_role("button",name="初始化并登录").click()
+                        expect(page.get_by_role("heading",name="源站运行总览")).to_be_visible()
+                        assert context.request.put(url+"/api/retention",data={"days":30}).status==403
+                        def api(path):
+                            response=context.request.get(url+"/api"+path)
+                            assert response.ok,(path,response.status,response.text())
+                            return response.json()
+                        assert api("/status")["authenticated"]
+                        # Create a group-mode instance entirely through the real WebUI.
+                        page.get_by_role("button",name="＋ 添加站点").click()
+                        f=page.locator("#editor")
+                        f.locator("input[name=name]").first.fill("Live cluster")
+                        f.locator("[name=website]").fill("Live test website")
+                        f.locator("[name=domain]").fill("live.example.com")
+                        f.locator("[name=zone_id]").fill("zone-live-test")
+                        f.locator("[name=origin_mode]").select_option("group_switch")
+                        expect(f.locator("[name=origin_host]")).to_have_count(0)
+                        f.locator("details.advanced summary").click()
+                        for name,value in {"interval":5,"timeout":2,"failure_count":1,"recovery_count":1,"recovery_seconds":0,"dwell_seconds":0,"retry_seconds":10,"confirm_seconds":30}.items():
+                            f.locator(f"[name={name}]").fill(str(value))
+                        g0=f.locator('[data-origin="0"]')
+                        g1=f.locator('[data-origin="1"]')
+                        g0.locator("input[name=name]").first.fill("Primary cluster")
+                        g0.locator("input[name=target]").first.fill("origin-primary-live")
+                        g1.locator("input[name=name]").first.fill("Backup cluster")
+                        g1.locator("input[name=target]").first.fill("origin-backup-live")
+                        g0.get_by_role("button",name="＋ 添加组内成员").click()
+                        g0.locator("[name=min_healthy]").fill("2")
+                        health_url=f"http://origin-live.example.invalid:{first.server_port}/health"
+                        for group,index,ip in [(g0,0,"127.0.0.1"),(g0,1,"127.0.0.2"),(g1,0,"127.0.0.3")]:
+                            m=group.locator(f'[data-member="{index}"]')
+                            m.locator("[name=target]").fill(ip)
+                            m.locator("[name=health_url]").fill(health_url)
+                        m=g0.locator('[data-member="0"]')
+                        m.locator('[data-condition="0"] [data-field=kind]').select_option("http_status_or_transport")
+                        m.get_by_role("button",name="＋ 添加 AND 条件").click()
+                        m.locator('[data-condition="1"] [data-field=kind]').select_option("header_not_equals_or_no_response")
+                        m.locator('[data-condition="1"] [data-field=name]').fill("X-Maintenance")
+                        m.locator('[data-condition="1"] [data-field=value]').fill("true")
+                        if screenshots:page.locator("#modal").screenshot(path=str(pathlib.Path(screenshots)/"live-group-editor.png"))
+                        f.get_by_role("button",name="保存配置").click()
+                        expect(page.locator("#modal")).not_to_be_visible()
+                        expect(page.get_by_role("heading",name="Live cluster",exact=True)).to_be_visible()
+                        def site():
+                            return next(s for s in api("/overview")["sites"] if s["config"]["name"]=="Live cluster")
+                        saved=site()
+                        assert saved["config"]["origin_mode"]=="group_switch"
+                        assert saved["config"]["origins"][0]["min_healthy"]==2
+                        assert len(saved["config"]["origins"][0]["members"])==2
+                        assert "access_id" not in saved["config"] and "secret_key" not in saved["config"]
+                        sid=saved["id"]
+                        primary,backup=[g["id"] for g in saved["config"]["origins"]]
+                        member_ids=[m["id"] for g in saved["config"]["origins"] for m in g["members"]]
+                        def runtime():return site()["runtime"]
+                        wait(lambda:runtime()["active"]==primary and runtime()["health"].get(primary,{}).get("status")=="healthy")
+                        # A protected maintenance response may not trigger group failover.
+                        first.code=503;first.maintenance=True
+                        wait(lambda:runtime()["health"].get(primary,{}).get("status")=="suppressed")
+                        assert runtime()["active"]==primary
+                        first.maintenance=False
+                        wait(lambda:runtime()["active"]==backup)
+                        first.code=200
+                        wait(lambda:runtime()["active"]==primary and runtime()["health"][primary]["status"]=="healthy")
+                        assert set(member_ids+[primary,backup]).issubset(runtime()["health"])
+                        rep=api(f"/sites/{sid}/report?hours=1")
+                        assert set(member_ids+[primary,backup]).issubset({b["origin_id"] for b in rep["buckets"]})
+                        assert sum(e["kind"]=="switch_simulated" for e in rep["events"])==2
+                        page.get_by_role("button",name="监控报告").click()
+                        expect(page.get_by_role("heading",name="可用性时间轴")).to_be_visible()
+                        expect(page.locator(".heat-label").filter(has_text="Primary cluster").first).to_be_visible()
+                        if screenshots:page.screenshot(path=str(pathlib.Path(screenshots)/"live-group-report.png"),full_page=True)
+                        page.set_viewport_size({"width":390,"height":844})
+                        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
+                        if screenshots:page.screenshot(path=str(pathlib.Path(screenshots)/"live-group-report-mobile.png"),full_page=True)
+                        page.get_by_role("button",name="← 总览").click()
+                        page.set_viewport_size({"width":1440,"height":1000})
+                        page.get_by_role("button",name="设置",exact=True).click()
+                        mail=page.locator("#smtp-form")
+                        expect(mail).to_be_visible()
+                        mail.locator("[name=host]").fill("127.0.0.1")
+                        mail.locator("[name=security]").select_option("plain")
+                        mail.locator("[name=port]").fill(str(relay.server_address[1]))
+                        mail.locator("[name=sender]").fill("originpilot@example.com")
+                        mail.locator("[name=recipients]").fill("ops@example.com")
+                        mail.locator("[name=window_seconds]").fill("30")
+                        for cb in mail.locator("[name=event_types]").all():cb.uncheck()
+                        mail.locator("[name=event_types][value=public_down]").check()
+                        mail.get_by_role("button",name="保存邮件设置").click()
+                        expect(page.locator("#modal")).not_to_be_visible()
+                        cfg=api("/notifications")
+                        assert cfg["config"]["recipients"]==["ops@example.com"]
+                        assert cfg["config"]["event_types"]==["public_down"]
+                        assert cfg["config"]["window_seconds"]==30
+                        assert "password" not in cfg["config"] and "secret" not in cfg
+                        page.get_by_role("button",name="设置",exact=True).click()
+                        expect(mail.locator("[name=recipients]")).to_have_value("ops@example.com")
+                        page.locator("#smtp-test").click()
+                        expect(page.locator("#smtp-result")).to_have_text("SMTP 已受理测试邮件",timeout=35000)
+                        expect(mail.locator(".error")).to_have_text("")
+                        assert len(relay.messages)==1
+                        if screenshots:page.locator("#modal").screenshot(path=str(pathlib.Path(screenshots)/"live-smtp.png"))
+                        page.locator("#modal").get_by_role("button",name="关闭").click()
+                        page.get_by_role("button",name="退出",exact=True).click()
+                        expect(page.get_by_role("heading",name="管理员登录")).to_be_visible()
+                        assert not errors,errors
+                        browser.close()
+                    print("Live Chromium: embedded HTML/CSP, initialization, authenticated API, native group form and health decisions, reports, SMTP settings and delivery passed",flush=True)
+                except BaseException:
+                    log.seek(0)
+                    print(log.read(),file=sys.stderr)
+                    raise
+                finally:
+                    process.terminate()
+                    try:process.wait(timeout=15)
+                    except subprocess.TimeoutExpired:process.kill();process.wait()
+    finally:
+        for s in [*origins,relay]:s.shutdown();s.server_close()
+
+if __name__=="__main__":
+    run(sys.argv[1])

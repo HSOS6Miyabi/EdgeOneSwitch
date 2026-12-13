@@ -68,6 +68,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   ui:
+    needs: build
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -76,6 +77,10 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: tests/requirements-ui.txt
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-amd64
+          path: ui-bin
       - name: Install browser test dependencies
         run: |
           python -m pip install -r tests/requirements-ui.txt
@@ -86,6 +91,8 @@ jobs:
           mkdir -p ui-screens
           SCREENSHOT_DIR=ui-screens SCREENSHOT_PATH=ui-screens/report-desktop.png python tests/frontend.py
           TEST_ENV_DB=postgresql python tests/frontend.py
+          chmod +x ui-bin/originpilot
+          SCREENSHOT_DIR=ui-screens python tests/live_frontend.py ui-bin/originpilot
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -216,6 +216,7 @@ impl Config {
         self.origin_group_id=self.origin_group_id.trim().to_owned();
         ensure!(self.origin_mode==OriginMode::Direct||self.provider==Provider::Edgeone,"此供应商尚不支持原生源站组模式");
         if self.origin_mode==OriginMode::GroupMembers {ensure!(valid_group_id(&self.origin_group_id),"请选择有效的源站组");}else{self.origin_group_id.clear();}
+        if self.origin_mode!=OriginMode::Direct {self.origin_host.clear();}
         ensure!(!self.name.is_empty() && self.name.chars().count() <= 100, "请输入站点名称（最多 100 个字符）");
         ensure!(is_domain(&self.domain), "请输入有效的加速域名（国际化域名使用 Punycode）");
         ensure!((5..=3600).contains(&self.interval), "检查间隔应为 5–3600 秒");
@@ -229,7 +230,8 @@ impl Config {
         match self.provider {
             Provider::Edgeone => ensure!(self.zone_id.starts_with("zone-") && self.zone_id.len() <= 100 && self.zone_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'), "请输入 EO ZoneId"),
             Provider::Esa => {
-                ensure!(self.record_id.parse::<i64>().is_ok_and(|n| n > 0), "请输入 ESA RecordId（正整数）");
+                let record=self.record_id.parse::<i64>().ok().filter(|n|*n>0).ok_or_else(||anyhow::anyhow!("请输入 ESA RecordId（正整数）"))?;
+                self.record_id=record.to_string();
                 ensure!(matches!(self.region.as_str(), "cn-hangzhou" | "ap-southeast-1"), "ESA 区域无效");
             }
             Provider::TencentCdn | Provider::AlibabaCdn => {}
@@ -255,6 +257,7 @@ impl Config {
         if !self.public_target.is_empty() {
             ensure!(!self.public_url.is_empty(),"指定 CDN 检查地址时必须填写公网监视 URL");
             let url=Url::parse(&self.public_url)?;
+            ensure!(url_host(&url)?.parse::<IpAddr>().is_err(),"指定 CDN 接入地址时，公网监视 URL 必须使用域名以保留 Host 和 TLS SNI");
             ensure!(valid_target(&self.public_target) && canonical_target(&url_host(&url)?)!=self.public_target,"CDN 检查地址须为与检查 URL 主机不同的 IP 或 CNAME");
             if let Ok(ip)=self.public_target.parse::<IpAddr>() { ensure!(allowed_probe_ip(ip),"CDN 检查地址无效"); }
         }
