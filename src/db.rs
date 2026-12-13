@@ -54,7 +54,7 @@ pub fn database_kind(url:&str)->Result<&'static str> {
     else if url.starts_with("postgres://") || url.starts_with("postgresql://") { Ok("postgresql") }
     else { Err(anyhow!("数据库连接地址必须使用 sqlite:、postgres: 或 postgresql:")) }
 }
-const SCHEMA_VERSION:i64=4;
+const SCHEMA_VERSION:i64=5;
 async fn migrate(pool:&AnyPool,kind:&str)->Result<()> {
     let mut tx=pool.begin().await?;
     if kind=="postgresql" {
@@ -64,7 +64,7 @@ async fn migrate(pool:&AnyPool,kind:&str)->Result<()> {
     sqlx::query("INSERT INTO op_schema_version(id,version) VALUES(1,0) ON CONFLICT(id) DO NOTHING").execute(&mut *tx).await?;
     let version:i64=sqlx::query_scalar("SELECT version FROM op_schema_version WHERE id=1").fetch_one(&mut *tx).await?;
     ensure!((0..=SCHEMA_VERSION).contains(&version),"数据库结构版本高于当前程序支持的版本");
-    for (number,source) in [(1,include_str!("schema.sql")),(2,include_str!("migrations/002_report_index.sql")),(3,include_str!("migrations/003_notifications.sql")),(4,include_str!("migrations/004_public_metrics_index.sql"))] {
+    for (number,source) in [(1,include_str!("schema.sql")),(2,include_str!("migrations/002_report_index.sql")),(3,include_str!("migrations/003_notifications.sql")),(4,include_str!("migrations/004_public_metrics_index.sql")),(5,include_str!("migrations/005_public_metrics_covering_index.sql"))] {
         if version<number {
             // Each migration consists of standalone DDL/DML statements.
             for statement in source.split(';').map(str::trim).filter(|s|!s.is_empty()) {
