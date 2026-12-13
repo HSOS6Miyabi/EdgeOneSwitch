@@ -46,7 +46,7 @@ function setError(form,e){form.querySelector(':scope > .error').textContent=e?.m
 function clearSession(){sessionEpoch++;sessionActive=false;reportGeneration++;data={sites:[],metrics:[],events:[]};current=null;renderedReportId=null;searchText='';providerFilter='';editing=null;if(modal.open)modal.close();modal.innerHTML='';}
 async function start(){const s=await api('/status');if(!s.initialized||!s.authenticated){clearSession();renderAuth(!s.initialized,s.environment_database,s.registration_enabled);return;}sessionActive=true;await refresh();}
 function renderAuth(setup,environmentDatabase,registrationEnabled=false,register=false){clearTimeout(toast.timer);$('#toast').classList.remove('visible');app.innerHTML=`<main class="panel auth">${brand()}<h1>${setup?'初始化服务':register?'注册用户':'用户登录'}</h1><p class="muted">${setup?(environmentDatabase?'数据库已由环境变量配置，请设置管理员密码。初始化令牌位于服务启动日志。':'选择数据库，设置管理员密码。初始化令牌位于服务启动日志。'):'登录后管理源站、切换策略与监控报告。'}</p><form id="auth-form">${setup?input('初始化令牌','token','','password','required autocomplete="off"'):''}${setup?'':input('用户名','username',register?'':'admin','text','required minlength="3" maxlength="32" autocomplete="username"')}${input(setup?'管理员密码':'密码','password','','password',`required maxlength="256" ${setup||register?'minlength="12" autocomplete="new-password"':'autocomplete="current-password"'}`)}${setup&&!environmentDatabase?select('数据库','db_kind',{sqlite:'SQLite · 内置数据库',postgresql:'PostgreSQL · 外部数据库'},'sqlite')+'<div id="pg" hidden>'+input('PostgreSQL 连接地址','db_url','','password','placeholder="postgresql://user:password@host:5432/database"')+'</div>':''}<button class="primary" type="submit">${setup?'初始化并登录':register?'注册并登录':'登录'}</button><div class="error"></div></form>${!setup&&registrationEnabled?`<button id="auth-toggle" type="button">${register?'返回登录':'注册新账户'}</button>`:''}</main>`;let f=$('#auth-form');const toggle=$('#auth-toggle');if(toggle)toggle.onclick=()=>renderAuth(false,environmentDatabase,registrationEnabled,!register);if(setup&&!environmentDatabase)f.db_kind.onchange=()=>{$('#pg').hidden=f.db_kind.value!=='postgresql'};f.onsubmit=async e=>{e.preventDefault();const b=f.querySelector('button');b.disabled=true;if(toggle)toggle.disabled=true;try{await api(setup?'/setup':register?'/register':'/login','POST',Object.fromEntries(new FormData(f)));sessionEpoch++;sessionActive=true;await refresh()}catch(e){setError(f,e)}finally{b.disabled=false;if(toggle)toggle.disabled=false}};}
-function shell(content){app.innerHTML=`<header>${brand()}<div class="row"><span class="tag">${esc(data.database||'')}</span>${data.is_admin!==false?'<button data-action="settings">设置</button>':''}<button data-action="account">${data.is_admin!==false?'用户管理':'账户设置'}</button><button data-action="logout">退出</button></div></header><main>${content}</main>`;}
+function shell(content){app.innerHTML=`<header>${brand()}<div class="row"><span class="tag" title="当前用户">${esc(data.username||'admin')}</span><span class="tag">${esc(data.database||'')}</span>${data.is_admin!==false?'<button data-action="settings">设置</button>':''}<button data-action="account">${data.is_admin!==false?'用户管理':'账户设置'}</button><button data-action="logout">退出</button></div></header><main>${content}</main>`;}
 function reportOrigins(c){return c.origins.flatMap(o=>[o,...(o.members||[]).map(m=>({...m,name:o.name+' / '+m.name}))])}
 function originName(s,id){return s?reportOrigins(s.config).find(o=>o.id===id)?.name||id||'—':id||'—'}
 function eventTable(events,all=false){return events.length?`<div class="table events-table"><table><thead><tr><th>时间</th>${all?'<th>站点</th>':''}<th>事件</th><th>说明</th><th>源站变更</th></tr></thead><tbody>${events.map(e=>{const s=data.sites.find(s=>s.id===e.site_id);return `<tr><td>${date(e.ts)}</td>${all?`<td>${esc(s?.config.name||e.site_id)}</td>`:''}<td>${esc(eventNames[e.kind]||e.kind)}</td><td class="wrap">${esc(e.message)}${e.request_id?`<br><small>RequestId: ${esc(e.request_id)}</small>`:''}</td><td>${e.to_origin?`${esc(originName(s,e.from_origin))} → ${esc(originName(s,e.to_origin))}`:'—'}</td></tr>`}).join('')}</tbody></table></div>`:'<div class="empty">暂无事件</div>'}
@@ -273,19 +273,106 @@ function syncEditor(){
     }
 }
 
-async function accountSettings(){
-    const admin=data.is_admin!==false,epoch=sessionEpoch;
-    const info=admin?await api('/accounts'):null;
-    if(epoch!==sessionEpoch||!sessionActive)return;
-    const users=info?(info.users||info.accounts||[]):[];
-    modal.innerHTML='<div class="dialog-head"><h2>'+ (admin?'用户管理':'账户设置')+'</h2><button data-action="close">关闭</button></div><p>当前用户：'+esc(data.username||'admin')+'</p>'+
-        (admin?'<form id="registration-form"><h3>公开注册</h3><label><input type="checkbox" name="enabled" '+(info.registration_enabled?'checked':'')+'> 允许用户自行注册</label><button type="submit">保存注册设置</button><div class="error"></div></form><hr><h3>用户列表</h3><ul>'+users.map(u=>'<li>'+esc(typeof u==='string'?u:u.username)+'</li>').join('')+'</ul><form id="create-account"><h3>创建用户</h3>'+input('用户名','username','','text','required minlength="3" maxlength="32" autocomplete="off"')+input('初始密码','password','','password','required minlength="12" maxlength="256" autocomplete="new-password"')+'<button type="submit">创建用户</button><div class="error"></div></form><hr>':'')+
-        '<form id="change-password"><h3>修改密码</h3>'+input('当前密码','current_password','','password','required autocomplete="current-password"')+input('新密码','new_password','','password','required minlength="12" maxlength="256" autocomplete="new-password"')+'<button type="submit">修改密码并重新登录</button><div class="error"></div></form>';
+async function accountSettings(initialQuery=''){
+    const admin=data.is_admin!==false,epoch=sessionEpoch,title=admin?'用户管理':'账户设置';
+    modal.innerHTML=`<div class="dialog-head"><h2>${title}</h2><button data-action="close">关闭</button></div><div id="account-loading" class="empty" role="status">正在读取账户信息…</div>`;
     if(!modal.open)modal.showModal();
-    const bind=(id,action)=>{const f=$(id);if(!f)return;f.onsubmit=async e=>{e.preventDefault();const b=f.querySelector('button[type=submit]');b.disabled=true;try{await action(f)}catch(err){setError(f,err)}finally{b.disabled=false}}};
-    bind('#registration-form',async f=>{await api('/registration','PUT',{enabled:f.elements.enabled.checked});toast('注册设置已保存')});
-    bind('#create-account',async f=>{await api('/accounts','POST',Object.fromEntries(new FormData(f)));await accountSettings();toast('用户已创建')});
-    bind('#change-password',async f=>{await api('/password','PUT',Object.fromEntries(new FormData(f)));clearSession();await start()});
+    const loading=$('#account-loading');
+    let info;
+    try{info=admin?await api('/accounts'):null}catch(err){if(loading.isConnected)loading.textContent=err.message;return;}
+    if(epoch!==sessionEpoch||!sessionActive||!modal.open||!loading.isConnected)return;
+    const users=info?.accounts||[],ordinary=users.filter(u=>u.role!=='admin');
+    modal.innerHTML=`<div class="dialog-head"><h2>${title}</h2><button data-action="close">关闭</button></div>
+    <div id="account-content" class="account-content">
+        <p class="account-current">当前账户：<strong>${esc(data.username||'admin')}</strong> · ${admin?'管理员':'普通用户'}</p>
+        ${admin?`<div class="grid account-stats">${stat('普通用户',ordinary.length+'/'+info.max_users,'账户数量')}${stat('已启用',ordinary.filter(u=>u.enabled).length,'可登录和运行监控')}${stat('已禁用',ordinary.filter(u=>!u.enabled).length,'已暂停监控')}</div>
+        <form id="registration-form" class="origin-editor">
+            <div class="row between"><h3>公开注册</h3>${statusTag(info.registration_enabled?'已开启':'已关闭',info.registration_enabled?'good':'neutral')}</div>
+            <label class="checkline"><input type="checkbox" name="enabled" ${info.registration_enabled?'checked':''}> 允许用户自行注册</label>
+            <p class="hint">关闭公开注册后，管理员仍可创建账户，现有用户仍可登录。</p>
+            <div class="error" role="alert"></div><div class="row"><button type="submit" class="primary">保存注册设置</button></div>
+        </form>
+        <form id="create-account" class="origin-editor"><h3>创建用户</h3>
+            <div class="fields">${input('用户名','username','','text','required minlength="3" maxlength="32" autocomplete="off"')}${input('初始密码','password','','password','required minlength="12" maxlength="256" autocomplete="new-password"')}</div>
+            <p class="hint">用户名使用 3–32 个字母、数字、下划线或连字符；密码须为 12–256 字节。</p>
+            <div class="error" role="alert"></div><div class="row"><button type="submit" class="primary">创建用户</button></div>
+        </form>
+        <section class="origin-editor account-list-panel"><div class="row between"><h3>用户列表</h3><label class="account-search">搜索用户<input id="account-search" type="search" value="${esc(initialQuery)}" placeholder="按用户名搜索" autocomplete="off"></label></div>
+            <div id="account-list" class="account-list"></div>
+            <p id="account-action-error" class="error" role="alert"></p>
+            <form id="reset-account" class="origin-editor" hidden>
+                <h3>重置 <span id="reset-username"></span> 的密码</h3>
+                ${input('新密码','new_password','','password','required minlength="12" maxlength="256" autocomplete="new-password"')}
+                <p class="hint">重置后，该用户的现有登录会话将失效。</p>
+                <div class="error" role="alert"></div><div class="row"><button type="submit" class="primary">确认重置</button><button type="button" id="cancel-reset">取消</button></div>
+            </form>
+        </section>`:''}
+        <form id="change-password" class="origin-editor"><h3>修改自己的密码</h3>
+            <div class="fields">${input('当前密码','current_password','','password','required autocomplete="current-password"')}${input('新密码','new_password','','password','required minlength="12" maxlength="256" autocomplete="new-password"')}</div>
+            <p class="hint">修改密码后，需要使用新密码重新登录。</p>
+            <div class="error" role="alert"></div><div class="row"><button type="submit" class="primary">修改密码并重新登录</button></div>
+        </form>
+    </div>`;
+    const view=$('#account-content'),mounted=()=>view.isConnected&&modal.open&&epoch===sessionEpoch;
+    let running=false,selected=null;
+    const run=async(action,onError)=>{
+        if(running||!mounted())return;
+        running=true;
+        const controls=[...view.querySelectorAll('button,input')].map(el=>[el,el.disabled]);
+        for(const [el] of controls)el.disabled=true;
+        try{await action()}catch(err){if(mounted())onError(err)}
+        finally{for(const [el,disabled] of controls)if(el.isConnected)el.disabled=disabled;running=false;}
+    };
+    const bind=(id,action)=>{
+        const form=$(id);if(!form)return;
+        form.onsubmit=e=>{
+            e.preventDefault();
+            const payload=Object.fromEntries(new FormData(form));
+            if(form.elements.enabled)payload.enabled=form.elements.enabled.checked;
+            setError(form,'');
+            void run(()=>action(payload),err=>setError(form,err));
+        };
+    };
+    const query=()=>$('#account-search')?.value||'';
+    const reload=async message=>{if(mounted()){const q=query();await accountSettings(q);if(epoch===sessionEpoch)toast(message)}};
+    bind('#registration-form',async payload=>{await api('/registration','PUT',payload);await reload('注册设置已保存')});
+    bind('#create-account',async payload=>{await api('/accounts','POST',payload);if(mounted()){await accountSettings();if(epoch===sessionEpoch)toast('用户已创建')}});
+    bind('#change-password',async payload=>{await api('/password','PUT',payload);if(epoch===sessionEpoch){clearSession();await start()}});
+    if(!admin)return;
+    const list=$('#account-list'),search=$('#account-search'),reset=$('#reset-account'),feedback=$('#account-action-error');
+    function renderUsers(){
+        const q=search.value.trim().toLowerCase();
+        const matched=users.filter(u=>u.username.toLowerCase().includes(q));
+        list.innerHTML=matched.length?matched.map(u=>`<article class="account-row" data-username="${esc(u.username)}">
+            <div class="account-identity"><strong>${esc(u.username)}</strong><small>${u.role==='admin'?'管理员':'普通用户'}</small></div>
+            <div class="account-meta">${statusTag(u.enabled?'已启用':'已禁用',u.enabled?'good':'warn')}<span class="muted">${Number(u.site_count)||0} 个站点</span></div>
+            <div class="account-actions">${u.role==='admin'?'<span class="hint">受保护账户</span>':`<button type="button" data-account-action="toggle">${u.enabled?'禁用':'启用'}</button><button type="button" data-account-action="reset">重置密码</button><button type="button" class="danger" data-account-action="delete">删除用户</button>`}</div>
+        </article>`).join(''):'<div class="empty">没有符合条件的用户。</div>';
+    }
+    search.oninput=renderUsers;renderUsers();
+    $('#cancel-reset').onclick=()=>{reset.hidden=true;selected=null;reset.reset();setError(reset,'')};
+    list.onclick=e=>{
+        const b=e.target.closest('[data-account-action]');if(!b||b.disabled||running)return;
+        const u=users.find(u=>u.username===b.closest('[data-username]')?.dataset.username);if(!u||u.role==='admin')return;
+        const path='/accounts/'+encodeURIComponent(u.username),action=b.dataset.accountAction;
+        feedback.textContent='';
+        if(action==='reset'){
+            selected=u.username;reset.reset();setError(reset,'');$('#reset-username').textContent=u.username;reset.hidden=false;reset.elements.new_password.focus();reset.scrollIntoView({block:'nearest'});return;
+        }
+        if(action==='toggle'){
+            if(u.enabled&&!confirm('确认禁用 '+u.username+'？该用户将退出登录，后台监控将暂停。'))return;
+            void run(async()=>{await api(path,'PUT',{enabled:!u.enabled});await reload(u.enabled?'用户已禁用':'用户已启用')},err=>{feedback.textContent=err.message});
+        }
+        if(action==='delete'){
+            if(!confirm('确认永久删除 '+u.username+' 及其 '+(Number(u.site_count)||0)+' 个站点、凭据和监控历史？此操作无法撤销，不会修改云端配置。'))return;
+            void run(async()=>{await api(path,'DELETE');await reload('用户已删除')},err=>{feedback.textContent=err.message});
+        }
+    };
+    bind('#reset-account',async payload=>{
+        if(!selected)return;
+        await api('/accounts/'+encodeURIComponent(selected)+'/password','PUT',payload);
+        await reload('用户密码已重置');
+    });
 }
 async function settings(){
     modal.innerHTML='<div class="dialog-head"><h2>系统设置</h2><button data-action="close">关闭</button></div><div class="empty">正在读取设置…</div>';modal.showModal();
