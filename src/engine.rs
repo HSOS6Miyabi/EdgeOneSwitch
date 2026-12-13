@@ -317,12 +317,24 @@ impl Cycles {
 pub async fn run(app:Arc<App>) {
     let mut ticks=tokio::time::interval(Duration::from_secs(1));ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut cycles=Cycles::default();
-    let mut last_prune=0;
+    let mut last_prune:Option<std::time::Instant>=None;
+    let mut maintenance=tokio::task::JoinSet::new();
     loop {
         ticks.tick().await;
         cycles.finish();
+        if let Some(result)=maintenance.try_join_next() {
+            match result {
+                Ok(Ok(()))=>{},
+                Ok(Err(e))=>tracing::warn!(error=%e,"database maintenance failed"),
+                Err(e)=>tracing::warn!(error=%e,"database maintenance task failed"),
+            }
+        }
         let Some(db)=app.db.read().await.clone() else{continue};
-        if now()-last_prune>=3600 {last_prune=now();let db=db.clone();tokio::spawn(async move{if let Err(e)=db.prune().await{tracing::warn!(error=%e,"history cleanup failed");}});}
+        if maintenance.is_empty() && last_prune.map_or(true,|t|t.elapsed()>=Duration::from_secs(3600)) {
+            last_prune=Some(std::time::Instant::now());
+            let db=db.clone();
+            maintenance.spawn(async move{db.prune().await});
+        }
         if cycles.inflight.len()>=16 {continue;}
         let sites=match db.schedules().await{Ok(v)=>v,Err(e)=>{tracing::warn!(error=%e,"cannot read sites");continue;}};
         let ids:HashSet<_>=sites.iter().map(|s|s.id.as_str()).collect();

@@ -61,6 +61,18 @@ async fn db_contract(kind:&str,url:&str){
     let schedule=db.schedules().await.unwrap().into_iter().find(|row|row.id==s.id).unwrap();
     assert!(!schedule.pending);
     assert_eq!(schedule.last_cycle,t+2);
+    let old=now()-(db.retention().await.unwrap()+1)*86400;
+    let expired_samples:Vec<_>=(0..1300).map(|i|("expired".into(),sample(old+i,true,false))).collect();
+    let expired_events:Vec<_>=(0..1300).map(|i| {
+        let mut event=Event::new(&s.id,"test","expired");
+        event.ts=old+i;
+        event
+    }).collect();
+    db.commit(&s.id,&s.runtime,&expired_samples,&expired_events).await.unwrap();
+    db.prune().await.unwrap();
+    let checks:i64=sqlx::query_scalar("SELECT COUNT(*) FROM op_checks WHERE site_id=$1").bind(&s.id).fetch_one(&db.pool).await.unwrap();
+    let events:i64=sqlx::query_scalar("SELECT COUNT(*) FROM op_events WHERE site_id=$1").bind(&s.id).fetch_one(&db.pool).await.unwrap();
+    assert_eq!((checks,events),(104,102));
     db.delete(&s.id).await.unwrap();
     assert!(db.get(&s.id).await.unwrap().is_none());
     assert!(worker.schedules().await.unwrap().iter().all(|r|r.id!=s.id));
@@ -240,4 +252,58 @@ fn legacy_group_priorities_follow_original_order(){
     loaded.validate(&Credentials::default()).unwrap();
     assert_eq!(loaded.origins.iter().map(|g|g.priority.unwrap()).collect::<Vec<_>>(),vec![1,2,3]);
     assert_eq!(loaded.origins.iter().map(|g|g.id.clone()).collect::<Vec<_>>(),old);
+}
+
+#[tokio::test]
+async fn sqlite_space_reclamation() {
+    sqlx::any::install_default_drivers();
+    for legacy in [false,true] {
+        let dir=std::env::temp_dir().join(format!("originpilot-vacuum-{}",id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path=dir.join("database.sqlite");
+        let url=format!("sqlite://{}?mode=rwc",path.display());
+        let mut db=Db::connect("sqlite",&url).await.unwrap();
+        let mode:i64=sqlx::query_scalar("PRAGMA auto_vacuum").fetch_one(&db.pool).await.unwrap();
+        assert_eq!(mode,2);
+        if legacy {
+            let mut conn=db.pool.acquire().await.unwrap();
+            sqlx::query("PRAGMA auto_vacuum=NONE").execute(&mut *conn).await.unwrap();
+            sqlx::query("VACUUM").execute(&mut *conn).await.unwrap();
+            drop(conn);
+            db.pool.close().await;
+            db=Db::connect("sqlite",&url).await.unwrap();
+            let mode:i64=sqlx::query_scalar("PRAGMA auto_vacuum").fetch_one(&db.pool).await.unwrap();
+            assert_eq!(mode,0);
+        }
+        let mut c=config();
+        c.zone_id=format!("zone-{}",id());
+        let s=Site{id:id(),config:c,runtime:Runtime::default(),has_credentials:false};
+        db.create(&s,"").await.unwrap();
+        let old=now()-31*86400;
+        let mut rows:Vec<_>=(0..1300).map(|i| {
+            let mut value=sample(old+i,true,false);
+            value.detail="x".repeat(4096);
+            ("expired".into(),value)
+        }).collect();
+        rows.push(("@public".into(),sample(now(),true,false)));
+        let mut expired=Event::new(&s.id,"test","expired");
+        expired.ts=old;
+        db.commit(&s.id,&s.runtime,&rows,&[expired,Event::new(&s.id,"test","current")]).await.unwrap();
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)").fetch_one(&db.pool).await.unwrap();
+        let before=std::fs::metadata(&path).unwrap().len();
+        db.prune().await.unwrap();
+        let after=std::fs::metadata(&path).unwrap().len();
+        assert!(after<before/2,"SQLite file size: {before} -> {after}");
+        let mode:i64=sqlx::query_scalar("PRAGMA auto_vacuum").fetch_one(&db.pool).await.unwrap();
+        let free:i64=sqlx::query_scalar("PRAGMA freelist_count").fetch_one(&db.pool).await.unwrap();
+        assert_eq!((mode,free),(2,0));
+        let report=db.report(&s.id,1).await.unwrap();
+        assert_eq!(report.buckets.iter().map(|b|b.total).sum::<i64>(),1);
+        assert_eq!(db.events(Some(&s.id),0,10).await.unwrap().len(),1);
+        let integrity:String=sqlx::query_scalar("PRAGMA integrity_check").fetch_one(&db.pool).await.unwrap();
+        assert_eq!(integrity,"ok");
+        assert!(sqlx::query("PRAGMA foreign_key_check").fetch_all(&db.pool).await.unwrap().is_empty());
+        db.pool.close().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

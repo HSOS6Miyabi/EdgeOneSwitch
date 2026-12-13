@@ -130,6 +130,14 @@ impl Db {
             sqlx::query("PRAGMA journal_mode=WAL").execute(&pool).await?;
             sqlx::query("PRAGMA foreign_keys=ON").execute(&pool).await?;
             sqlx::query("PRAGMA busy_timeout=5000").execute(&pool).await?;
+            let mut conn=pool.acquire().await?;
+            let tables:i64=sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetch_one(&mut *conn).await?;
+            let mode:i64=sqlx::query_scalar("PRAGMA auto_vacuum").fetch_one(&mut *conn).await?;
+            if tables==0 && mode==0 {
+                sqlx::query("PRAGMA auto_vacuum=INCREMENTAL").execute(&mut *conn).await?;
+                // Opening in WAL mode may already have initialized the database header.
+                sqlx::query("VACUUM").execute(&mut *conn).await?;
+            }
         }
         migrate(&pool,kind).await.context("无法升级数据库结构")?;
         Ok(Self { pool, kind: kind.into(), schedules: Arc::default() })
@@ -260,9 +268,79 @@ impl Db {
         ensure!((1..=90).contains(&days), "保留天数应为 1–90 天");
         sqlx::query("UPDATE op_settings SET retention_days=$1 WHERE id=1").bind(days).execute(&self.pool).await?; Ok(())
     }
+    async fn prune_rows(&self, sql: &str, cutoff: i64) -> Result<u64> {
+        const BATCH: i64 = 1000;
+        let mut total=0;
+        loop {
+            let n=sqlx::query(sql).bind(cutoff).bind(BATCH).execute(&self.pool).await?.rows_affected();
+            total+=n;
+            if n<BATCH as u64 { return Ok(total); }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    async fn reclaim_sqlite(&self) -> Result<()> {
+        let mut conn=self.pool.acquire().await?;
+        let mode:i64=sqlx::query_scalar("PRAGMA auto_vacuum").fetch_one(&mut *conn).await?;
+        let free:i64=sqlx::query_scalar("PRAGMA freelist_count").fetch_one(&mut *conn).await?;
+        let pages:i64=sqlx::query_scalar("PRAGMA page_count").fetch_one(&mut *conn).await?;
+        // Legacy databases need one rebuild to enable incremental reclamation.
+        // Defer this until the reusable space is large enough to justify the rebuild.
+        if mode==0 && free>=256 && (free>=4096 || free*10>=pages) {
+            tracing::info!(free_pages=free,"enabling SQLite incremental vacuum");
+            sqlx::query("PRAGMA auto_vacuum=INCREMENTAL").execute(&mut *conn).await?;
+            sqlx::query("VACUUM").execute(&mut *conn).await?;
+        }
+        drop(conn);
+        if mode==2 {
+            // Bound the work per maintenance pass and release the sole SQLite
+            // pool connection between batches so monitor writes can proceed.
+            let mut remaining=free.min(32768);
+            while remaining>0 {
+                let mut conn=self.pool.acquire().await?;
+                let before:i64=sqlx::query_scalar("PRAGMA freelist_count").fetch_one(&mut *conn).await?;
+                if before==0 { break; }
+                sqlx::query("PRAGMA incremental_vacuum(256)").execute(&mut *conn).await?;
+                let after:i64=sqlx::query_scalar("PRAGMA freelist_count").fetch_one(&mut *conn).await?;
+                drop(conn);
+                let reclaimed=before-after;
+                if reclaimed<=0 { break; }
+                remaining-=reclaimed;
+                if remaining>0 && after>0 { tokio::time::sleep(Duration::from_millis(10)).await; }
+            }
+        }
+        // Incremental vacuum updates the logical database size in WAL mode.
+        // Checkpoint the WAL to return the space to the filesystem.
+        let row=sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)").fetch_one(&self.pool).await?;
+        if row.try_get::<i64,_>(0)?!=0 {
+            tracing::warn!("SQLite WAL checkpoint busy; retrying during the next maintenance pass");
+        }
+        Ok(())
+    }
     pub async fn prune(&self) -> Result<()> {
-        let cutoff = now()-self.retention().await?*86400;
-        sqlx::query("DELETE FROM op_checks WHERE ts < $1").bind(cutoff).execute(&self.pool).await?;
-        sqlx::query("DELETE FROM op_events WHERE ts < $1").bind(cutoff).execute(&self.pool).await?; Ok(())
+        let cutoff=now()-self.retention().await?*86400;
+        let (checks,events)=if self.kind=="sqlite" {
+            (
+                "DELETE FROM op_checks WHERE (site_id,origin_id,ts) IN (SELECT site_id,origin_id,ts FROM op_checks WHERE ts < $1 ORDER BY ts LIMIT $2)",
+                "DELETE FROM op_events WHERE id IN (SELECT id FROM op_events WHERE ts < $1 ORDER BY ts LIMIT $2)",
+            )
+        } else {
+            // Tuple IDs are used only within the statement that selected them.
+            (
+                "DELETE FROM op_checks WHERE ctid = ANY(ARRAY(SELECT ctid FROM op_checks WHERE ts < $1 ORDER BY ts LIMIT $2))",
+                "DELETE FROM op_events WHERE ctid = ANY(ARRAY(SELECT ctid FROM op_events WHERE ts < $1 ORDER BY ts LIMIT $2))",
+            )
+        };
+        let checks=self.prune_rows(checks,cutoff).await?;
+        let events=self.prune_rows(events,cutoff).await?;
+        if checks>0 || events>0 { tracing::info!(checks,events,"expired monitoring history deleted"); }
+        // Run even when no history expired: site deletion and the notification
+        // worker also release space, and a previous checkpoint may have been busy.
+        if self.kind=="sqlite" {
+            self.reclaim_sqlite().await.context("SQLite space reclamation failed")?;
+        } else {
+            sqlx::raw_sql("VACUUM (ANALYZE, SKIP_LOCKED) op_checks, op_events, op_notification_outbox")
+                .execute(&self.pool).await.context("PostgreSQL space reclamation failed")?;
+        }
+        Ok(())
     }
 }
