@@ -158,6 +158,25 @@ def main():
             if width in (390,320):capture_modal(page,f'editor-conditions-{width}.png',page.locator('#modal').evaluate('el=>el.scrollTop'))
         page.set_viewport_size({'width':1440,'height':1000})
         form.get_by_role('button',name='保存配置').click();expect(page.locator('#modal')).not_to_be_visible();assert saved[-1]['origin_mode']=='group_switch';assert saved[-1]['origins'][0]['min_healthy']==2;assert saved[-1]['origins'][0]['members'][0]['health_url']=='https://group.example.com/health'
+        page.get_by_role('button',name='＋ 添加站点').click();form=page.locator('#editor')
+        form.locator('[name=provider]').select_option('cloudflare');form.locator('[name=origin_mode]').select_option('local_group')
+        form.locator('input[name=name]').first.fill('Local group test');form.locator('[name=domain]').fill('local.example.com');form.locator('[name=zone_id]').fill('b'*32)
+        for i in range(2):
+            form.locator(f'[data-origin="{i}"] [data-member="0"] [name=target]').fill(f'192.0.2.{i+20}')
+            form.locator(f'[data-origin="{i}"] [data-member="0"] [name=health_url]').fill('https://local.example.com/health')
+        expect(form.locator('[data-origin="0"] > .fields [name=target]')).to_have_count(0)
+        first=form.locator('[data-group-drag]').first.get_attribute('data-group-drag')
+        second=form.locator('[data-group-drag]').nth(1).get_attribute('data-group-drag')
+        form.locator(f'[data-group-drag="{second}"]').drag_to(form.locator('[data-drop-before="1"]'))
+        expect(form.locator('[data-group-drag]').first).to_have_attribute('data-group-drag',second)
+        form.locator(f'[data-group-drag="{first}"]').drag_to(form.locator('[data-drop-same="1"]'))
+        expect(form.locator('[data-priority-value]').first).to_have_value('1')
+        expect(form.locator('[data-priority-value]').nth(1)).to_have_value('1')
+        capture_modal(page,'local-group-priority.png')
+        form.get_by_role('button',name='保存配置').click();expect(page.locator('#modal')).not_to_be_visible()
+        assert saved[-1]['origin_mode']=='local_group'
+        assert [g['priority'] for g in saved[-1]['origins']]==[1,1]
+        assert {g['members'][0]['target'] for g in saved[-1]['origins']}=={'192.0.2.20','192.0.2.21'}
         page.get_by_role('button',name='退出',exact=True).click();expect(page.get_by_role('heading',name='管理员登录')).to_be_visible();assert not page.locator('#toast').evaluate("el=>el.classList.contains('visible')");assert page.evaluate("document.body.getBoundingClientRect().height>=innerHeight");capture_page(page,'login-desktop.png');page.set_viewport_size({'width':390,'height':844});capture_page(page,'login-mobile.png');assert not errors,errors;browser.close()
     server.shutdown();print('Chromium UI: initialization, eight providers, cloud resource discovery, native group editing, SMTP settings, two website groups, clone, filter, AND conditions, pause/resume, independent check, CSV export, charts and mobile layout passed')
 if __name__=='__main__':main()

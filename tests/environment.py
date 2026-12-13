@@ -1,6 +1,14 @@
 #!/usr/bin/env python3
 """Verify database provisioning, first-run configuration, and restart."""
-import json, os, pathlib, socket, subprocess, sys, tempfile, time, urllib.request
+import json, os, pathlib, socket, sqlite3, subprocess, sys, tempfile, time, urllib.request
+
+MIGRATIONS = pathlib.Path(__file__).resolve().parents[1] / 'src' / 'migrations'
+SCHEMA_VERSION = max([1] + [int(path.name.split('_', 1)[0]) for path in MIGRATIONS.glob('[0-9]*_*.sql')])
+
+def verify_schema(path):
+    with sqlite3.connect(path) as db:
+        actual = db.execute('SELECT version FROM op_schema_version').fetchone()
+        assert actual == (SCHEMA_VERSION,), f'Expected schema version {SCHEMA_VERSION}, got {actual}'
 
 def run(binary, root, url, password=None):
     with socket.socket() as sock:
@@ -53,10 +61,9 @@ with tempfile.TemporaryDirectory() as d:
     path = root / "db.sqlite"
     run(sys.argv[1], root, f"sqlite://{path}")
     assert path.exists()
-    import sqlite3
-    with sqlite3.connect(path) as db:
-        assert db.execute("SELECT version FROM op_schema_version").fetchone() == (3,)
+    verify_schema(path)
     run(sys.argv[1], root, f"sqlite://{path}", "different-password-is-ignored")
+    verify_schema(path)
 with tempfile.TemporaryDirectory() as d:
     root = pathlib.Path(d)
     run(sys.argv[1], root, f"sqlite://{root / 'headless.sqlite'}", "environment-test-password")

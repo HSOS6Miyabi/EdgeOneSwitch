@@ -28,3 +28,6 @@ dialog{scroll-padding-block:76px 72px}
   .condition:has(>span:not(:empty))>input{grid-column:1}
   .condition>span:not(:empty){grid-column:2}
 }
+
+/* Compact priority tiers keep group drag targets separate from member forms. */
+.priority-panel{min-width:0;overflow-wrap:anywhere}.priority-tier{border:1px solid var(--border,#35465c);border-radius:8px;padding:10px;display:grid;gap:8px;min-width:0}.priority-row{display:grid;grid-template-columns:auto minmax(0,1fr) minmax(80px,110px);gap:8px;align-items:center;min-width:0}.priority-row label{font-size:12px;min-width:0}.priority-row input{width:100%;min-width:0}.priority-name{overflow-wrap:anywhere}.drag-handle{cursor:grab;touch-action:manipulation}.drag-handle:active{cursor:grabbing}.priority-drop{border:1px dashed var(--border,#35465c);border-radius:6px;text-align:center;padding:7px;font-size:12px;color:var(--muted,#8da0b9);margin:6px 0;min-width:0}.priority-drop:hover,.priority-tier:hover{border-color:var(--accent,#60a5fa)}

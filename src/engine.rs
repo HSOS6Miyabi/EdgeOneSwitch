@@ -43,10 +43,10 @@ impl Prober {
         Ok(c)
     }
     pub async fn check_candidates(&self,cfg:&Config)->Vec<(Origin,Sample)>{
-        let checks:Vec<_>=cfg.origins.iter().flat_map(|o|if cfg.origin_mode==OriginMode::GroupSwitch{o.members.clone()}else{vec![o.clone()]}).collect();
+        let checks:Vec<_>=cfg.origins.iter().flat_map(|o|if cfg.origin_mode.grouped(){o.members.clone()}else{vec![o.clone()]}).collect();
         let results=join_all(checks.iter().map(|o|self.check(o,cfg.timeout))).await;
         let mut rows:Vec<_>=checks.into_iter().zip(results).collect();
-        if cfg.origin_mode==OriginMode::GroupSwitch {
+        if cfg.origin_mode.grouped() {
             let by_id:HashMap<_,_>=rows.iter().map(|(o,s)|(o.id.clone(),s.clone())).collect();
             for group in &cfg.origins {
                 let members:Vec<_>=group.members.iter().filter_map(|o|by_id.get(&o.id).cloned()).collect();
@@ -58,7 +58,7 @@ impl Prober {
     pub async fn check_site(&self,cfg:&Config)->Vec<(Origin,Sample)>{
         let public_check=async {
             if cfg.public_url.is_empty(){return None;}
-            let public=Origin{id:"@public".into(),name:"公网网站".into(),target:if cfg.public_target.is_empty(){cfg.domain.clone()}else{cfg.public_target.clone()},health_url:cfg.public_url.clone(),members:vec![],min_healthy:1,connect_mode:if cfg.public_target.is_empty(){ConnectionMode::Independent}else{ConnectionMode::Direct},connect_ip:String::new(),host_header:String::new(),status_min:200,status_max:399,body_contains:String::new(),failure_conditions:vec![Condition{kind:ConditionKind::Unavailable,name:String::new(),value:String::new(),min:0,max:0,milliseconds:0}]};
+            let public=Origin{id:"@public".into(),name:"公网网站".into(),target:if cfg.public_target.is_empty(){cfg.domain.clone()}else{cfg.public_target.clone()},health_url:cfg.public_url.clone(),members:vec![],min_healthy:1,priority:None,connect_mode:if cfg.public_target.is_empty(){ConnectionMode::Independent}else{ConnectionMode::Direct},connect_ip:String::new(),host_header:String::new(),status_min:200,status_max:399,body_contains:String::new(),failure_conditions:vec![Condition{kind:ConditionKind::Unavailable,name:String::new(),value:String::new(),min:0,max:0,milliseconds:0}]};
             let sample=self.check(&public,cfg.timeout).await;
             Some((public,sample))
         };
@@ -226,7 +226,7 @@ async fn cycle(app:Arc<App>,db:Db,site_id:String,kind:CycleKind)->Result<()> {
     if cfg.mode==Mode::Automatic || rt.pending.is_some(){
         let refresh=if rt.pending.is_some(){CONFIRM_POLL_SECONDS}else{30};
         if rt.last_cloud_attempt==0 || t.saturating_sub(rt.last_cloud_attempt)>=refresh {observed=sync_cloud(&app,&site_id,cfg,&mut rt,&creds,&mut events).await;}
-    }else if cfg.mode==Mode::Simulation && rt.active.is_none(){rt.active=cfg.origins.first().map(|o|o.id.clone());rt.observed_target=cfg.origins.first().map(|o|o.target.clone()).unwrap_or_default();}
+    }else if cfg.mode==Mode::Simulation && rt.active.is_none(){if let Some(o)=cfg.initial_origin(){rt.active=Some(o.id.clone());rt.observed_target=o.target.clone();}}
     else if cfg.mode==Mode::Monitor{rt.active=None;rt.observed_target.clear();}
     let old_status=rt.status.clone();
     if !cfg.enabled {rt.status="paused".into();}
@@ -236,12 +236,12 @@ async fn cycle(app:Arc<App>,db:Db,site_id:String,kind:CycleKind)->Result<()> {
     else if rt.active.is_none(){rt.status=if cfg.mode==Mode::Automatic && rt.last_cloud>0{"unmanaged"}else{"waiting"}.into();}
     else {
         let decision=decide(cfg,&rt,now());
-        rt.status=match &decision {Decision::NoHealthy=>"no_healthy",Decision::Wait=>"waiting",_=>if rt.active.as_deref()==cfg.origins.first().map(|o|o.id.as_str()){"primary"}else{"fallback"}}.into();
+        rt.status=match &decision {Decision::NoHealthy=>"no_healthy",Decision::Wait=>"waiting",_=>if rt.active.as_deref().is_some_and(|id|cfg.is_primary(id)){"primary"}else{"fallback"}}.into();
         if rt.status=="no_healthy" && old_status!="no_healthy"{events.push(Event::new(&site_id,"all_down","当前源站故障，暂无已确认健康的备用源站；保持现有云端配置"));}
         if let (true,Decision::Switch(to))=(check_health,decision) {
             let can_retry=now().saturating_sub(rt.last_attempt)>=cfg.retry_seconds as i64;
             if cfg.mode==Mode::Simulation {
-                let from=rt.active.clone().unwrap_or_default();rt.active=Some(to.clone());rt.observed_target=cfg.origin(&to).map(|o|o.target.clone()).unwrap_or_default();rt.last_switch=now();rt.status=if cfg.origins[0].id==to{"primary"}else{"fallback"}.into();
+                let from=rt.active.clone().unwrap_or_default();rt.active=Some(to.clone());rt.observed_target=cfg.origin(&to).map(|o|o.target.clone()).unwrap_or_default();rt.last_switch=now();rt.status=if cfg.is_primary(&to){"primary"}else{"fallback"}.into();
                 events.push(Event::new(&site_id,"switch_simulated","模拟切换完成，未调用云 API").transition(&from,&to,""));
             }else if cfg.mode==Mode::Automatic && can_retry {
                 // Re-read immediately before changing cloud configuration. A pending request is persisted before sending.

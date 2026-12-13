@@ -2,7 +2,7 @@ use super::*;
 use reqwest::header::{HeaderMap,HeaderValue};
 use std::sync::atomic::{AtomicUsize,Ordering};
 fn condition(kind:ConditionKind)->Condition{Condition{kind,name:"x-maintenance".into(),value:"true".into(),min:500,max:599,milliseconds:1000}}
-pub(crate) fn config()->Config {Config {name:"test".into(),website:String::new(),domain:"www.example.com".into(),provider:Provider::Edgeone,mode:Mode::Simulation,origin_mode:OriginMode::Direct,origin_group_id:String::new(),enabled:true,zone_id:"zone-test".into(),record_id:String::new(),region:"cn-hangzhou".into(),origin_host:String::new(),public_url:String::new(),public_target:String::new(),interval:5,timeout:2,failure_count:2,recovery_count:2,recovery_seconds:10,dwell_seconds:10,retry_seconds:10,confirm_seconds:30,origins:(0..3).map(|i|Origin{id:id(),name:format!("P{}",i+1),target:format!("192.0.2.{}",i+1),health_url:"http://127.0.0.1:1/health".into(),members:vec![],min_healthy:1,connect_mode:ConnectionMode::Direct,connect_ip:String::new(),host_header:String::new(),status_min:200,status_max:299,body_contains:String::new(),failure_conditions:vec![condition(ConditionKind::HttpStatusOrTransport),condition(ConditionKind::HeaderNotEqualsOrNoResponse)]}).collect()}}
+pub(crate) fn config()->Config {Config {name:"test".into(),website:String::new(),domain:"www.example.com".into(),provider:Provider::Edgeone,mode:Mode::Simulation,origin_mode:OriginMode::Direct,origin_group_id:String::new(),enabled:true,zone_id:"zone-test".into(),record_id:String::new(),region:"cn-hangzhou".into(),origin_host:String::new(),public_url:String::new(),public_target:String::new(),interval:5,timeout:2,failure_count:2,recovery_count:2,recovery_seconds:10,dwell_seconds:10,retry_seconds:10,confirm_seconds:30,origins:(0..3).map(|i|Origin{id:id(),name:format!("P{}",i+1),target:format!("192.0.2.{}",i+1),health_url:"http://127.0.0.1:1/health".into(),members:vec![],min_healthy:1,priority:None,connect_mode:ConnectionMode::Direct,connect_ip:String::new(),host_header:String::new(),status_min:200,status_max:299,body_contains:String::new(),failure_conditions:vec![condition(ConditionKind::HttpStatusOrTransport),condition(ConditionKind::HeaderNotEqualsOrNoResponse)]}).collect()}}
 fn sample(ts:i64,ok:bool,eligible:bool)->Sample{Sample{ts,ok,eligible,latency:12,status_code:if ok{200}else{503},detail:String::new(),conditions:vec![]}}
 fn update(rt:&mut Runtime,cfg:&Config,i:usize,ts:i64,ok:bool,eligible:bool){rt.health.entry(cfg.origins[i].id.clone()).or_default().observe(sample(ts,ok,eligible),cfg);}
 #[test]fn all_conditions_are_required(){let c=config();let o=&c.origins[0];let mut h=HeaderMap::new();h.insert("x-maintenance",HeaderValue::from_static("true"));let result=engine::evaluate(o,503,Some(&h),b"",false,false,false,20,"503".into());assert!(!result.ok&&!result.eligible);assert_eq!(result.conditions,vec![true,false]);let result=engine::evaluate(o,503,Some(&HeaderMap::new()),b"",false,false,false,20,"503".into());assert!(!result.ok&&result.eligible);let result=engine::evaluate(o,0,None,b"",false,false,true,20,"timeout".into());assert!(result.eligible);let result=engine::evaluate(o,200,Some(&HeaderMap::new()),b"",false,false,false,20,"200".into());assert!(result.ok&&!result.eligible);}
@@ -146,4 +146,44 @@ fn group_threshold_respects_protected_members(){
     }
     c.origins=groups;assert!(c.validate(&Credentials::default()).is_ok());
     c.origins[0].min_healthy=4;assert!(c.validate(&Credentials::default()).is_err());
+}
+
+#[test]
+fn local_groups_validate_and_resolve_actual_members_for_every_provider(){
+    for provider in [Provider::Edgeone,Provider::TencentCdn,Provider::AlibabaCdn,Provider::Esa,Provider::Cloudflare,Provider::Cloudfront,Provider::HuaweiCdn,Provider::Bunny]{
+        let mut c=config();c.provider=provider;c.origin_mode=OriginMode::LocalGroup;c.record_id="42".into();
+        match provider{Provider::Esa=>c.zone_id="12".into(),Provider::Cloudflare=>c.zone_id="a".repeat(32),Provider::Cloudfront=>c.zone_id="E123ABC".into(),Provider::HuaweiCdn=>c.zone_id="0".into(),_=>{}}
+        let members=std::mem::take(&mut c.origins);
+        c.origins=members.into_iter().enumerate().map(|(i,mut m)|{
+            m.health_url="https://www.example.com/health".into();
+            if provider==Provider::Cloudfront{m.target=format!("origin{i}.example.net");}
+            let mut g=m.clone();g.id=id();g.target.clear();g.priority=Some(if i==0{2}else{1});g.members=vec![m];g.min_healthy=1;g
+        }).collect();
+        c.validate(&Credentials::default()).unwrap();
+        assert_eq!(c.origins[0].priority,Some(1));
+        assert_eq!(c.managed_origins().count(),3);
+        for member in c.origins.iter().flat_map(|g|g.members.iter()){
+            assert_eq!(c.by_target(&member.target).unwrap().id,member.id);
+            assert_eq!(c.origin(&member.id).unwrap().target,member.target);
+        }
+        assert!(c.origin(&c.origins[0].id).is_none());
+        let duplicate=c.origins[0].members[0].target.clone();
+        c.origins[1].members[0].target=duplicate;
+        assert!(c.validate(&Credentials::default()).is_err());
+    }
+}
+#[test]
+fn legacy_group_priorities_follow_original_order(){
+    let mut c=config();c.origin_mode=OriginMode::GroupSwitch;
+    c.origins=c.origins.into_iter().enumerate().map(|(i,mut member)|{
+        member.health_url="https://www.example.com/health".into();
+        let mut group=member.clone();group.id=id();group.target=format!("origin-test-{i}");
+        group.members=vec![member];group.priority=None;group
+    }).collect();
+    let old=c.origins.iter().map(|g|g.id.clone()).collect::<Vec<_>>();
+    let serialized=serde_json::to_string(&c).unwrap();
+    let mut loaded:Config=serde_json::from_str(&serialized).unwrap();
+    loaded.validate(&Credentials::default()).unwrap();
+    assert_eq!(loaded.origins.iter().map(|g|g.priority.unwrap()).collect::<Vec<_>>(),vec![1,2,3]);
+    assert_eq!(loaded.origins.iter().map(|g|g.id.clone()).collect::<Vec<_>>(),old);
 }

@@ -118,7 +118,31 @@ def run(binary, kind, db_url=''):
                 assert sum(e['kind']=='switch_simulated' for e in report['events'])==4
                 for instance in instances:api('/api/sites/'+instance,'DELETE')
                 assert api('/api/overview')['sites']==[]
-                print(f'{kind}: eight simultaneous CDN services, two websites, isolated CDN monitoring, suppression, cascade, failback and reports passed',flush=True)
+                local=copy.deepcopy(cfg);local.update(name='local groups',provider='cloudflare',zone_id='b'*32,origin_mode='local_group')
+                members=local['origins']
+                local['origins']=[
+                    {'id':str(uuid.uuid4()),'name':'Primary group','target':'','priority':1,'members':members[:2],'min_healthy':1},
+                    {'id':str(uuid.uuid4()),'name':'Backup group','target':'','priority':2,'members':members[2:],'min_healthy':1},
+                ]
+                local_id=api('/api/sites','POST',local)['id']
+                def local_runtime():return next(s['runtime'] for s in api('/api/overview')['sites'] if s['id']==local_id)
+                wait(lambda:local_runtime().get('active')==p[0])
+                assert len(api('/api/sites/'+local_id+'/probe','POST',{})['origins'])==5
+                origins[0].response=(503,False)
+                wait(lambda:local_runtime().get('active')==p[1])
+                assert local_runtime()['status']=='primary'
+                origins[1].response=(503,False)
+                wait(lambda:local_runtime().get('active')==p[2])
+                assert local_runtime()['status']=='fallback'
+                origins[0].response=(200,False)
+                wait(lambda:local_runtime().get('active')==p[0])
+                report=api(f'/api/sites/{local_id}/report?hours=1')
+                assert {g['id'] for g in local['origins']}.issubset({b['origin_id'] for b in report['buckets']})
+                assert sum(e['kind']=='switch_simulated' for e in report['events'])==3
+                api('/api/sites/'+local_id,'DELETE')
+                assert api('/api/overview')['sites']==[]
+                origins[1].response=(200,False)
+                print(f'{kind}: eight simultaneous CDN services, local group failover and failback, suppression, cascade and reports passed',flush=True)
             except BaseException:
                 log.seek(0); print(log.read(),file=sys.stderr); raise
             finally:
