@@ -47,6 +47,14 @@ def main():
         elif method=='DELETE':sites.clear();res={'ok':True}
         else:res={'ok':True}
         route.fulfill(status=200,content_type='application/json',body=json.dumps(res))
+    screenshot_dir=os.getenv('SCREENSHOT_DIR')
+    if screenshot_dir:pathlib.Path(screenshot_dir).mkdir(parents=True,exist_ok=True)
+    def capture_modal(page,name,position=0):
+        if not screenshot_dir:return
+        page.locator('#modal').evaluate('(el,y)=>{document.activeElement.blur();el.scrollTop=y}',position)
+        page.locator('#modal').screenshot(path=str(pathlib.Path(screenshot_dir)/name))
+    def capture_page(page,name):
+        if screenshot_dir:page.screenshot(path=str(pathlib.Path(screenshot_dir)/name),full_page=True)
     with sync_playwright() as p:
         exe=os.getenv('CHROMIUM_PATH') or ('/usr/bin/chromium' if pathlib.Path('/usr/bin/chromium').exists() else None)
         browser=p.chromium.launch(executable_path=exe,headless=True,args=['--no-sandbox'])
@@ -65,12 +73,12 @@ def main():
         page.expose_function('fixture',fixture)
         page.evaluate("""() => { window.fetch=async(path,options={})=>({ok:true,status:200,json:()=>window.fixture(path,options.method||'GET',options.body?JSON.parse(options.body):null)}); }""")
         page.add_script_tag(content=(ROOT/'web/app.js').read_text())
-        expect(page.get_by_role('heading',name='初始化服务')).to_be_visible();page.locator('[name=token]').fill('test-token');page.locator('[name=password]').fill('long-test-password')
+        expect(page.get_by_role('heading',name='初始化服务')).to_be_visible();capture_page(page,'setup.png');page.locator('[name=token]').fill('test-token');page.locator('[name=password]').fill('long-test-password')
         if state['environment_database']:
             expect(page.locator('[name=db_kind]')).to_have_count(0)
         else:
-            page.locator('[name=db_kind]').select_option('postgresql');page.locator('[name=db_url]').fill('postgresql://test:pass@localhost/test')
-        page.get_by_role('button',name='初始化并登录').click();expect(page.get_by_role('heading',name='源站运行总览')).to_be_visible();assert saved[-1].get('db_kind')==(None if state['environment_database'] else 'postgresql')
+            page.locator('[name=db_kind]').select_option('postgresql');capture_page(page,'setup-postgresql.png');page.locator('[name=db_url]').fill('postgresql://test:pass@localhost/test')
+        page.get_by_role('button',name='初始化并登录').click();expect(page.get_by_role('heading',name='源站运行总览')).to_be_visible();capture_page(page,'overview-empty.png');assert saved[-1].get('db_kind')==(None if state['environment_database'] else 'postgresql')
         page.get_by_role('button',name='＋ 添加站点').click();form=page.locator('#editor');form.locator('input[name=name]').first.fill('Production web');form.locator('input[name=website]').fill('Production website');form.locator('input[name=domain]').fill('www.example.com');form.locator('[name=provider]').select_option('esa');form.locator('[name=record_id]').fill('123456');form.locator('[name=region]').select_option('ap-southeast-1');form.locator('[name=public_url]').fill('https://www.example.com/health');form.locator('[name=public_target]').fill('esa.example.net');form.get_by_role('button',name='＋ 添加备用源站').click();
         for i in range(3):
             o=form.locator(f'[data-origin="{i}"]');o.locator('[name=target]').fill(f'192.0.2.{i+1}');o.locator('[name=health_url]').fill('https://www.example.com/health');expect(o.locator('[name=connect_mode]')).to_have_value('direct')
@@ -83,19 +91,17 @@ def main():
         form.get_by_role('button',name='保存配置').click()
         expect(form.locator(':scope > .error')).to_have_text('站点配置无效')
         expect(form.locator('#discover-feedback')).to_have_text('')
-        o=form.locator('[data-origin="0"]');o.locator('[data-condition="0"] [data-field=kind]').select_option('http_status_or_transport');o.get_by_role('button',name='＋ 添加 AND 条件').click();o.locator('[data-condition="1"] [data-field=kind]').select_option('header_not_equals_or_no_response');o.locator('[data-condition="1"] [data-field=name]').fill('X-Maintenance');o.locator('[data-condition="1"] [data-field=value]').fill('true');form.get_by_role('button',name='保存配置').click();expect(page.get_by_role('heading',name='Production web',exact=True)).to_be_visible();assert len(saved[-1]['origins'])==3 and saved[-1]['provider']=='esa';assert saved[-1]['origins'][0]['failure_conditions'][1]['name']=='X-Maintenance';assert saved[-1]['origins'][0]['connect_mode']=='direct';assert saved[-1]['origins'][1]['connect_mode']=='independent' and saved[-1]['origins'][1]['connect_ip']=='';assert saved[-1]['origins'][2]['connect_ip']=='192.0.2.43'
+        o=form.locator('[data-origin="0"]');o.locator('[data-condition="0"] [data-field=kind]').select_option('http_status_or_transport');o.get_by_role('button',name='＋ 添加 AND 条件').click();o.locator('[data-condition="1"] [data-field=kind]').select_option('header_not_equals_or_no_response');o.locator('[data-condition="1"] [data-field=name]').fill('X-Maintenance');o.locator('[data-condition="1"] [data-field=value]').fill('true');capture_modal(page,'editor-esa.png');form.get_by_role('button',name='保存配置').click();expect(page.get_by_role('heading',name='Production web',exact=True)).to_be_visible();assert len(saved[-1]['origins'])==3 and saved[-1]['provider']=='esa';assert saved[-1]['origins'][0]['failure_conditions'][1]['name']=='X-Maintenance';assert saved[-1]['origins'][0]['connect_mode']=='direct';assert saved[-1]['origins'][1]['connect_mode']=='independent' and saved[-1]['origins'][1]['connect_ip']=='';assert saved[-1]['origins'][2]['connect_ip']=='192.0.2.43'
         page.get_by_role('button',name='暂停',exact=True).click();expect(page.get_by_role('button',name='启用',exact=True)).to_be_visible();assert not sites[0]['config']['enabled']
         page.get_by_role('button',name='启用',exact=True).click();expect(page.get_by_role('button',name='暂停',exact=True)).to_be_visible();assert sites[0]['config']['enabled']
         page.get_by_role('button',name='监控报告').click();expect(page.get_by_role('heading',name='可用性时间轴')).to_be_visible();expect(page.get_by_role('heading',name='响应时间趋势 (ms)')).to_be_visible();expect(page.get_by_text('● 不可用，切换条件未满足',exact=True)).to_be_visible();assert page.locator('.cell').count()>0
-        page.get_by_role('button',name='立即检查源站').click();expect(page.get_by_role('heading',name='独立源站检查结果')).to_be_visible();assert page.locator('#modal .origin-editor').count()==3;page.locator('#modal').get_by_role('button',name='关闭').click()
+        page.get_by_role('button',name='立即检查源站').click();expect(page.get_by_role('heading',name='独立源站检查结果')).to_be_visible();assert page.locator('#modal .origin-editor').count()==3;capture_modal(page,'independent-check.png');page.locator('#modal').get_by_role('button',name='关闭').click()
         with page.expect_download() as download:
             page.get_by_role('button',name='导出 CSV').click()
         csv=download.value.path().read_text(encoding='utf-8-sig');assert '切换条件未满足' in csv and '公网网站' in csv
         if os.getenv('SCREENSHOT_PATH'):
             page.evaluate("document.querySelector('#toast').classList.remove('visible')");page.screenshot(path=os.environ['SCREENSHOT_PATH'],full_page=True)
         page.get_by_role('button',name='← 总览').click();expect(page.get_by_role('heading',name='源站运行总览')).to_be_visible()
-        screenshot_dir=os.getenv('SCREENSHOT_DIR')
-        if screenshot_dir:pathlib.Path(screenshot_dir).mkdir(parents=True,exist_ok=True)
         for provider,name,website in [('tencent_cdn','Tencent CDN · web','Production website'),('alibaba_cdn','Alibaba CDN · web','Production website'),('edgeone','EdgeOne · API','API website'),('cloudflare','Cloudflare · web','Production website'),('cloudfront','CloudFront · web','Production website'),('huawei_cdn','Huawei CDN · web','Production website'),('bunny','bunny.net · web','Production website')]:
             page.get_by_role('button',name='＋ 添加同站点加速实例').first.click();form=page.locator('#editor');form.locator('[name=provider]').select_option(provider);form.locator('input[name=name]').first.fill(name);form.locator('input[name=website]').fill(website)
             if provider=='edgeone':form.locator('[name=zone_id]').fill('zone-demo');form.locator('[name=domain]').fill('api.example.com')
@@ -113,7 +119,7 @@ def main():
             form.locator('[name=public_target]').fill(provider.replace('_','-')+'.example.net');assert len({o['id'] for o in sites[0]['config']['origins']})==3
             if screenshot_dir:
                 form.locator('[name=secret_key]').fill('')
-                page.locator('#modal').screenshot(path=str(pathlib.Path(screenshot_dir)/f'editor-{provider}.png'))
+                capture_modal(page,f'editor-{provider}.png')
                 if provider in ('cloudflare','bunny'):form.locator('[name=secret_key]').fill('fixture-only-token')
             form.get_by_role('button',name='保存配置').click();expect(page.get_by_role('heading',name=name,exact=True)).to_be_visible();assert saved[-1]['provider']==provider and saved[-1]['website']==website and saved[-1]['mode']=='simulation';assert len(saved[-1]['origins'])==3;assert not saved[-1]['access_id'];assert {o['id'] for o in saved[-1]['origins']}.isdisjoint({o['id'] for o in sites[0]['config']['origins']})
             if provider in ('cloudflare','bunny'):assert saved[-1]['secret_key']=='fixture-only-token'
@@ -127,7 +133,7 @@ def main():
         page.set_viewport_size({'width':1440,'height':1000})
         page.get_by_role('button',name='设置',exact=True).click();expect(page.get_by_role('heading',name='SMTP 邮件通知')).to_be_visible();mail=page.locator('#smtp-form')
         mail.locator('[name=enabled]').check();mail.locator('[name=host]').fill('smtp.example.com');mail.locator('[name=username]').fill('alerts');mail.locator('[name=password]').fill('fixture-password');mail.locator('[name=sender]').fill('alerts@example.com');mail.locator('[name=recipients]').fill('ops@example.com\nadmin@example.com');mail.locator('[name=window_seconds]').fill('90');mail.locator('[name=event_types][value=origin_up]').check();mail.locator('[name=event_types][value=public_down]').uncheck()
-        if screenshot_dir:page.locator('#modal').screenshot(path=str(pathlib.Path(screenshot_dir)/'smtp-settings.png'))
+        capture_modal(page,'settings-retention.png');capture_modal(page,'smtp-settings.png',100000)
         mail.get_by_role('button',name='保存邮件设置').click();expect(page.locator('#modal')).not_to_be_visible()
         assert smtp_saved[-1]['recipients']==['ops@example.com','admin@example.com'] and smtp_saved[-1]['window_seconds']==90
         assert set(smtp_saved[-1]['event_types'])=={'origin_down','origin_up'}
@@ -139,8 +145,19 @@ def main():
         page.locator('#discover-group').select_option('0');form.get_by_role('button',name='加入主备组列表').click();page.locator('#discover-group').select_option('1');form.get_by_role('button',name='加入主备组列表').click();expect(form.locator('[name=origin_mode]')).to_have_value('group_switch');expect(form.locator('[name=origin_host]')).to_have_count(0)
         expect(form.locator('[data-origin="0"] [data-member]')).to_have_count(2);expect(form.locator('[data-origin="1"] [data-member]')).to_have_count(2)
         form.locator('[data-origin="0"] [name=min_healthy]').fill('2');form.locator('[data-origin="0"] [data-member="0"] [name=health_url]').fill('https://group.example.com/health')
-        if screenshot_dir:page.locator('#modal').screenshot(path=str(pathlib.Path(screenshot_dir)/'group-discovery.png'))
+        capture_modal(page,'group-discovery.png',page.locator('#modal').evaluate('el=>el.scrollTop'))
+        condition=form.locator('[data-origin="0"] [data-member="0"] .condition').first
+        condition.locator('[data-field=kind]').select_option('http_status_or_transport')
+        for width in (1440,900,768,600,561,560,390,320):
+            page.set_viewport_size({'width':width,'height':844})
+            condition.scroll_into_view_if_needed()
+            layout=condition.evaluate("""el=>{const r=e=>e.getBoundingClientRect();const s=r(el.querySelector('select'));const min=r(el.querySelector('[data-field=min]'));const max=r(el.querySelector('[data-field=max]'));const b=r(el.querySelector('button'));const d=el.closest('dialog');return {width:el.clientWidth,scroll:el.scrollWidth,select:s.width,minY:min.y,maxY:max.y,buttonY:b.y,buttonWidth:b.width,modalWidth:d.clientWidth,modalScroll:d.scrollWidth,documentWidth:document.documentElement.scrollWidth,viewport:innerWidth}}""")
+            assert layout['scroll']<=layout['width']+1 and layout['modalScroll']<=layout['modalWidth']+1 and layout['documentWidth']<=layout['viewport']+1,layout
+            assert abs(layout['minY']-layout['maxY'])<=1 and abs(layout['minY']-layout['buttonY'])<=1 and abs(layout['buttonWidth']-40)<=1,layout
+            if width<=900:assert abs(layout['select']-layout['width'])<=1,layout
+            if width in (390,320):capture_modal(page,f'editor-conditions-{width}.png',page.locator('#modal').evaluate('el=>el.scrollTop'))
+        page.set_viewport_size({'width':1440,'height':1000})
         form.get_by_role('button',name='保存配置').click();expect(page.locator('#modal')).not_to_be_visible();assert saved[-1]['origin_mode']=='group_switch';assert saved[-1]['origins'][0]['min_healthy']==2;assert saved[-1]['origins'][0]['members'][0]['health_url']=='https://group.example.com/health'
-        page.get_by_role('button',name='退出',exact=True).click();expect(page.get_by_role('heading',name='管理员登录')).to_be_visible();assert not errors,errors;browser.close()
+        page.get_by_role('button',name='退出',exact=True).click();expect(page.get_by_role('heading',name='管理员登录')).to_be_visible();assert not page.locator('#toast').evaluate("el=>el.classList.contains('visible')");assert page.evaluate("document.body.getBoundingClientRect().height>=innerHeight");capture_page(page,'login-desktop.png');page.set_viewport_size({'width':390,'height':844});capture_page(page,'login-mobile.png');assert not errors,errors;browser.close()
     server.shutdown();print('Chromium UI: initialization, eight providers, cloud resource discovery, native group editing, SMTP settings, two website groups, clone, filter, AND conditions, pause/resume, independent check, CSV export, charts and mobile layout passed')
 if __name__=='__main__':main()
