@@ -97,6 +97,9 @@ fn validate_esa_record(config: &Config, value: &Value) -> Result<Observed> {
     let record = value.get("RecordModel").ok_or_else(||anyhow!("ESA 响应缺少 RecordModel"))?;
     let name = record.get("RecordName").and_then(Value::as_str).unwrap_or("");
     ensure!(record.get("RecordId").and_then(Value::as_i64).is_some_and(|n|n.to_string()==config.record_id),"ESA 响应记录 ID 与配置不符");
+    if !config.zone_id.is_empty(){
+        ensure!(record.get("SiteId").and_then(Value::as_i64).is_some_and(|n|n.to_string()==config.zone_id),"ESA 记录所属站点与配置的 SiteId 不符");
+    }
     ensure!(canonical_target(name)==config.domain,"ESA RecordId 对应的域名与配置不符");
     let (rtype,target)=esa_managed_target(record)?;
     for o in &config.origins {
@@ -184,6 +187,7 @@ fn validate_alibaba_cdn(config:&Config,value:&Value)->Result<Observed>{
     ensure!(src.get("Enabled").and_then(Value::as_str).is_none_or(|v|v=="online"),"阿里云 CDN 源站未启用");
     let raw=src.get("Content").and_then(Value::as_str).ok_or_else(||anyhow!("阿里云 CDN 缺少源站地址"))?;
     ensure!(crate::model::valid_target(raw),"阿里云 CDN 源站格式无效");
+    ensure!((typ=="ipaddr")==raw.parse::<std::net::IpAddr>().is_ok(),"阿里云 CDN 源站类型与地址不符");
     let observed=Observed{target:canonical_target(raw),record_type:typ.into(),request_id:request_id(value)?,metadata:src.clone()};
     for candidate in &config.origins {alibaba_cdn_sources(&candidate.target,&observed)?;}
     Ok(observed)
@@ -208,7 +212,7 @@ pub async fn read(client: &Client, config: &Config, creds: &Credentials) -> Resu
             if config.origin_mode!=crate::model::OriginMode::Direct {return eo_groups::read(client,config,creds,origin,&v).await;}
             ensure!(origin.get("OriginType").and_then(Value::as_str).is_some_and(|s|s.eq_ignore_ascii_case("IP_DOMAIN")),"EO 直接源站模式要求 IP_DOMAIN 类型");
             ensure!(origin.get("BackupOrigin").and_then(Value::as_str).unwrap_or("").is_empty(),"EO 当前使用旧版备用源站配置，拒绝覆盖");
-            let target = origin.get("Origin").and_then(Value::as_str).ok_or_else(||anyhow!("EO 缺少源站地址"))?;
+            let target = origin.get("Origin").and_then(Value::as_str).filter(|s|crate::model::valid_target(s)).ok_or_else(||anyhow!("EO 缺少有效的源站地址"))?;
             Ok(Observed { target:canonical_target(target),record_type:"IP_DOMAIN".into(),request_id:request_id(&v)?,metadata:origin.clone() })
         }
         Provider::Esa => {
@@ -262,11 +266,16 @@ mod tests {
     use super::*;
     #[test]
     fn esa_update_preserves_custom_ports_only_when_enabled(){
-        let mut c=crate::tests::config();c.provider=Provider::Esa;c.record_id="42".into();
-        let mut response=json!({"RequestId":"request","RecordModel":{"RecordId":42,"RecordName":c.domain,"RecordType":"A/AAAA","Proxied":true,"Data":{"Value":"192.0.2.1"},"Ttl":1,"BizName":"web","HostPolicy":"follow_hostname","CustomPort":"off","HttpPorts":"80,8080","HttpsPorts":"443,8443"}});
+        let mut c=crate::tests::config();c.provider=Provider::Esa;c.record_id="42".into();c.zone_id="12".into();
+        let mut response=json!({"RequestId":"request","RecordModel":{"RecordId":42,"SiteId":12,"RecordName":c.domain,"RecordType":"A/AAAA","Proxied":true,"Data":{"Value":"192.0.2.1"},"Ttl":1,"BizName":"web","HostPolicy":"follow_hostname","CustomPort":"off","HttpPorts":"80,8080","HttpsPorts":"443,8443"}});
         let o=validate_esa_record(&c,&response).unwrap();let p=esa_update_params(&c,"192.0.2.2",&o).unwrap();
         assert_eq!(p["Data"],r#"{"Value":"192.0.2.2"}"#);
         assert_eq!(p["Ttl"],"1");assert!(!p.contains_key("HttpPorts")&&!p.contains_key("HttpsPorts")&&!p.contains_key("HostPolicy"));
+        let mut wrong_site=response.clone();wrong_site["RecordModel"]["SiteId"]=json!(13);
+        assert!(validate_esa_record(&c,&wrong_site).is_err());
+        let mut missing_site=response.clone();missing_site["RecordModel"].as_object_mut().unwrap().remove("SiteId");
+        assert!(validate_esa_record(&c,&missing_site).is_err());
+        let mut manual=c.clone();manual.zone_id.clear();assert!(validate_esa_record(&manual,&missing_site).is_ok());
         response["RecordModel"]["CustomPort"]=json!("on");let o=validate_esa_record(&c,&response).unwrap();
         let p=esa_update_params(&c,"192.0.2.2",&o).unwrap();assert_eq!(p["HttpPorts"],"80,8080");assert_eq!(p["HttpsPorts"],"443,8443");
         response["RecordModel"]["Data"]["Value"]=json!("192.0.2.1,192.0.2.2");assert!(validate_esa_record(&c,&response).is_err());
@@ -332,6 +341,8 @@ mod tests {
         assert!(validate_tencent_cdn(&c,&region).is_err());
         c.provider=Provider::AlibabaCdn;
         let v=json!({"RequestId":"req","GetDomainDetailModel":{"DomainName":c.domain,"SourceModels":{"SourceModel":[{"Content":"192.0.2.1","Type":"ipaddr","Port":443,"Priority":"20","Weight":"10","Enabled":"online"}]}}});
+        let mut mismatched=v.clone();mismatched["GetDomainDetailModel"]["SourceModels"]["SourceModel"][0]["Type"]=json!("domain");
+        assert!(validate_alibaba_cdn(&c,&mismatched).is_err());
         let observed=validate_alibaba_cdn(&c,&v).unwrap();
         let payload=alibaba_cdn_sources("backup.example.net",&observed).unwrap();
         assert_eq!(payload[0]["type"],"domain");

@@ -64,15 +64,18 @@ async fn migrates_existing_sqlite() {
     let url=format!("sqlite://{}/database.sqlite?mode=rwc",dir.display());
     let db=Db::connect("sqlite",&url).await.unwrap();
     let version:i64=sqlx::query_scalar("SELECT version FROM op_schema_version WHERE id=1").fetch_one(&db.pool).await.unwrap();
-    assert_eq!(version,3);
+    assert_eq!(version,4);
     sqlx::query("DROP INDEX op_checks_site_time").execute(&db.pool).await.unwrap();
+    sqlx::query("DROP INDEX op_checks_public_time").execute(&db.pool).await.unwrap();
     sqlx::query("DROP TABLE op_schema_version").execute(&db.pool).await.unwrap();
     db.set_retention(42).await.unwrap();
     db.pool.close().await;
     let db=Db::connect("sqlite",&url).await.unwrap();
     assert_eq!(db.retention().await.unwrap(),42);
+    let public_index:i64=sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='op_checks_public_time'").fetch_one(&db.pool).await.unwrap();
+    assert_eq!(public_index,1);
     let version:i64=sqlx::query_scalar("SELECT version FROM op_schema_version WHERE id=1").fetch_one(&db.pool).await.unwrap();
-    assert_eq!(version,3);
+    assert_eq!(version,4);
     db.pool.close().await;
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -84,6 +87,7 @@ fn multiple_websites_and_providers_have_distinct_resources(){
     let mut keys=std::collections::HashSet::new();
     for provider in [Provider::Edgeone,Provider::Esa,Provider::TencentCdn,Provider::AlibabaCdn]{
         c.provider=provider;c.record_id="42".into();c.website="Production".into();
+        if provider==Provider::Esa{c.zone_id="12".into();}
         assert!(c.validate(&Credentials::default()).is_ok());
         assert!(keys.insert(c.resource_key()));
     }

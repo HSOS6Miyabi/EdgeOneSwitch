@@ -166,12 +166,13 @@ fn format_batch(rows:&[Notice])->(String,String){
 async fn process(a:&App,db:&Db)->Result<()>{
     let _g=a.notification_lock.lock().await;
     let s=load(db).await?;
+    let n=pending(db).await?;
+    if n==0{return Ok(())}
     if !s.config.enabled{
         // Also discard events enqueued by a transaction that raced with disabling notifications.
         sqlx::query("DELETE FROM op_notification_outbox").execute(&db.pool).await?;
         return Ok(())
     }
-    let n=pending(db).await?;
     if n>MAX_PENDING{
         // Keep the most recent bounded backlog and make the overflow visible.
         sqlx::query("DELETE FROM op_notification_outbox WHERE event_id IN (SELECT event_id FROM op_notification_outbox ORDER BY queued_at,event_id LIMIT $1)").bind(n-MAX_PENDING).execute(&db.pool).await?;
