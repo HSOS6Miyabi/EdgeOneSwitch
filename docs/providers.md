@@ -67,7 +67,7 @@ API 地址为 cdn.tencentcloudapi.com，版本为 2018-06-06。普通单 IPv4 �
 
 使用对应区域的 ESA API 地址及 2024-09-10 版本。须使用已启用代理加速的普通单地址记录。记录 ID、域名和代理状态均需匹配。A 记录和当前适配器支持的 A/AAAA 混合记录使用单 IPv4；AAAA 记录使用单 IPv6；CNAME 记录使用域名。候选源站必须兼容现有记录类型，切换不改变代理状态或记录类型。
 
-对象存储、源地址池、多地址记录和负载均衡不受支持。当前云端记录不得包含多个源站。若业务通过 ESA 规则改写回源，请确认普通记录仍是实际回源依据。
+资源发现仅列出已启用代理加速、符合单地址普通源站要求的记录。对象存储、源地址池、多地址记录和负载均衡不受支持。当前云端记录不得包含多个源站。若业务通过 ESA 规则改写回源，请确认普通记录仍是实际回源依据。
 
 官方文档：[GetRecord](https://help.aliyun.com/zh/edge-security-acceleration/esa/api-esa-2024-09-10-getrecord)、[UpdateRecord](https://help.aliyun.com/zh/edge-security-acceleration/esa/api-esa-2024-09-10-updaterecord)。
 
@@ -167,9 +167,9 @@ IAM 授权时在官方接口文档的授权信息中查看 cdn:configuration:que
 | 查询 | GET https://api.bunny.net/pullzone/{id} |
 | 修改 | POST https://api.bunny.net/pullzone/{id} |
 
-在 bunny.net 控制台创建普通 HTTP/HTTPS Pull Zone，取得数字 ID 和能读取、更新该 Pull Zone 的 API Key。目标 Pull Zone 必须已启用。控制器修改 OriginUrl 的主机部分，保留协议、端口和路径；候选源站可以使用 IP 或域名。原 URL 不得包含用户凭据、查询参数和片段。
+在 bunny.net 控制台创建普通 HTTP/HTTPS Pull Zone，取得数字 ID 和能读取、更新该 Pull Zone 的 API Key。目标 Pull Zone 必须已启用，且 API 返回的 OriginType 为 0（普通 URL 源站）。控制器修改 OriginUrl 的主机部分，保留协议、端口和路径；候选源站可以使用 IP 或域名。原 URL 不得包含用户凭据、查询参数和片段。
 
-Storage Zone、Load Balancer、特殊源站、AWS 回源签名、脚本和修改回源的边缘规则不属于普通 Pull Zone 管理范围。程序对可识别的特殊配置执行检查；部署者应另外核对该 Pull Zone 的 Edge Rules。API Key 可能具有较广的账号权限，应限制其存储与使用范围。
+DNS 加速、Storage Zone、Load Balancer、Push Zone、Stream Library、特殊源站、AWS 回源签名、脚本和修改回源的边缘规则不属于普通 Pull Zone 管理范围。资源发现仅列出符合普通 URL 源站要求的 Pull Zone。程序对可识别的特殊配置执行检查；部署者应另外核对该 Pull Zone 的 Edge Rules。API Key 可能具有较广的账号权限，应限制其存储与使用范围。
 
 官方文档：[Get Pull Zone](https://bunny.net/docs/api-reference/core/pull-zone/get-pull-zone)、[Update Pull Zone](https://bunny.net/docs/api-reference/core/pull-zone/update-pull-zone)。
 

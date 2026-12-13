@@ -83,21 +83,25 @@ fn esa_type_matches(rtype:&str,target:&str)->bool{
     let ip=target.parse::<std::net::IpAddr>();
     match rtype {"A"|"A/AAAA"=>ip.is_ok_and(|v|v.is_ipv4()),"AAAA"=>ip.is_ok_and(|v|v.is_ipv6()),"CNAME"=>ip.is_err()&&crate::model::valid_target(target),_=>false}
 }
+fn esa_managed_target(record:&Value)->Result<(&str,&str)> {
+    ensure!(record.get("Proxied").and_then(Value::as_bool)==Some(true),"ESA 记录尚未开启代理加速，拒绝修改");
+    let rtype=record.get("RecordType").and_then(Value::as_str).unwrap_or("");
+    ensure!(matches!(rtype,"A"|"AAAA"|"A/AAAA"|"CNAME"),"ESA 仅支持普通 A/AAAA/CNAME 源站记录");
+    let source_type=record.get("RecordSourceType").and_then(Value::as_str).unwrap_or("");
+    ensure!(source_type.is_empty()||source_type.eq_ignore_ascii_case("domain"),"ESA 仅支持普通域名或 IP 源站");
+    let target=record.pointer("/Data/Value").or_else(||record.pointer("/Data/value")).and_then(Value::as_str).ok_or_else(||anyhow!("ESA 记录缺少源站地址"))?;
+    ensure!(!target.contains(',')&&esa_type_matches(rtype,target),"ESA 当前记录包含多个地址或地址类型无效，拒绝覆盖");
+    Ok((rtype,target))
+}
 fn validate_esa_record(config: &Config, value: &Value) -> Result<Observed> {
     let record = value.get("RecordModel").ok_or_else(||anyhow!("ESA 响应缺少 RecordModel"))?;
-    ensure!(record.get("Proxied").and_then(Value::as_bool)==Some(true),"ESA 记录尚未开启代理加速，拒绝修改");
     let name = record.get("RecordName").and_then(Value::as_str).unwrap_or("");
     ensure!(record.get("RecordId").and_then(Value::as_i64).is_some_and(|n|n.to_string()==config.record_id),"ESA 响应记录 ID 与配置不符");
     ensure!(canonical_target(name)==config.domain,"ESA RecordId 对应的域名与配置不符");
-    let rtype = record.get("RecordType").and_then(Value::as_str).unwrap_or("");
-    ensure!(matches!(rtype,"A"|"AAAA"|"A/AAAA"|"CNAME"),"ESA 仅支持普通 A/AAAA/CNAME 源站记录");
-    let source_type = record.get("RecordSourceType").and_then(Value::as_str).unwrap_or("");
-    ensure!(source_type.is_empty() || source_type.eq_ignore_ascii_case("domain"),"ESA 暂不支持对象存储、源地址池或负载均衡记录");
+    let (rtype,target)=esa_managed_target(record)?;
     for o in &config.origins {
         ensure!(esa_type_matches(rtype,&o.target),"ESA 源站地址与现有记录类型不匹配（A/AAAA 混合记录仅支持单个 IPv4）");
     }
-    let target = record.pointer("/Data/Value").or_else(||record.pointer("/Data/value")).and_then(Value::as_str).ok_or_else(||anyhow!("ESA 记录缺少源站地址"))?;
-    ensure!(!target.contains(',')&&esa_type_matches(rtype,target),"ESA 当前记录包含多个地址或地址类型无效，拒绝覆盖");
     Ok(Observed { target:canonical_target(target),record_type:rtype.into(),request_id:request_id(value)?,metadata:record.clone() })
 }
 
@@ -266,6 +270,21 @@ mod tests {
         response["RecordModel"]["CustomPort"]=json!("on");let o=validate_esa_record(&c,&response).unwrap();
         let p=esa_update_params(&c,"192.0.2.2",&o).unwrap();assert_eq!(p["HttpPorts"],"80,8080");assert_eq!(p["HttpsPorts"],"443,8443");
         response["RecordModel"]["Data"]["Value"]=json!("192.0.2.1,192.0.2.2");assert!(validate_esa_record(&c,&response).is_err());
+    }
+    #[test]
+    fn esa_discovery_and_read_accept_only_single_ordinary_origins(){
+        let mut r=json!({"Proxied":true,"RecordType":"CNAME","RecordSourceType":"Domain","Data":{"Value":"origin.example.net"}});
+        assert_eq!(esa_managed_target(&r).unwrap(),("CNAME","origin.example.net"));
+        for kind in ["OSS","S3","LB","OP","tunnel_route"] {
+            r["RecordSourceType"]=json!(kind);
+            assert!(esa_managed_target(&r).is_err());
+        }
+        r["RecordSourceType"]=json!("");r["RecordType"]=json!("A/AAAA");
+        r["Data"]["Value"]=json!("192.0.2.1,2001:db8::1");
+        assert!(esa_managed_target(&r).is_err());
+        r["Data"]["Value"]=json!("192.0.2.1");
+        assert!(esa_managed_target(&r).is_ok());
+        r["Proxied"]=json!(false);assert!(esa_managed_target(&r).is_err());
     }
     #[test]
     fn acs3_matches_documented_signature(){

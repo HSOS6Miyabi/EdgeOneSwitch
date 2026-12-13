@@ -86,6 +86,11 @@ def main():
                 o.locator('[name=connect_ip]').fill('192.0.2.42');o.locator('[name=connect_mode]').select_option('independent');o.locator('[name=health_url]').fill('https://health-b.example.net/health');expect(o.locator('[name=connect_ip]')).to_have_count(0)
             if i==2:
                 o.locator('[name=connect_ip]').fill('192.0.2.43')
+        # A failed save belongs to the editor, independently of discovery feedback.
+        page.evaluate("""() => { const original=window.fetch;window.fetch=async(path,options={})=>{if(path==='/api/sites'&&options.method==='POST'){window.fetch=original;return {ok:false,status:400,json:async()=>({error:'站点配置无效'})}}return original(path,options)} }""")
+        form.get_by_role('button',name='保存配置').click()
+        expect(form.locator(':scope > .error')).to_have_text('站点配置无效')
+        expect(form.locator('#discover-feedback')).to_have_text('')
         o=form.locator('[data-origin="0"]');o.locator('[data-condition="0"] [data-field=kind]').select_option('http_status_or_transport');o.get_by_role('button',name='＋ 添加 AND 条件').click();o.locator('[data-condition="1"] [data-field=kind]').select_option('header_not_equals_or_no_response');o.locator('[data-condition="1"] [data-field=name]').fill('X-Maintenance');o.locator('[data-condition="1"] [data-field=value]').fill('true');capture_modal(page,'editor-esa.png');form.get_by_role('button',name='保存配置').click();expect(page.get_by_role('heading',name='Production web',exact=True)).to_be_visible();assert len(saved[-1]['origins'])==3 and saved[-1]['provider']=='esa';assert saved[-1]['origins'][0]['failure_conditions'][1]['name']=='X-Maintenance';assert saved[-1]['origins'][0]['connect_mode']=='direct';assert saved[-1]['origins'][1]['connect_mode']=='independent' and saved[-1]['origins'][1]['connect_ip']=='';assert saved[-1]['origins'][2]['connect_ip']=='192.0.2.43'
         page.get_by_role('button',name='暂停',exact=True).click();expect(page.get_by_role('button',name='启用',exact=True)).to_be_visible();assert not sites[0]['config']['enabled']
         page.get_by_role('button',name='启用',exact=True).click();expect(page.get_by_role('button',name='暂停',exact=True)).to_be_visible();assert sites[0]['config']['enabled']
