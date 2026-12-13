@@ -79,6 +79,10 @@ async fn alibaba(client: &Client, config: &Config, creds: &Credentials, method: 
 #[derive(Debug, Clone)]
 pub struct Observed { pub target: String, pub record_type: String, pub request_id: String, pub metadata: Value }
 
+fn esa_type_matches(rtype:&str,target:&str)->bool{
+    let ip=target.parse::<std::net::IpAddr>();
+    match rtype {"A"|"A/AAAA"=>ip.is_ok_and(|v|v.is_ipv4()),"AAAA"=>ip.is_ok_and(|v|v.is_ipv6()),"CNAME"=>ip.is_err()&&crate::model::valid_target(target),_=>false}
+}
 fn validate_esa_record(config: &Config, value: &Value) -> Result<Observed> {
     let record = value.get("RecordModel").ok_or_else(||anyhow!("ESA 响应缺少 RecordModel"))?;
     ensure!(record.get("Proxied").and_then(Value::as_bool)==Some(true),"ESA 记录尚未开启代理加速，拒绝修改");
@@ -90,12 +94,34 @@ fn validate_esa_record(config: &Config, value: &Value) -> Result<Observed> {
     let source_type = record.get("RecordSourceType").and_then(Value::as_str).unwrap_or("");
     ensure!(source_type.is_empty() || source_type.eq_ignore_ascii_case("domain"),"ESA 暂不支持对象存储、源地址池或负载均衡记录");
     for o in &config.origins {
-        let ip = o.target.parse::<std::net::IpAddr>();
-        ensure!(match rtype {"A"|"A/AAAA"=>ip.as_ref().is_ok_and(|v|v.is_ipv4()),"AAAA"=>ip.as_ref().is_ok_and(|v|v.is_ipv6()),"CNAME"=>ip.is_err(),_=>false},"ESA 源站地址与现有记录类型不匹配（A/AAAA 混合记录仅支持单个 IPv4）");
+        ensure!(esa_type_matches(rtype,&o.target),"ESA 源站地址与现有记录类型不匹配（A/AAAA 混合记录仅支持单个 IPv4）");
     }
     let target = record.pointer("/Data/Value").or_else(||record.pointer("/Data/value")).and_then(Value::as_str).ok_or_else(||anyhow!("ESA 记录缺少源站地址"))?;
-    ensure!(!target.contains(','),"ESA 当前记录包含多个地址，拒绝覆盖");
+    ensure!(!target.contains(',')&&esa_type_matches(rtype,target),"ESA 当前记录包含多个地址或地址类型无效，拒绝覆盖");
     Ok(Observed { target:canonical_target(target),record_type:rtype.into(),request_id:request_id(value)?,metadata:record.clone() })
+}
+
+fn esa_update_params(config:&Config,target:&str,observed:&Observed)->Result<BTreeMap<String,String>>{
+    ensure!(esa_type_matches(&observed.record_type,target),"ESA 目标源站与记录类型不符");
+    let mut params=BTreeMap::from([
+        ("RecordId".into(),config.record_id.clone()),("Type".into(),observed.record_type.clone()),("Proxied".into(),"true".into()),("Data".into(),json!({"Value":target}).to_string())
+    ]);
+    if observed.record_type=="CNAME" {
+        params.insert("SourceType".into(),"Domain".into());
+        if let Some(host)=observed.metadata.get("HostPolicy").and_then(Value::as_str).filter(|s|!s.is_empty()){params.insert("HostPolicy".into(),host.into());}
+    }
+    // GetRecord may return default port lists even with CustomPort=off.
+    // Only resubmit port lists when custom ports are actually enabled.
+    if observed.metadata.get("CustomPort").and_then(Value::as_str)==Some("on"){
+        for k in ["HttpPorts","HttpsPorts"]{
+            if let Some(s)=observed.metadata.get(k).and_then(Value::as_str).filter(|s|!s.is_empty()){params.insert(k.into(),s.into());}
+        }
+    }
+    for k in ["BizName","Comment"]{
+        if let Some(s)=observed.metadata.get(k).and_then(Value::as_str).filter(|s|!s.is_empty()){params.insert(k.into(),s.into());}
+    }
+    if let Some(ttl)=observed.metadata.get("Ttl").and_then(Value::as_i64){params.insert("Ttl".into(),ttl.to_string());}
+    Ok(params)
 }
 
 // Classic CDN adapters manage one ordinary origin and preserve other origin attributes.
@@ -205,15 +231,7 @@ pub async fn write(client: &Client, config: &Config, creds: &Credentials, target
             request_id(&v)
         }
         Provider::Esa => {
-            let mut params = BTreeMap::from([
-                ("RecordId".into(),config.record_id.clone()),("Type".into(),observed.record_type.clone()),("Proxied".into(),"true".into()),("Data".into(),json!({"Value":target}).to_string()),
-            ]);
-            if observed.record_type=="CNAME" {params.insert("SourceType".into(),"Domain".into());}
-            // Preserve the existing settings returned by GetRecord; only the origin value is changed.
-            for k in ["BizName","HostPolicy","HttpPorts","HttpsPorts","Comment"] {
-                if let Some(s) = observed.metadata.get(k).and_then(Value::as_str).filter(|s|!s.is_empty()) { params.insert(k.into(),s.into()); }
-            }
-            if let Some(ttl) = observed.metadata.get("Ttl").and_then(Value::as_i64) { params.insert("Ttl".into(),ttl.to_string()); }
+            let params=esa_update_params(config,target,observed)?;
             let v = alibaba(client,config,creds,Method::POST,"UpdateRecord",params).await?; request_id(&v)
         }
         Provider::TencentCdn => {
@@ -232,6 +250,29 @@ pub async fn write(client: &Client, config: &Config, creds: &Credentials, target
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn esa_update_preserves_custom_ports_only_when_enabled(){
+        let mut c=crate::tests::config();c.provider=Provider::Esa;c.record_id="42".into();
+        let mut response=json!({"RequestId":"request","RecordModel":{"RecordId":42,"RecordName":c.domain,"RecordType":"A/AAAA","Proxied":true,"Data":{"Value":"192.0.2.1"},"Ttl":1,"BizName":"web","HostPolicy":"follow_hostname","CustomPort":"off","HttpPorts":"80,8080","HttpsPorts":"443,8443"}});
+        let o=validate_esa_record(&c,&response).unwrap();let p=esa_update_params(&c,"192.0.2.2",&o).unwrap();
+        assert_eq!(p["Data"],r#"{"Value":"192.0.2.2"}"#);
+        assert_eq!(p["Ttl"],"1");assert!(!p.contains_key("HttpPorts")&&!p.contains_key("HttpsPorts")&&!p.contains_key("HostPolicy"));
+        response["RecordModel"]["CustomPort"]=json!("on");let o=validate_esa_record(&c,&response).unwrap();
+        let p=esa_update_params(&c,"192.0.2.2",&o).unwrap();assert_eq!(p["HttpPorts"],"80,8080");assert_eq!(p["HttpsPorts"],"443,8443");
+        response["RecordModel"]["Data"]["Value"]=json!("192.0.2.1,192.0.2.2");assert!(validate_esa_record(&c,&response).is_err());
+    }
+    #[test]
+    fn acs3_matches_documented_signature(){
+        // Alibaba Cloud's published ACS3 example uses placeholder credentials.
+        let creds=Credentials{access_id:"YourAccessKeyId".into(),secret_key:"YourAccessKeySecret".into()};
+        let headers=BTreeMap::from([
+            ("host".into(),"ecs.cn-shanghai.aliyuncs.com".into()),("x-acs-action".into(),"RunInstances".into()),
+            ("x-acs-content-sha256".into(),sha(b"")),("x-acs-date".into(),"2023-10-26T10:22:32Z".into()),
+            ("x-acs-signature-nonce".into(),"3156853299f313e23d1673dc12e1703d".into()),("x-acs-version".into(),"2014-05-26".into())
+        ]);
+        let auth=acs3_authorization("POST","ImageId=win2019_1809_x64_dtc_zh-cn_40G_alibase_20230811.vhd&RegionId=cn-shanghai",&headers,&creds);
+        assert_eq!(auth.rsplit_once('=').unwrap().1,"06563a9e1b43f5dfe96b81484da74bceab24a1d853912eee15083a6f0f3283c0");
+    }
     #[test]
     fn query_encoding() {
         assert_eq!(encoded_query(&BTreeMap::from([("Data".into(),"{\"Value\":\"a b.example\"}".into()),("RecordId".into(),"42".into())])),"Data=%7B%22Value%22%3A%22a%20b.example%22%7D&RecordId=42");

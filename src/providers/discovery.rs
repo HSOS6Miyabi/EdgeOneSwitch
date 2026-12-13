@@ -15,6 +15,17 @@ pub struct DiscoverInput{
     #[serde(default)] pub cursor:String,
 }
 const PAGE:u64=100;
+fn page_size(provider:Provider,scope:&str)->u64{
+    // Cloudflare List Zones accepts 5–50; DNS record lists have a different limit.
+    if provider==Provider::Cloudflare&&scope.is_empty(){50}else{PAGE}
+}
+fn page_number_and_size(provider:Provider,scope:&str,offset:u64)->Result<(u64,u64)>{
+    let size=page_size(provider,scope);
+    if !matches!(provider,Provider::Edgeone|Provider::TencentCdn|Provider::Cloudfront){
+        ensure!(offset%size==0,"分页偏移无效");
+    }
+    Ok((offset/size+1,size))
+}
 fn field<'a>(v:&'a Value,k:&str)->&'a str {v.get(k).and_then(Value::as_str).unwrap_or("")}
 fn number_id(v:&Value,k:&str)->String {v.get(k).and_then(Value::as_u64).map(|x|x.to_string()).unwrap_or_else(||field(v,k).into())}
 fn array<'a>(v:&'a Value,key:&str)->Result<&'a Vec<Value>>{v.pointer(key).and_then(Value::as_array).ok_or_else(||anyhow!("云端列表响应缺少预期字段"))}
@@ -44,11 +55,11 @@ pub async fn discover(client:&Client,i:&DiscoverInput,c:&Credentials)->Result<Va
     c.validate_for(i.provider)?;
     ensure!(i.scope.is_empty()||valid_scope(&i.scope),"资源范围 ID 无效");
     let group_only=i.cursor.starts_with("groups:");
+    ensure!(!group_only||(i.provider==Provider::Edgeone&&!i.scope.is_empty()),"源站组分页仅适用于已选定的 EO 站点");
     let cursor=i.cursor.strip_prefix("groups:").unwrap_or(&i.cursor);
     let offset=if cursor.is_empty(){0}else if i.provider==Provider::Cloudfront{0}else{cursor.parse::<u64>().map_err(|_|anyhow!("分页参数无效"))?};
     ensure!(offset<=100000,"分页超出范围");
-    if i.provider!=Provider::Cloudfront {ensure!(offset%PAGE==0||i.provider==Provider::Edgeone||i.provider==Provider::TencentCdn,"分页偏移无效");}
-    let pnum=offset/PAGE+1;
+    let (pnum,size)=page_number_and_size(i.provider,&i.scope,offset)?;
     let mut groups=Vec::new();let mut group_next=None;
     match i.provider{
         Provider::Edgeone=>{
@@ -96,21 +107,21 @@ pub async fn discover(client:&Client,i:&DiscoverInput,c:&Credentials)->Result<Va
                 ensure!(i.scope.len()==32&&i.scope.bytes().all(|b|b.is_ascii_hexdigit()),"Cloudflare Zone ID 无效");
                 format!("https://api.cloudflare.com/client/v4/zones/{}/dns_records",i.scope)
             };
-            let v=json_get(client.get(base).bearer_auth(&c.secret_key).query(&[("page",pnum),("per_page",PAGE)])).await?;
+            let v=json_get(client.get(base).bearer_auth(&c.secret_key).query(&[("page",pnum),("per_page",size)])).await?;
             ensure!(v["success"]==true,"Cloudflare 列表查询未成功");
             let a=array(&v,"/result")?;
             let items=if i.scope.is_empty(){a.iter().map(|z|scope_item(field(z,"id"),field(z,"name"))).collect()}else{
                 a.iter().filter(|z|z["proxied"]==true&&matches!(field(z,"type"),"A"|"AAAA"|"CNAME")).filter_map(|z|domain_item(field(z,"name"),&i.scope,field(z,"id"),"","proxied",field(z,"type"),field(z,"content"))).collect()
             };
-            let next=if v.pointer("/result_info/total_pages").and_then(Value::as_u64).is_some_and(|n|n>pnum){Some((offset+PAGE).to_string())}else{None};
+            let next=if v.pointer("/result_info/total_pages").and_then(Value::as_u64).is_some_and(|n|n>pnum){Some((offset+size).to_string())}else{None};
             Ok(result(if i.scope.is_empty(){"scopes"}else{"domains"},items,next,groups,None))
         },
         Provider::Bunny=>{
             let v=json_get(client.get("https://api.bunny.net/pullzone").header("AccessKey",&c.secret_key).query(&[("page",pnum),("perPage",PAGE)])).await?;
             let a=array(&v,"/Items")?;let mut items=Vec::new();
             for z in a{
-                let id=number_id(z,"Id");let origin=url::Url::parse(field(z,"OriginUrl")).ok().and_then(|u|u.host_str().map(str::to_owned)).unwrap_or_default();
-                if let Some(h)=z["Hostnames"].as_array(){for host in h{if let Some(x)=domain_item(field(host,"Value"),"",&id,"",if z["Enabled"]==false{"disabled"}else{"active"},"", &origin){items.push(x);}}}
+                let id=number_id(z,"Id");let origin=url::Url::parse(field(z,"OriginUrl")).ok().and_then(|u|crate::model::url_host(&u).ok()).unwrap_or_default();
+                if let Some(h)=z["Hostnames"].as_array(){for host in h{if let Some(x)=domain_item(field(host,"Value"),"",&id,field(z,"CnameDomain"),if z["Enabled"]==false||z["Suspended"]==true{"disabled"}else{"active"},"", &origin){items.push(x);}}}
             }
             Ok(result("domains",items,if v["HasMoreItems"]==true{Some((offset+PAGE).to_string())}else{None},groups,None))
         },
@@ -133,13 +144,15 @@ pub async fn discover(client:&Client,i:&DiscoverInput,c:&Credentials)->Result<Va
             for(k,v)in headers{req=req.header(k.as_str(),v);}
             let response=req.send().await.map_err(transport_error)?;ensure!(response.status().is_success(),"CloudFront 列表 HTTP {}",response.status().as_u16());
             let xml=response.text().await.map_err(transport_error)?;let doc=Document::parse(&xml).map_err(|_|anyhow!("CloudFront 列表 XML 无效"))?;let root=doc.root_element();
+            ensure!(root.has_tag_name("DistributionList"),"CloudFront 列表响应缺少 DistributionList");
             let mut items=Vec::new();for z in root.descendants().filter(|n|n.has_tag_name("DistributionSummary")){
                 let get=|k:&str|z.children().find(|n|n.has_tag_name(k)).and_then(|n|n.text()).unwrap_or("");
                 if let Some(aliases)=z.children().find(|n|n.has_tag_name("Aliases")){
                     for n in aliases.descendants().filter(|n|n.has_tag_name("CNAME")){if let Some(x)=domain_item(n.text().unwrap_or(""),get("Id"),"",get("DomainName"),get("Status"),"",""){items.push(x);}}
                 }
             }
-            let next=root.children().find(|n|n.has_tag_name("NextMarker")).and_then(|n|n.text()).filter(|s|!s.is_empty()).map(str::to_owned);
+            let truncated=root.children().find(|n|n.has_tag_name("IsTruncated")).and_then(|n|n.text())==Some("true");
+            let next=if truncated{Some(root.children().find(|n|n.has_tag_name("NextMarker")).and_then(|n|n.text()).filter(|s|valid_scope(s)&&*s!=cursor).ok_or_else(||anyhow!("CloudFront 分页响应缺少有效 NextMarker"))?.to_owned())}else{None};
             Ok(result("domains",items,next,groups,None))
         },
     }
@@ -147,6 +160,12 @@ pub async fn discover(client:&Client,i:&DiscoverInput,c:&Credentials)->Result<Va
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn official_pagination_limits(){
+        assert_eq!(page_number_and_size(Provider::Cloudflare,"",0).unwrap(),(1,50));
+        assert_eq!(page_number_and_size(Provider::Cloudflare,"",50).unwrap(),(2,50));
+        assert!(page_number_and_size(Provider::Cloudflare,"",51).is_err());
+        assert_eq!(page_number_and_size(Provider::Cloudflare,"aabb",100).unwrap(),(2,100));
+    }
     #[test]fn pagination_and_sanitized_domain(){
         assert_eq!(page(&json!({"TotalCount":105}),"TotalCount",0,100),Some("100".into()));
         assert_eq!(page(&json!({"TotalCount":105}),"TotalCount",100,5),None);

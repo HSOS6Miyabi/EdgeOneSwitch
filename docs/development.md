@@ -57,7 +57,14 @@ TEST_ENV_DB=postgresql python tests/frontend.py
 
 缺少浏览器系统依赖时按 Playwright 文档安装；Linux 上可使用 python -m playwright install --with-deps chromium。也可用 CHROMIUM_PATH 指定已安装的 Chromium。中文字体建议安装 Noto Sans CJK。
 
-浏览器测试通过模拟 API 响应展示多网站、多供应商、监控状态和历史数据，检查真实前端交互、表单及响应式布局。生成的截图使用测试数据，不包含实际云账号密钥。
+`tests/frontend.py` 通过模拟 API 响应验证多网站、多供应商、资源发现、监控状态和历史数据，检查前端交互、表单及响应式布局。`tests/live_frontend.py` 启动实际 Rust 可执行文件，使用临时 SQLite 数据库、本地 HTTP 源站及 SMTP 测试服务器，验证真实浏览器请求、权限检查、表单保存、组级健康检查、故障切换与恢复、报告以及测试邮件。运行方式：
+
+```bash
+cargo build --release
+SCREENSHOT_DIR=ui-screens python tests/live_frontend.py target/release/originpilot
+```
+
+生成的截图使用测试数据，不包含实际云账号密钥。
 
 ## 3. 管理接口
 
@@ -108,7 +115,7 @@ TEST_ENV_DB=postgresql python tests/frontend.py
 
 ## 6. GitHub Actions
 
-main 分支更新或手动触发时，分别在 Linux amd64 和 arm64 构建环境执行 Rust release 测试、生成可执行文件、执行数据库及服务集成测试。单独的 Chromium 任务执行两种初始化方式与界面测试并上传截图。
+main 分支更新或手动触发时，分别在 Linux amd64 和 arm64 构建环境执行 Rust release 测试、生成可执行文件、执行数据库及服务集成测试。单独的 Chromium 任务执行两种初始化方式与界面测试，下载已构建的 AMD64 可执行文件完成真实前后端联调，并上传截图。
 
 全部构建和测试任务成功后，publish 任务下载两个架构的可执行文件，生成压缩包和 SHA256SUMS；Docker 发布阶段使用 Dockerfile.release 复用这些可执行文件，无须再次编译 Rust。
 

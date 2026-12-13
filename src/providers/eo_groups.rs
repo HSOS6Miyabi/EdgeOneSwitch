@@ -59,7 +59,10 @@ pub(super) async fn read(client:&Client,cfg:&Config,creds:&Credentials,origin:&V
             let group=group_by_id(&v,id)?;
             verify_members(group,cfg.origins.iter().map(|o|o.target.clone()))?;
             exclusive_reference(group,cfg)?;
-            Ok(Observed{target:active_member(group)?,record_type:"ORIGIN_GROUP_MEMBERS".into(),request_id:request_id(&v)?,metadata:group.clone()})
+            let active=active_member(group)?;
+            // Validate the writable representation before accepting automatic mode.
+            weight_payload(group,cfg,&active)?;
+            Ok(Observed{target:active,record_type:"ORIGIN_GROUP_MEMBERS".into(),request_id:request_id(&v)?,metadata:group.clone()})
         }
         OriginMode::GroupSwitch=>{
             let ids:Vec<_>=cfg.origins.iter().map(|o|o.target.clone()).collect();
@@ -83,8 +86,16 @@ fn weight_payload(group:&Value,cfg:&Config,target:&str)->Result<Value>{
         out.push(item);
     }
     let mut p=json!({"ZoneId":cfg.zone_id,"GroupId":cfg.origin_group_id,"Records":out});
-    if let Some(h)=group.get("HostHeader").and_then(Value::as_str){p["HostHeader"]=json!(h);}
+    if group["Type"]=="HTTP" {
+        let host=group.get("HostHeader").and_then(Value::as_str).ok_or_else(||anyhow!("EO HTTP 源站组未返回 HostHeader，无法安全更新权重"))?;
+        p["HostHeader"]=json!(host);
+    }
     Ok(p)
+}
+fn group_switch_payload(cfg:&Config,target:&str,observed:&Observed)->Result<Value>{
+    ensure!(observed.record_type=="ORIGIN_GROUP"&&valid_group_id(target)&&cfg.by_target(target).is_some(),"无效的整组切换目标");
+    // OriginInfo.HostHeader is accepted only for IP_DOMAIN by the EO API.
+    Ok(json!({"ZoneId":cfg.zone_id,"DomainName":cfg.domain,"OriginInfo":{"OriginType":"ORIGIN_GROUP","Origin":target}}))
 }
 pub(super) async fn write(client:&Client,cfg:&Config,creds:&Credentials,target:&str,observed:&Observed)->Result<String>{
     match cfg.origin_mode {
@@ -96,10 +107,7 @@ pub(super) async fn write(client:&Client,cfg:&Config,creds:&Credentials,target:&
         }
         OriginMode::GroupSwitch=>{
             ensure!(observed.record_type=="ORIGIN_GROUP"&&valid_group_id(target),"无效的整组切换目标");
-            let mut origin=json!({"OriginType":"ORIGIN_GROUP","Origin":target});
-            let host=if cfg.origin_host.is_empty(){observed.metadata.get("HostHeader").and_then(Value::as_str).unwrap_or("")}else{&cfg.origin_host};
-            if !host.is_empty(){origin["HostHeader"]=json!(host);}
-            let v=tencent(client,creds,"ModifyAccelerationDomain",json!({"ZoneId":cfg.zone_id,"DomainName":cfg.domain,"OriginInfo":origin})).await?;
+            let v=tencent(client,creds,"ModifyAccelerationDomain",group_switch_payload(cfg,target,observed)?).await?;
             request_id(&v)
         }
         OriginMode::Direct=>bail!("无效源站模式")
@@ -114,11 +122,24 @@ pub(super) fn public_group(g:&Value)->Option<Value>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn group_switch_only_sends_supported_origin_fields(){
+        let mut c=crate::tests::config();c.origin_mode=OriginMode::GroupSwitch;
+        c.origins[0].target="origin-primary".into();c.origins[1].target="origin-backup".into();
+        c.origin_host="legacy.example.net".into();
+        let observed=Observed{target:"origin-primary".into(),record_type:"ORIGIN_GROUP".into(),request_id:"req".into(),metadata:json!({"OriginType":"ORIGIN_GROUP","Origin":"origin-primary","HostHeader":"old.example.net"})};
+        let p=group_switch_payload(&c,"origin-backup",&observed).unwrap();
+        assert_eq!(p["OriginInfo"],json!({"OriginType":"ORIGIN_GROUP","Origin":"origin-backup"}));
+        assert!(group_switch_payload(&c,"origin-other",&observed).is_err());
+    }
     #[test]fn safe_weights(){
         let mut c=crate::tests::config();c.origin_mode=OriginMode::GroupMembers;c.origin_group_id="og-test".into();
         let mut g=json!({"GroupId":"og-test","Type":"HTTP","HostHeader":"origin.example.com","References":[{"InstanceType":"acceleration-domain","InstanceName":c.domain,"ZoneId":c.zone_id}],"Records":[{"Record":"192.0.2.1","Type":"IP_DOMAIN","Weight":100,"RecordId":"r1"},{"Record":"192.0.2.2","Type":"IP_DOMAIN","Weight":0},{"Record":"192.0.2.3","Type":"IP_DOMAIN","Weight":0}]});
         assert_eq!(active_member(&g).unwrap(),"192.0.2.1");
         let p=weight_payload(&g,&c,"192.0.2.2").unwrap();assert_eq!(p["Records"][0]["Weight"],0);assert_eq!(p["Records"][1]["Weight"],100);assert_eq!(p["Records"][0]["RecordId"],"r1");assert_eq!(p["HostHeader"],"origin.example.com");
+        let mut general=g.clone();general["Type"]=json!("GENERAL");
+        assert!(weight_payload(&general,&c,"192.0.2.2").unwrap().get("HostHeader").is_none());
+        let mut incomplete=g.clone();incomplete.as_object_mut().unwrap().remove("HostHeader");
+        assert!(weight_payload(&incomplete,&c,"192.0.2.2").is_err());
         g["Records"][2]["Weight"]=json!(100);assert!(weight_payload(&g,&c,"192.0.2.2").is_err());
         g["Records"][2]["Weight"]=json!(0);g["References"].as_array_mut().unwrap().push(json!({}));assert!(weight_payload(&g,&c,"192.0.2.2").is_err());
     }
