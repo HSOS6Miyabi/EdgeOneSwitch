@@ -197,6 +197,7 @@ def run(binary):
                         expect(mail.locator("[name=recipients]")).to_have_value("ops@example.com")
                         page.locator("#smtp-test").click()
                         expect(page.locator("#smtp-result")).to_have_text("SMTP 已受理测试邮件",timeout=35000)
+                        expect(mail.locator(".error")).to_have_text("")
                         assert len(relay.messages)==1
                         if screenshots:page.locator("#modal").screenshot(path=str(pathlib.Path(screenshots)/"live-smtp.png"))
                         page.locator("#modal").get_by_role("button",name="关闭").click()
