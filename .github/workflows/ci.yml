@@ -1,0 +1,127 @@
+name: Build, test and publish
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: originpilot-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container: rust:1-bookworm
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: originpilot
+          POSTGRES_PASSWORD: ci-only-password
+          POSTGRES_DB: originpilot
+        options: >-
+          --health-cmd "pg_isready -U originpilot -d originpilot"
+          --health-interval 5s --health-timeout 5s --health-retries 15
+    env:
+      TEST_POSTGRES_URL: postgres://originpilot:ci-only-password@postgres:5432/originpilot
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve dependencies
+        run: cargo generate-lockfile
+      - name: Cache Rust dependencies and compiled artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-${{ matrix.arch }}-bookworm
+      - name: Install integration test utilities
+        run: apt-get update && apt-get install -y --no-install-recommends python3 nodejs
+      - name: Test release profile
+        run: cargo test --release --locked
+      - name: Build release executable
+        run: cargo build --release --locked
+      - name: Validate frontend and run service integration test
+        run: |
+          node --check web/app.js
+          python3 tests/sqlite_schema.py
+          python3 tests/integration.py target/release/originpilot
+      - name: Prepare executable for publication
+        run: |
+          mkdir -p dist/linux-${{ matrix.arch }}
+          cp target/release/originpilot dist/linux-${{ matrix.arch }}/originpilot
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/linux-${{ matrix.arch }}/originpilot
+          if-no-files-found: error
+          retention-days: 7
+  publish:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: linux-*
+      - name: Compute release metadata and archives
+        id: meta
+        shell: bash
+        env:
+          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          tag="v${version}-build.${GITHUB_RUN_NUMBER}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          test -n "$DOCKER_USERNAME"
+          image="${DOCKER_USERNAME,,}/edgeoneswitch"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          mkdir release
+          for arch in amd64 arm64; do
+            chmod 755 "dist/linux-$arch/originpilot"
+            tar -C "dist/linux-$arch" -czf "release/originpilot-linux-$arch.tar.gz" originpilot
+          done
+          (cd release && sha256sum *.tar.gz > SHA256SUMS)
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+      - name: Publish multi-architecture image using tested executables
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.release
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image }}:latest
+            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
+            ${{ steps.meta.outputs.image }}:sha-${{ github.sha }}
+          cache-from: type=gha,scope=originpilot-runtime
+          cache-to: type=gha,mode=max,scope=originpilot-runtime
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          IMAGE: ${{ steps.meta.outputs.image }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release/* --clobber
+          else
+            gh release create "$TAG" release/* --target "$GITHUB_SHA" --title "OriginPilot $TAG" --notes "Docker: $IMAGE:$TAG. Linux amd64 and arm64."
+          fi

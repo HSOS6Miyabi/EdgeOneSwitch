@@ -1,0 +1,322 @@
+use anyhow::{ensure, Result};
+use serde::{Deserialize, Serialize};
+use std::{collections::{HashMap, HashSet}, net::IpAddr};
+use url::Url;
+use uuid::Uuid;
+
+pub fn now() -> i64 { chrono::Utc::now().timestamp() }
+pub fn id() -> String { Uuid::new_v4().to_string() }
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Provider { Edgeone, Esa }
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode { Monitor, Simulation, Automatic }
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionMode { #[default] Direct, Independent }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Origin {
+    pub id: String,
+    pub name: String,
+    pub target: String,
+    pub health_url: String,
+    #[serde(default)] pub connect_mode: ConnectionMode,
+    #[serde(default)] pub connect_ip: String,
+    #[serde(default)] pub host_header: String,
+    #[serde(default = "min_status")] pub status_min: u16,
+    #[serde(default = "max_status")] pub status_max: u16,
+    #[serde(default)] pub body_contains: String,
+    #[serde(default = "default_conditions")] pub failure_conditions: Vec<Condition>,
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConditionKind { Unavailable, TransportError, HttpStatus, HttpStatusOrTransport, HeaderPresent, HeaderAbsent, HeaderEquals, HeaderNotEquals, HeaderNotEqualsOrNoResponse, HeaderAbsentOrNoResponse, BodyContains, BodyNotContains, LatencyAtLeast }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Condition {
+    pub kind: ConditionKind,
+    #[serde(default)] pub name: String,
+    #[serde(default)] pub value: String,
+    #[serde(default)] pub min: u16,
+    #[serde(default)] pub max: u16,
+    #[serde(default)] pub milliseconds: u64,
+}
+fn default_conditions() -> Vec<Condition> { vec![Condition { kind: ConditionKind::Unavailable, name:String::new(), value:String::new(), min:0, max:0, milliseconds:0 }] }
+impl Condition {
+    pub fn validate(&self) -> Result<()> {
+        use ConditionKind::*;
+        match self.kind {
+            HttpStatus|HttpStatusOrTransport => ensure!((100..=599).contains(&self.min) && (self.min..=599).contains(&self.max), "切换条件的状态码范围无效"),
+            HeaderPresent|HeaderAbsent|HeaderEquals|HeaderNotEquals|HeaderNotEqualsOrNoResponse|HeaderAbsentOrNoResponse => {
+                ensure!(reqwest::header::HeaderName::from_bytes(self.name.as_bytes()).is_ok(), "响应头名称无效");
+                ensure!(self.value.len()<=1024 && reqwest::header::HeaderValue::from_str(&self.value).is_ok(), "响应头值无效");
+            },
+            BodyContains|BodyNotContains => ensure!(!self.value.is_empty() && self.value.len()<=1024,"响应文本长度应为 1–1024 字节"),
+            LatencyAtLeast => ensure!((1..=30000).contains(&self.milliseconds),"响应时间阈值应为 1–30000 毫秒"),
+            _ => {}
+        }
+        Ok(())
+    }
+}
+fn min_status() -> u16 { 200 }
+fn max_status() -> u16 { 299 }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Config {
+    pub name: String,
+    pub domain: String,
+    pub provider: Provider,
+    pub mode: Mode,
+    pub enabled: bool,
+    #[serde(default)] pub zone_id: String,
+    #[serde(default)] pub record_id: String,
+    #[serde(default = "default_region")] pub region: String,
+    #[serde(default)] pub origin_host: String,
+    #[serde(default)] pub public_url: String,
+    pub interval: u64,
+    pub timeout: u64,
+    pub failure_count: u32,
+    pub recovery_count: u32,
+    pub recovery_seconds: u64,
+    pub dwell_seconds: u64,
+    pub retry_seconds: u64,
+    pub confirm_seconds: u64,
+    pub origins: Vec<Origin>,
+}
+fn default_region() -> String { "cn-hangzhou".into() }
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Credentials { pub access_id: String, pub secret_key: String }
+#[derive(Deserialize)]
+pub struct SiteInput {
+    #[serde(flatten)] pub config: Config,
+    #[serde(default)] pub access_id: String,
+    #[serde(default)] pub secret_key: String,
+}
+
+pub fn canonical_target(s: &str) -> String {
+    s.parse::<IpAddr>().map(|ip| ip.to_string()).unwrap_or_else(|_| s.trim_end_matches('.').to_ascii_lowercase())
+}
+fn is_domain(s: &str) -> bool {
+    let s = s.trim_end_matches('.');
+    s.len() <= 253 && s.contains('.') && s.split('.').all(|p| {
+        !p.is_empty() && p.len() <= 63 && !p.starts_with('-') && !p.ends_with('-') && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    }) && s.parse::<IpAddr>().is_err()
+}
+pub fn valid_target(s: &str) -> bool { s.parse::<IpAddr>().is_ok() || is_domain(s) }
+pub fn url_host(url: &Url) -> Result<String> {
+    Ok(match url.host().ok_or_else(||anyhow::anyhow!("健康检查 URL 缺少主机"))? {
+        url::Host::Domain(host) => host.to_owned(),
+        url::Host::Ipv4(ip) => ip.to_string(),
+        url::Host::Ipv6(ip) => ip.to_string(),
+    })
+}
+
+pub fn allowed_probe_ip(ip: IpAddr) -> bool {
+    let v4 = match ip {
+        IpAddr::V4(v) => Some(v),
+        IpAddr::V6(v) => v.to_ipv4_mapped(),
+    };
+    if let Some(v) = v4 {
+        return !v.is_link_local() && v.octets() != [100,100,100,200];
+    }
+    match ip {
+        IpAddr::V6(v) => (v.segments()[0] & 0xffc0) != 0xfe80 && v != "fd00:ec2::254".parse::<std::net::Ipv6Addr>().expect("valid IPv6"),
+        _ => true,
+    }
+}
+
+impl Origin {
+    pub fn connection_target(&self, url: &Url) -> Result<String> {
+        let host = url_host(url)?;
+        let target = if self.connect_mode == ConnectionMode::Independent {
+            ensure!(self.connect_ip.is_empty(), "独立检查地址模式不能同时指定连接 IP");
+            host.clone()
+        } else if self.connect_ip.is_empty() {
+            self.target.clone()
+        } else {
+            self.connect_ip.parse::<IpAddr>()?.to_string()
+        };
+        if let Ok(ip) = target.parse::<IpAddr>() {
+            ensure!(allowed_probe_ip(ip), "不允许访问云实例元数据地址或链路本地地址");
+        } else {
+            ensure!(valid_target(&target), "实际连接地址无效");
+        }
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            ensure!(target.parse::<IpAddr>().ok() == Some(ip), "检查 URL 中的 IP 与实际连接 IP 不一致");
+        }
+        Ok(target)
+    }
+}
+
+fn valid_url(s: &str) -> Result<()> {
+    let u = Url::parse(s)?;
+    ensure!(matches!(u.scheme(), "http" | "https") && u.host_str().is_some(), "健康检查 URL 必须使用 HTTP 或 HTTPS");
+    ensure!(u.username().is_empty() && u.password().is_none() && u.fragment().is_none(), "URL 不得包含用户凭据或片段");
+    ensure!(s.len() <= 2048, "URL 过长");
+    if let Some(host) = u.host_str() {
+        ensure!(!host.starts_with("169.254.") && host != "100.100.100.200" && host != "metadata.google.internal", "不允许访问云实例元数据地址");
+    }
+    Ok(())
+}
+impl Config {
+    pub fn resource_key(&self) -> String {
+        match self.provider {
+            Provider::Edgeone => format!("eo:{}:{}", self.zone_id, self.domain.to_ascii_lowercase()),
+            Provider::Esa => format!("esa:{}:{}", self.region, self.record_id),
+        }
+    }
+    pub fn validate(&mut self, credentials: &Credentials) -> Result<()> {
+        self.name = self.name.trim().to_owned();
+        self.domain = self.domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        self.zone_id = self.zone_id.trim().to_owned();
+        self.record_id = self.record_id.trim().to_owned();
+        ensure!(!self.name.is_empty() && self.name.chars().count() <= 100, "请输入站点名称（最多 100 个字符）");
+        ensure!(is_domain(&self.domain), "请输入有效的加速域名（国际化域名使用 Punycode）");
+        ensure!((5..=3600).contains(&self.interval), "检查间隔应为 5–3600 秒");
+        ensure!((1..=30).contains(&self.timeout) && self.timeout < self.interval, "超时应为 1–30 秒且小于检查间隔");
+        ensure!((1..=20).contains(&self.failure_count) && (1..=20).contains(&self.recovery_count), "连续检查次数应为 1–20");
+        ensure!(self.recovery_seconds <= 86400 && self.dwell_seconds <= 86400, "恢复确认和回切等待不得超过 86400 秒");
+        ensure!((10..=3600).contains(&self.retry_seconds), "API 重试间隔应为 10–3600 秒");
+        ensure!((15..=3600).contains(&self.confirm_seconds), "配置确认等待应为 15–3600 秒");
+        ensure!((2..=16).contains(&self.origins.len()), "请配置 2–16 个源站，顺序代表优先级");
+        ensure!(self.origin_host.is_empty() || valid_target(&self.origin_host), "EO 回源 Host 必须为域名或 IP");
+        match self.provider {
+            Provider::Edgeone => ensure!(self.zone_id.starts_with("zone-") && self.zone_id.len() <= 100 && self.zone_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'), "请输入 EO ZoneId"),
+            Provider::Esa => {
+                ensure!(self.record_id.parse::<i64>().is_ok_and(|n| n > 0), "请输入 ESA RecordId（正整数）");
+                ensure!(matches!(self.region.as_str(), "cn-hangzhou" | "ap-southeast-1"), "ESA 区域无效");
+            }
+        }
+        if self.mode == Mode::Automatic {
+            ensure!(!credentials.access_id.trim().is_empty() && !credentials.secret_key.is_empty(), "自动切换需要云平台访问密钥");
+        }
+        ensure!(credentials.access_id.len() <= 256 && credentials.secret_key.len() <= 512, "访问密钥过长");
+        ensure!(credentials.access_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'), "访问密钥 ID 格式不正确");
+        if !self.public_url.is_empty() { valid_url(&self.public_url)?; }
+        let mut ids = HashSet::new();
+        let mut targets = HashSet::new();
+        let mut checks = HashSet::new();
+        for o in &mut self.origins {
+            if o.id.is_empty() { o.id = id(); }
+            ensure!(Uuid::parse_str(&o.id).is_ok() && ids.insert(o.id.clone()), "源站标识重复或无效");
+            o.name = o.name.trim().to_owned();
+            o.target = canonical_target(o.target.trim());
+            ensure!(!o.name.is_empty() && o.name.chars().count() <= 100, "请输入源站名称");
+            ensure!(valid_target(&o.target) && targets.insert(o.target.clone()), "源站地址必须为唯一的 IP 或域名");
+            ensure!(o.target != self.domain, "源站地址不得等于加速域名");
+            valid_url(&o.health_url)?;
+            o.connect_ip = o.connect_ip.trim().to_owned();
+            let url = Url::parse(&o.health_url)?;
+            let url_host = url_host(&url)?;
+            if o.connect_mode == ConnectionMode::Independent {
+                ensure!(o.connect_ip.is_empty(), "独立检查地址模式不能同时指定连接 IP");
+                ensure!(canonical_target(&url_host) != self.domain, "独立检查地址不得使用加速域名");
+            }
+            let target = o.connection_target(&url)?;
+            ensure!(checks.insert((canonical_target(&target),url.to_string(),o.host_header.to_ascii_lowercase())), "不同源站不能使用完全相同的检查连接地址、URL 和 Host");
+            ensure!(o.host_header.is_empty() || valid_target(&o.host_header), "检查 Host 必须为域名或 IP");
+            ensure!((100..=599).contains(&o.status_min) && (o.status_min..=599).contains(&o.status_max), "HTTP 状态码范围无效");
+            ensure!(o.body_contains.len() <= 1024, "响应匹配文本过长");
+            ensure!((1..=16).contains(&o.failure_conditions.len()),"每个源站需要 1–16 项切换条件");
+            for c in &o.failure_conditions { c.validate()?; }
+        }
+        if self.provider == Provider::Esa {
+            let domains = self.origins.iter().all(|o| is_domain(&o.target));
+            let ips = self.origins.iter().all(|o| o.target.parse::<IpAddr>().is_ok());
+            ensure!(domains || ips, "ESA 源站必须全部为域名或全部为 IP；切换不改变记录类型");
+        }
+        Ok(())
+    }
+    pub fn origin(&self, origin_id: &str) -> Option<&Origin> { self.origins.iter().find(|o| o.id == origin_id) }
+    pub fn by_target(&self, target: &str) -> Option<&Origin> {
+        let target = canonical_target(target);
+        self.origins.iter().find(|o| o.target == target)
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Sample { pub ts: i64, pub ok: bool, #[serde(default)] pub eligible: bool, pub latency: i64, pub status_code: i64, pub detail: String, #[serde(default)] pub conditions: Vec<bool> }
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthStatus { #[default] Unknown, Healthy, Unhealthy, Suppressed }
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Health {
+    pub status: HealthStatus,
+    pub successes: u32,
+    pub failures: u32,
+    pub good_since: i64,
+    pub last: Option<Sample>,
+}
+impl Health {
+    pub fn observe(&mut self, sample: Sample, config: &Config) -> bool {
+        let old = self.status;
+        if self.last.as_ref().is_some_and(|l| sample.ts.saturating_sub(l.ts) > (config.interval * 3 + config.timeout) as i64) {
+            *self = Self::default();
+        }
+        if sample.ok {
+            if self.successes == 0 { self.good_since = sample.ts; }
+            self.successes = self.successes.saturating_add(1);
+            self.failures = 0;
+            if self.successes >= config.recovery_count { self.status = HealthStatus::Healthy; }
+        } else if sample.eligible {
+            self.failures = self.failures.saturating_add(1);
+            self.successes = 0;
+            self.good_since = 0;
+            if self.failures >= config.failure_count { self.status = HealthStatus::Unhealthy; }
+        } else {
+            self.failures=0; self.successes=0; self.good_since=0; self.status=HealthStatus::Suppressed;
+        }
+        self.last = Some(sample);
+        old != self.status
+    }
+    pub fn ready(&self, config: &Config, t: i64, stable: bool) -> bool {
+        self.status == HealthStatus::Healthy && self.successes >= config.recovery_count && self.last.as_ref().is_some_and(|l| l.ok && t.saturating_sub(l.ts) <= (config.interval * 3 + config.timeout) as i64) && (!stable || t.saturating_sub(self.good_since) >= config.recovery_seconds as i64)
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Pending { pub from: String, pub to: String, pub since: i64, pub request_id: String }
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Runtime {
+    pub active: Option<String>,
+    pub observed_target: String,
+    pub health: HashMap<String, Health>,
+    pub public: Option<Sample>,
+    pub last_cycle: i64,
+    pub last_switch: i64,
+    pub last_attempt: i64,
+    pub last_cloud: i64,
+    pub last_cloud_attempt: i64,
+    pub pending: Option<Pending>,
+    pub status: String,
+    pub cloud_error: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Decision { Stay, NoHealthy, Wait, Switch(String) }
+
+// The order of origins is the sole traffic preference. Backups never receive traffic while a stable higher-priority origin is selected.
+pub fn decide(config: &Config, runtime: &Runtime, t: i64) -> Decision {
+    if runtime.pending.is_some() { return Decision::Wait; }
+    let Some(current) = runtime.active.as_deref() else { return Decision::Wait; };
+    let Some(rank) = config.origins.iter().position(|o| o.id == current) else { return Decision::Wait; };
+    let Some(active) = runtime.health.get(current) else { return Decision::Wait; };
+    if active.status == HealthStatus::Unhealthy && active.failures >= config.failure_count && active.last.as_ref().is_some_and(|s| !s.ok && s.eligible && t.saturating_sub(s.ts)<=(config.interval*3+config.timeout) as i64) {
+        return config.origins.iter().filter(|o| o.id != current).find(|o| runtime.health.get(&o.id).is_some_and(|h| h.ready(config, t, false))).map(|o| Decision::Switch(o.id.clone())).unwrap_or(Decision::NoHealthy);
+    }
+    if active.status == HealthStatus::Unknown && rank == 0 { return Decision::Wait; }
+    if t.saturating_sub(runtime.last_switch) < config.dwell_seconds as i64 { return Decision::Stay; }
+    config.origins.iter().take(rank).find(|o| runtime.health.get(&o.id).is_some_and(|h| h.ready(config, t, true))).map(|o| Decision::Switch(o.id.clone())).unwrap_or(Decision::Stay)
+}
+
+#[derive(Clone, Serialize)]
+pub struct Site { pub id: String, pub config: Config, pub runtime: Runtime, pub has_credentials: bool }
+#[derive(Clone, Serialize)]
+pub struct Event { pub id: String, pub site_id: String, pub ts: i64, pub kind: String, pub message: String, pub from_origin: String, pub to_origin: String, pub request_id: String }
+impl Event {
+    pub fn new(site: &str, kind: &str, message: impl Into<String>) -> Self { Self { id: id(), site_id: site.into(), ts: now(), kind: kind.into(), message: message.into(), from_origin: String::new(), to_origin: String::new(), request_id: String::new() } }
+    pub fn transition(mut self, from: &str, to: &str, request_id: &str) -> Self { self.from_origin = from.into(); self.to_origin = to.into(); self.request_id = request_id.into(); self }
+}

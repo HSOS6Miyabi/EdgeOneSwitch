@@ -1,0 +1,41 @@
+use super::*;
+use reqwest::header::{HeaderMap,HeaderValue};
+use std::sync::atomic::{AtomicUsize,Ordering};
+fn condition(kind:ConditionKind)->Condition{Condition{kind,name:"x-maintenance".into(),value:"true".into(),min:500,max:599,milliseconds:1000}}
+fn config()->Config {Config {name:"test".into(),domain:"www.example.com".into(),provider:Provider::Edgeone,mode:Mode::Simulation,enabled:true,zone_id:"zone-test".into(),record_id:String::new(),region:"cn-hangzhou".into(),origin_host:String::new(),public_url:String::new(),interval:5,timeout:2,failure_count:2,recovery_count:2,recovery_seconds:10,dwell_seconds:10,retry_seconds:10,confirm_seconds:30,origins:(0..3).map(|i|Origin{id:id(),name:format!("P{}",i+1),target:format!("192.0.2.{}",i+1),health_url:"http://127.0.0.1:1/health".into(),connect_mode:ConnectionMode::Direct,connect_ip:String::new(),host_header:String::new(),status_min:200,status_max:299,body_contains:String::new(),failure_conditions:vec![condition(ConditionKind::HttpStatusOrTransport),condition(ConditionKind::HeaderNotEqualsOrNoResponse)]}).collect()}}
+fn sample(ts:i64,ok:bool,eligible:bool)->Sample{Sample{ts,ok,eligible,latency:12,status_code:if ok{200}else{503},detail:String::new(),conditions:vec![]}}
+fn update(rt:&mut Runtime,cfg:&Config,i:usize,ts:i64,ok:bool,eligible:bool){rt.health.entry(cfg.origins[i].id.clone()).or_default().observe(sample(ts,ok,eligible),cfg);}
+#[test]fn all_conditions_are_required(){let c=config();let o=&c.origins[0];let mut h=HeaderMap::new();h.insert("x-maintenance",HeaderValue::from_static("true"));let result=engine::evaluate(o,503,Some(&h),b"",false,false,false,20,"503".into());assert!(!result.ok&&!result.eligible);assert_eq!(result.conditions,vec![true,false]);let result=engine::evaluate(o,503,Some(&HeaderMap::new()),b"",false,false,false,20,"503".into());assert!(!result.ok&&result.eligible);let result=engine::evaluate(o,0,None,b"",false,false,true,20,"timeout".into());assert!(result.eligible);let result=engine::evaluate(o,200,Some(&HeaderMap::new()),b"",false,false,false,20,"200".into());assert!(result.ok&&!result.eligible);}
+#[test]fn suppression_resets_failure_streak(){let c=config();let mut r=Runtime{active:Some(c.origins[0].id.clone()),..Default::default()};for t in [100,105]{update(&mut r,&c,1,t,true,false);update(&mut r,&c,2,t,true,false);}update(&mut r,&c,0,100,false,true);update(&mut r,&c,0,105,false,false);assert_eq!(r.health[&c.origins[0].id].status,HealthStatus::Suppressed);assert_eq!(r.health[&c.origins[0].id].failures,0);update(&mut r,&c,0,110,false,true);assert!(!matches!(decide(&c,&r,110),Decision::Switch(_)));update(&mut r,&c,0,115,false,true);assert_eq!(decide(&c,&r,115),Decision::Switch(c.origins[1].id.clone()));}
+#[test]fn cascade_and_preferred_return(){let c=config();let mut r=Runtime{active:Some(c.origins[0].id.clone()),..Default::default()};for t in [100,105]{update(&mut r,&c,0,t,false,true);update(&mut r,&c,1,t,false,true);update(&mut r,&c,2,t,true,false);}assert_eq!(decide(&c,&r,105),Decision::Switch(c.origins[2].id.clone()));r.active=Some(c.origins[2].id.clone());r.last_switch=105;for t in [110,115,120]{update(&mut r,&c,1,t,true,false);update(&mut r,&c,2,t,true,false);}assert_eq!(decide(&c,&r,120),Decision::Switch(c.origins[1].id.clone()));r.active=Some(c.origins[1].id.clone());r.last_switch=120;for t in [125,130,135]{update(&mut r,&c,0,t,true,false);update(&mut r,&c,1,t,true,false);}assert_eq!(decide(&c,&r,135),Decision::Switch(c.origins[0].id.clone()));r.active=Some(c.origins[0].id.clone());assert_eq!(decide(&c,&r,135),Decision::Stay);}
+#[test]fn refuses_unknown_and_all_down(){let c=config();let mut r=Runtime{active:Some(c.origins[0].id.clone()),..Default::default()};for t in [100,105]{for i in 0..3{update(&mut r,&c,i,t,false,true);}}assert_eq!(decide(&c,&r,105),Decision::NoHealthy);update(&mut r,&c,1,110,true,false);assert_eq!(decide(&c,&r,110),Decision::NoHealthy);r.pending=Some(Pending{from:c.origins[0].id.clone(),to:c.origins[1].id.clone(),since:110,request_id:"test".into()});assert_eq!(decide(&c,&r,110),Decision::Wait);}
+#[tokio::test]async fn actual_http_checks(){let state=Arc::new(AtomicUsize::new(0));let route=axum::Router::new().route("/health",axum::routing::get({let state=state.clone();move||{let n=state.load(Ordering::SeqCst);async move{let mut h=HeaderMap::new();if n==1{h.insert("x-maintenance",HeaderValue::from_static("true"));}(if n==0{StatusCode::OK}else{StatusCode::SERVICE_UNAVAILABLE},h,"test")}}}));let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let addr=listener.local_addr().unwrap();let task=tokio::spawn(async move{axum::serve(listener,route).await.unwrap()});let mut c=config();c.origins[0].health_url=format!("http://unresolvable.invalid:{}/health", addr.port());c.origins[0].target=addr.ip().to_string();let p=engine::Prober::new().unwrap();assert!(p.check(&c.origins[0],2).await.ok);state.store(1,Ordering::SeqCst);let s=p.check(&c.origins[0],2).await;assert!(!s.ok&&!s.eligible);state.store(2,Ordering::SeqCst);let s=p.check(&c.origins[0],2).await;assert!(!s.ok&&s.eligible);task.abort();}
+async fn db_contract(kind:&str,url:&str){sqlx::any::install_default_drivers();let db=Db::connect(kind,url).await.unwrap();let mut c=config();c.zone_id=format!("zone-{}",id());let s=Site{id:id(),config:c,runtime:Runtime::default(),has_credentials:false};db.create(&s,"").await.unwrap();let t=now()-5;let samples=vec![("@public".into(),sample(t,true,false)),("@public".into(),sample(t+1,false,false)),("@public".into(),sample(t+2,false,true))];db.commit(&s.id,&s.runtime,&samples,&[Event::new(&s.id,"test","test")]).await.unwrap();let report=db.report(&s.id,1).await.unwrap();assert_eq!(report.buckets.iter().map(|b|b.total).sum::<i64>(),3);assert_eq!(report.buckets.iter().map(|b|b.passed).sum::<i64>(),1);assert_eq!(report.buckets.iter().map(|b|b.eligible).sum::<i64>(),1);assert_eq!(db.events(Some(&s.id),t,10).await.unwrap().len(),1);assert!(db.get(&s.id).await.unwrap().is_some());db.delete(&s.id).await.unwrap();assert!(db.get(&s.id).await.unwrap().is_none());}
+#[tokio::test]async fn sqlite_contract(){db_contract("sqlite","sqlite::memory:").await;}
+#[tokio::test]async fn postgres_contract(){if let Ok(url)=std::env::var("TEST_POSTGRES_URL"){db_contract("postgresql",&url).await;}else{eprintln!("TEST_POSTGRES_URL is not configured");}}
+#[test]fn encrypted_credentials(){let v=Vault::new(&[7;32]).unwrap();let a=v.seal("site-a","private-value").unwrap();assert_eq!(v.open("site-a",&a).unwrap(),"private-value");assert!(v.open("site-b",&a).is_err());assert_ne!(a,v.seal("site-a","private-value").unwrap());}
+
+#[test]
+fn direct_connection_config_validation() {
+    let mut c=config();
+    for o in &mut c.origins { o.health_url="https://www.example.com/health".into(); }
+    assert!(c.validate(&Credentials::default()).is_ok());
+    let u= url::Url::parse(&c.origins[0].health_url).unwrap();
+    assert_eq!(c.origins[0].connection_target(&u).unwrap(),"192.0.2.1");
+    c.origins[0].connect_ip="192.0.2.42".into();
+    assert_eq!(c.origins[0].connection_target(&u).unwrap(),"192.0.2.42");
+    c.origins[0].connect_mode=ConnectionMode::Independent;
+    assert!(c.validate(&Credentials::default()).is_err());
+    c.origins[0].connect_ip.clear();
+    assert!(c.validate(&Credentials::default()).is_err());
+    c.origins[0].health_url="https://health-primary.example.net/health".into();
+    assert!(c.validate(&Credentials::default()).is_ok());
+    c.origins[0].connect_mode=ConnectionMode::Direct;
+    c.origins[0].health_url="http://192.0.2.10/health".into();
+    assert!(c.validate(&Credentials::default()).is_err());
+    c.origins[0].health_url="https://www.example.com/health".into();
+    c.origins[0].connect_ip=c.origins[1].target.clone();
+    assert!(c.validate(&Credentials::default()).is_err());
+    assert!(!allowed_probe_ip("169.254.169.254".parse().unwrap()));
+    assert!(!allowed_probe_ip("::ffff:169.254.169.254".parse().unwrap()));
+}

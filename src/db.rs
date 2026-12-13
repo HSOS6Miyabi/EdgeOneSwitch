@@ -1,0 +1,133 @@
+use crate::model::*;
+use aes_gcm::{aead::{Aead, KeyInit, Payload}, Aes256Gcm, Nonce};
+use anyhow::{anyhow, ensure, Context, Result};
+use rand::{rngs::OsRng, RngCore};
+use serde::Serialize;
+use sqlx::{any::{AnyPoolOptions, AnyRow}, sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions}, AnyPool, Row, SqlitePool};
+use std::{path::Path, time::Duration};
+
+#[derive(Clone)]
+pub struct Vault(Aes256Gcm);
+impl Vault {
+    pub fn new(key: &[u8]) -> Result<Self> { Ok(Self(Aes256Gcm::new_from_slice(key).map_err(|_| anyhow!("密钥长度无效"))?)) }
+    pub fn seal(&self, label: &str, value: &str) -> Result<String> {
+        let mut nonce = [0u8; 12]; OsRng.fill_bytes(&mut nonce);
+        let ct = self.0.encrypt(Nonce::from_slice(&nonce), Payload { msg: value.as_bytes(), aad: label.as_bytes() }).map_err(|_| anyhow!("无法加密数据"))?;
+        Ok(hex::encode([nonce.as_slice(), ct.as_slice()].concat()))
+    }
+    pub fn open(&self, label: &str, value: &str) -> Result<String> {
+        let buf = hex::decode(value)?;
+        ensure!(buf.len() >= 28, "加密数据格式无效");
+        let pt = self.0.decrypt(Nonce::from_slice(&buf[..12]), Payload { msg: &buf[12..], aad: label.as_bytes() }).map_err(|_| anyhow!("无法解密数据，请检查数据目录中的密钥"))?;
+        Ok(String::from_utf8(pt)?)
+    }
+    pub fn encode_credentials(&self, site: &str, creds: &Credentials) -> Result<String> { self.seal(site, &serde_json::to_string(creds)?) }
+    pub fn decode_credentials(&self, site: &str, encoded: &str) -> Result<Credentials> { Ok(serde_json::from_str(&self.open(site, encoded)?)?) }
+}
+
+pub async fn bootstrap(path: &Path) -> Result<SqlitePool> {
+    let options = SqliteConnectOptions::new().filename(path).create_if_missing(true).journal_mode(SqliteJournalMode::Wal).busy_timeout(Duration::from_secs(5));
+    let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await?;
+    sqlx::query("CREATE TABLE IF NOT EXISTS installation (id INTEGER PRIMARY KEY CHECK(id=1), db_kind TEXT NOT NULL, db_url TEXT NOT NULL, password_hash TEXT NOT NULL)").execute(&pool).await?;
+    Ok(pool)
+}
+#[derive(Clone)]
+pub struct Db { pub pool: AnyPool, pub kind: String }
+#[derive(Serialize)]
+pub struct Bucket { pub origin_id: String, pub ts: i64, pub total: i64, pub passed: i64, pub eligible: i64, pub avg_ms: i64, pub min_ms: i64, pub max_ms: i64 }
+#[derive(Serialize)]
+pub struct Metric { pub site_id: String, pub total: i64, pub passed: i64, pub avg_ms: i64 }
+#[derive(Serialize)]
+pub struct Report { pub since: i64, pub until: i64, pub bucket_seconds: i64, pub buckets: Vec<Bucket>, pub events: Vec<Event> }
+
+fn decode_site(row: &AnyRow) -> Result<(Site, String)> {
+    let config: Config = serde_json::from_str(&row.try_get::<String, _>("config")?)?;
+    let runtime: Runtime = serde_json::from_str(&row.try_get::<String, _>("runtime")?)?;
+    let secret: String = row.try_get("secret")?;
+    Ok((Site { id: row.try_get("id")?, config, runtime, has_credentials: !secret.is_empty() }, secret))
+}
+fn event_row(r: &AnyRow) -> Result<Event> {
+    Ok(Event { id: r.try_get("id")?, site_id: r.try_get("site_id")?, ts: r.try_get("ts")?, kind: r.try_get("kind")?, message: r.try_get("message")?, from_origin: r.try_get("from_origin")?, to_origin: r.try_get("to_origin")?, request_id: r.try_get("request_id")? })
+}
+impl Db {
+    pub async fn connect(kind: &str, url: &str) -> Result<Self> {
+        ensure!(matches!(kind,"sqlite"|"postgresql"), "数据库类型无效");
+        ensure!(if kind == "sqlite" { url.starts_with("sqlite:") } else { url.starts_with("postgres://") || url.starts_with("postgresql://") }, "数据库连接地址格式无效");
+        let pool = AnyPoolOptions::new().max_connections(if kind == "sqlite" {1} else {8}).acquire_timeout(Duration::from_secs(10)).connect(url).await.context("无法连接数据库")?;
+        if kind == "sqlite" {
+            sqlx::query("PRAGMA journal_mode=WAL").execute(&pool).await?;
+            sqlx::query("PRAGMA foreign_keys=ON").execute(&pool).await?;
+            sqlx::query("PRAGMA busy_timeout=5000").execute(&pool).await?;
+        }
+        sqlx::raw_sql(include_str!("schema.sql")).execute(&pool).await.context("无法初始化数据表")?;
+        Ok(Self { pool, kind: kind.into() })
+    }
+    pub async fn list(&self) -> Result<Vec<Site>> {
+        let rows = sqlx::query("SELECT id,config,secret,runtime FROM op_sites ORDER BY updated_at DESC,id").fetch_all(&self.pool).await?;
+        rows.iter().map(|r| decode_site(r).map(|(s,_)| s)).collect()
+    }
+    pub async fn get(&self, id: &str) -> Result<Option<(Site,String)>> {
+        sqlx::query("SELECT id,config,secret,runtime FROM op_sites WHERE id=$1").bind(id).fetch_optional(&self.pool).await?.as_ref().map(decode_site).transpose()
+    }
+    pub async fn create(&self, site: &Site, secret: &str) -> Result<()> {
+        sqlx::query("INSERT INTO op_sites(id,resource_key,config,secret,runtime,updated_at) VALUES($1,$2,$3,$4,$5,$6)")
+            .bind(&site.id).bind(site.config.resource_key()).bind(serde_json::to_string(&site.config)?).bind(secret).bind(serde_json::to_string(&site.runtime)?).bind(now()).execute(&self.pool).await?;
+        Ok(())
+    }
+    pub async fn update(&self, site: &Site, secret: &str) -> Result<()> {
+        sqlx::query("UPDATE op_sites SET resource_key=$1,config=$2,secret=$3,runtime=$4,updated_at=$5 WHERE id=$6")
+            .bind(site.config.resource_key()).bind(serde_json::to_string(&site.config)?).bind(secret).bind(serde_json::to_string(&site.runtime)?).bind(now()).bind(&site.id).execute(&self.pool).await?;
+        Ok(())
+    }
+    pub async fn delete(&self, site: &str) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        // Explicit deletion also works if a SQLite connection was re-established.
+        sqlx::query("DELETE FROM op_checks WHERE site_id=$1").bind(site).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM op_events WHERE site_id=$1").bind(site).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM op_sites WHERE id=$1").bind(site).execute(&mut *tx).await?;
+        tx.commit().await?; Ok(())
+    }
+    pub async fn commit(&self, site: &str, rt: &Runtime, samples: &[(String,Sample)], events: &[Event]) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("UPDATE op_sites SET runtime=$1 WHERE id=$2").bind(serde_json::to_string(rt)?).bind(site).execute(&mut *tx).await?;
+        for (origin, s) in samples {
+            sqlx::query("INSERT INTO op_checks(site_id,origin_id,ts,ok,eligible,latency,status_code,detail) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(site_id,origin_id,ts) DO NOTHING")
+                .bind(site).bind(origin).bind(s.ts).bind(if s.ok {1i64} else {0i64}).bind(if s.eligible {1i64} else {0i64}).bind(s.latency).bind(s.status_code).bind(&s.detail).execute(&mut *tx).await?;
+        }
+        for e in events {
+            sqlx::query("INSERT INTO op_events(id,site_id,ts,kind,message,from_origin,to_origin,request_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
+                .bind(&e.id).bind(&e.site_id).bind(e.ts).bind(&e.kind).bind(&e.message).bind(&e.from_origin).bind(&e.to_origin).bind(&e.request_id).execute(&mut *tx).await?;
+        }
+        tx.commit().await?; Ok(())
+    }
+    pub async fn metrics(&self) -> Result<Vec<Metric>> {
+        let rows = sqlx::query("SELECT site_id,COUNT(*) AS total,CAST(SUM(ok) AS BIGINT) AS passed,CAST(AVG(latency) AS BIGINT) AS avg_ms FROM op_checks WHERE origin_id='@public' AND ts >= $1 GROUP BY site_id").bind(now()-86400).fetch_all(&self.pool).await?;
+        rows.iter().map(|r| Ok(Metric { site_id:r.try_get("site_id")?, total:r.try_get("total")?, passed:r.try_get("passed")?, avg_ms:r.try_get("avg_ms")? })).collect()
+    }
+    pub async fn events(&self, site: Option<&str>, since: i64, limit: i64) -> Result<Vec<Event>> {
+        let rows = if let Some(site) = site {
+            sqlx::query("SELECT id,site_id,ts,kind,message,from_origin,to_origin,request_id FROM op_events WHERE site_id=$1 AND ts >= $2 ORDER BY ts DESC,id LIMIT $3").bind(site).bind(since).bind(limit).fetch_all(&self.pool).await?
+        } else {
+            sqlx::query("SELECT id,site_id,ts,kind,message,from_origin,to_origin,request_id FROM op_events WHERE ts >= $1 ORDER BY ts DESC,id LIMIT $2").bind(since).bind(limit).fetch_all(&self.pool).await?
+        };
+        rows.iter().map(event_row).collect()
+    }
+    pub async fn report(&self, site: &str, hours: i64) -> Result<Report> {
+        let until = now(); let since = until-hours*3600;
+        let bucket_seconds = (hours*3600/120).max(30);
+        let rows = sqlx::query("SELECT origin_id, CAST(ts / $1 AS BIGINT)*$1 AS bucket, COUNT(*) AS total, CAST(SUM(ok) AS BIGINT) AS passed, CAST(SUM(eligible) AS BIGINT) AS eligible, CAST(AVG(latency) AS BIGINT) AS avg_ms, MIN(latency) AS min_ms, MAX(latency) AS max_ms FROM op_checks WHERE site_id=$2 AND ts >= $3 AND ts <= $4 GROUP BY origin_id,bucket ORDER BY bucket,origin_id")
+            .bind(bucket_seconds).bind(site).bind(since).bind(until).fetch_all(&self.pool).await?;
+        let buckets: Result<Vec<_>> = rows.iter().map(|r| Ok(Bucket { origin_id:r.try_get("origin_id")?, ts:r.try_get("bucket")?, total:r.try_get("total")?, passed:r.try_get("passed")?, eligible:r.try_get("eligible")?, avg_ms:r.try_get("avg_ms")?, min_ms:r.try_get("min_ms")?, max_ms:r.try_get("max_ms")? })).collect();
+        Ok(Report { since,until,bucket_seconds,buckets:buckets?,events:self.events(Some(site),since,200).await? })
+    }
+    pub async fn retention(&self) -> Result<i64> { Ok(sqlx::query_scalar("SELECT retention_days FROM op_settings WHERE id=1").fetch_one(&self.pool).await?) }
+    pub async fn set_retention(&self, days: i64) -> Result<()> {
+        ensure!((1..=90).contains(&days), "保留天数应为 1–90 天");
+        sqlx::query("UPDATE op_settings SET retention_days=$1 WHERE id=1").bind(days).execute(&self.pool).await?; Ok(())
+    }
+    pub async fn prune(&self) -> Result<()> {
+        let cutoff = now()-self.retention().await?*86400;
+        sqlx::query("DELETE FROM op_checks WHERE ts < $1").bind(cutoff).execute(&self.pool).await?;
+        sqlx::query("DELETE FROM op_events WHERE ts < $1").bind(cutoff).execute(&self.pool).await?; Ok(())
+    }
+}
