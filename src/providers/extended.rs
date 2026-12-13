@@ -66,6 +66,9 @@ fn cloudflare_list(config:&Config,value:&Value,trace:String)->Result<Observed>{
         match record["type"].as_str() {
             Some("LB")=>bail!("Cloudflare 负载均衡记录优先于同名 DNS 记录，拒绝修改"),
             Some(typ @ ("A"|"AAAA"|"CNAME"))=>{
+                if plain{
+                    ensure!(record["proxied"].as_bool()==Some(false)&&record["private_routing"].as_bool()!=Some(true),"同名 Cloudflare DNS 记录存在代理或私有路由配置");
+                }
                 if plain&&Some(typ)!=selected{
                     ensure!(typ!="CNAME"&&selected!=Some("CNAME"),"同名 DNS 记录与所选 CNAME 或地址记录冲突");
                     continue;
@@ -403,6 +406,8 @@ mod tests{
         let aaaa=json!({"id":"c".repeat(32),"name":c.domain,"type":"AAAA","content":"2001:db8::1","proxied":false});
         let rows=json!({"success":true,"result":[a.clone(),aaaa.clone()]});
         assert_eq!(cloudflare_list(&c,&rows,String::new()).unwrap().record_type,"A");
+        let mut proxied=rows.clone();proxied["result"][1]["proxied"]=json!(true);
+        assert!(cloudflare_list(&c,&proxied,String::new()).is_err());
         let dup=json!({"success":true,"result":[a.clone(),a.clone(),aaaa.clone()]});
         assert!(cloudflare_list(&c,&dup,String::new()).is_err());
         c.record_id="c".repeat(32);c.dns_record_type="AAAA".into();

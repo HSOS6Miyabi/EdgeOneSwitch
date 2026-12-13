@@ -232,6 +232,7 @@ def run(binary, kind, db_url=''):
                     config=copy.deepcopy(cfg);config.update(name=provider,domain='dns.example.com',provider=provider,zone_id=zone,record_id=record,public_target='')
                     for origin in config['origins']:origin['id']=str(uuid.uuid4())
                     if provider=='cloudflare_dns':config['secret_key']='fixture-only-token'
+                    config['dns_record_type']='A'
                     instance=api('/api/sites','POST',config)['id']
                     dns_sites[instance]=[origin['id'] for origin in config['origins']]
                 def dns_active(rank):
@@ -247,7 +248,31 @@ def run(binary, kind, db_url=''):
                     assert sum(e['kind']=='switch_simulated' for e in rep['events'])==2
                     api('/api/sites/'+instance,'DELETE')
                 assert api('/api/overview')['sites']==[]
-                print(f'{kind}: eight CDN services, four DNS services, local groups, failover and failback, suppression, cascade and reports passed',flush=True)
+                # Explicit record-type validation and independent same-name A/AAAA instances.
+                dns_records=[]
+                for typ in ('A','AAAA','CNAME'):
+                    config=copy.deepcopy(cfg);config.update(name='dns '+typ,provider='cloudflare_dns',zone_id='a'*32,record_id={'A':'b','AAAA':'c','CNAME':'d'}[typ]*32,dns_record_type=typ,domain='dns.example.com' if typ!='CNAME' else 'alias.example.com',enabled=False,public_url='',public_target='',secret_key='fixture-only-token')
+                    for i,origin in enumerate(config['origins']):
+                        origin['id']=str(uuid.uuid4())
+                        origin['target']=f'192.0.2.{i+1}' if typ=='A' else f'2001:db8::{i+1}' if typ=='AAAA' else f'origin{i}.example.net'
+                        origin['health_url']='https://health.example.com/health'
+                    dns_records.append(api('/api/sites','POST',config)['id'])
+                    invalid=copy.deepcopy(config);invalid['dns_record_type']='A' if typ!='A' else 'AAAA'
+                    administrator('/api/sites','POST',invalid,400)
+                assert {s['config']['dns_record_type'] for s in api('/api/overview')['sites']}=={'A','AAAA','CNAME'}
+                for instance in dns_records:api('/api/sites/'+instance,'DELETE')
+                config=copy.deepcopy(cfg);config.update(name='port-test',provider='tencent_cdn',enabled=False,public_url='',public_target='')
+                for i,origin in enumerate(config['origins']):
+                    origin['id']=str(uuid.uuid4())
+                    origin['upstream_ports']={'port':8080+i}
+                instance=api('/api/sites','POST',config)['id']
+                site=next(s for s in api('/api/overview')['sites'] if s['id']==instance)
+                assert [o['upstream_ports']['port'] for o in site['config']['origins']]==[8080,8081,8082]
+                config['origins'][1]['upstream_ports']={}
+                administrator('/api/sites/'+instance,'PUT',config,400)
+                api('/api/sites/'+instance,'DELETE')
+                assert api('/api/overview')['sites']==[]
+                print(f'{kind}: eight CDN services, four DNS services, record types, custom ports, local groups, failover and failback, suppression, cascade and reports passed',flush=True)
             except BaseException:
                 log.seek(0); print(log.read(),file=sys.stderr); raise
             finally:

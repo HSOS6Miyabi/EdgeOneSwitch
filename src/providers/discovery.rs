@@ -49,16 +49,18 @@ fn cloudflare_domains(rows:&[Value],zone:&str)->Vec<Value>{cloudflare_domains_fo
 fn cloudflare_domains_for(rows:&[Value],zone:&str,proxied:bool)->Vec<Value>{
     let mut counts=std::collections::HashMap::new();
     let mut types=std::collections::HashMap::new();
+    let mut incompatible=std::collections::HashSet::new();
     for row in rows.iter().filter(|r|matches!(field(r,"type"),"A"|"AAAA"|"CNAME"|"LB")){
         let name=canonical_target(field(row,"name"));let typ=field(row,"type");
         *counts.entry((name.clone(),if proxied{""}else{typ})).or_insert(0usize)+=1;
+        if !proxied&&(row["proxied"].as_bool()!=Some(false)||row["private_routing"].as_bool()==Some(true)){incompatible.insert(name.clone());}
         types.entry(name).or_insert_with(std::collections::HashSet::new).insert(typ);
     }
     rows.iter().filter_map(|row|{
         let name=field(row,"name");let canonical=canonical_target(name);let typ=field(row,"type");
         if counts.get(&(canonical.clone(),if proxied{""}else{typ}))!=Some(&1){return None;}
         let present=types.get(&canonical)?;
-        if present.contains("LB")||present.contains("CNAME")&&present.len()>1{return None;}
+        if incompatible.contains(&canonical)||present.contains("LB")||present.contains("CNAME")&&present.len()>1{return None;}
         let (typ,target)=if proxied{extended::cloudflare_managed_target(row)}else{extended::cloudflare_target(row,false)}.ok()?;
         let mut item=domain_item(name,zone,field(row,"id"),"",if proxied{"proxied"}else{"DNS only"},typ,target)?;
         if !proxied{if let Some(ttl)=row.get("ttl").and_then(Value::as_u64){item["ttl"]=json!(ttl);}}

@@ -169,6 +169,26 @@ async fn migrates_existing_sqlite() {
     let indexes:Vec<String>=sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type='index' AND name IN ('op_checks_public_time','op_checks_public_metrics')").fetch_all(&db.pool).await.unwrap();
     assert_eq!(indexes,vec!["op_checks_public_metrics".to_owned()]);
     assert_eq!(db.retention().await.unwrap(),42);
+    // A version-six DNS-only site retains its owner, configuration and history.
+    let mut cfg=config();cfg.provider=Provider::CloudflareDns;cfg.zone_id="a".repeat(32);cfg.record_id="b".repeat(32);
+    let s=Site{id:id(),config:cfg.clone(),runtime:Runtime::default(),has_credentials:false};
+    db.create_owned(&s,"","alice").await.unwrap();
+    let old_key=format!("user:alice:cloudflare:{}:{}",cfg.zone_id,cfg.domain);
+    sqlx::query("UPDATE op_sites SET resource_key=$1 WHERE id=$2").bind(old_key).bind(&s.id).execute(&db.pool).await.unwrap();
+    db.commit(&s.id,&s.runtime,&[("@public".into(),sample(now(),true,false))],&[]).await.unwrap();
+    sqlx::query("UPDATE op_schema_version SET version=6 WHERE id=1").execute(&db.pool).await.unwrap();
+    db.pool.close().await;
+    let db=Db::connect("sqlite",&url).await.unwrap();
+    let key:String=sqlx::query_scalar("SELECT resource_key FROM op_sites WHERE id=$1").bind(&s.id).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(key,format!("user:alice:{}",cfg.resource_key()));
+    assert_eq!(db.owner(&s.id).await.unwrap().as_deref(),Some("alice"));
+    assert_eq!(db.report(&s.id,1).await.unwrap().buckets.len(),1);
+    assert_eq!(db.get(&s.id).await.unwrap().unwrap().0.config.dns_type(),Some("A"));
+    cfg.record_id="c".repeat(32);
+    for(i,o)in cfg.origins.iter_mut().enumerate(){o.target=format!("2001:db8::{}",i+1);}
+    let v6=Site{id:id(),config:cfg,runtime:Runtime::default(),has_credentials:false};
+    db.create_owned(&v6,"","alice").await.unwrap();
+    assert!(db.create_owned(&Site{id:id(),..v6.clone()},"","alice").await.is_err());
     db.pool.close().await;
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -418,6 +438,7 @@ fn explicit_record_type_and_provider_specific_ports(){
     for provider in [Provider::CloudflareDns,Provider::Dnspod,Provider::AlibabaDns,Provider::Route53]{
         for typ in ["A","AAAA","CNAME"]{
             let mut c=config();c.provider=provider;c.dns_record_type=typ.into();
+            for o in &mut c.origins{o.health_url="https://www.example.com/health".into();}
             c.zone_id=match provider{Provider::CloudflareDns=>"a".repeat(32),Provider::Route53=>"Z123".into(),_=>"example.com".into()};
             c.record_id=match provider{Provider::CloudflareDns=>"b".repeat(32),Provider::Route53=>String::new(),_=>"42".into()};
             for(i,o)in c.origins.iter_mut().enumerate(){
@@ -430,7 +451,7 @@ fn explicit_record_type_and_provider_specific_ports(){
         }
     }
     let mut c=config();c.provider=Provider::TencentCdn;
-    for(i,o)in c.origins.iter_mut().enumerate(){o.upstream_ports.port=Some(8080+i as u16);}
+    for(i,o)in c.origins.iter_mut().enumerate(){o.health_url="https://www.example.com/health".into();o.upstream_ports.port=Some(8080+i as u16);}
     assert!(c.validate(&ak).is_ok());
     c.origins[1].upstream_ports.port=None;assert!(c.validate(&ak).is_err());
     c.origins[1].upstream_ports.port=Some(0);assert!(c.validate(&ak).is_err());

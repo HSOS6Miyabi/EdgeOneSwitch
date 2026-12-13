@@ -38,6 +38,8 @@ def main():
             site_id=f'test-{len(sites)+1}';sites.append({'id':site_id,'config':cfg,'runtime':{'active':p,'status':'primary','health':health,'last_cycle':now,'public':{'ok':False,'eligible':True,'latency':51,'detail':'HTTP 503'}},'has_credentials':False});res={'id':site_id}
         elif path.endswith('/enable') and method=='PUT':
             site=next(s for s in sites if s['id']==path.split('/')[2]);site['config']['enabled']=req.post_data_json['enabled'];res={'enabled':site['config']['enabled']}
+        elif path.startswith('/sites/') and method=='PUT' and path.count('/')==2:
+            site=next(s for s in sites if s['id']==path.split('/')[2]);site['config']=req.post_data_json;saved.append(req.post_data_json);res={'id':site['id']}
         elif path.endswith('/probe') and method=='POST':
             site=next(s for s in sites if s['id']==path.split('/')[2]);res={'origins':[{'id':o['id'],'name':o['name'],'sample':site['runtime']['health'][o['id']]['last']} for o in site['config']['origins']]}
         elif '/report?' in path:
@@ -256,8 +258,8 @@ def main():
             capture_modal(page,f'dns-record-type-{typ}.png')
         form.get_by_role('button',name='保存配置').click()
         expect(page.locator('#modal')).not_to_be_visible()
-        assert sites[-1]['config']['dns_record_type']=='CNAME'
-        assert sites[-1]['config']['record_id']=='CNAME'
+        assert saved[-1]['dns_record_type']=='CNAME'
+        assert saved[-1]['record_id']=='CNAME'
         page.locator('#provider-filter').select_option('')
         # Provider-specific port controls are stored per candidate and cleared when the provider changes.
         page.get_by_role('button',name='＋ 添加站点').click();form=page.locator('#editor')
