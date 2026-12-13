@@ -194,6 +194,6 @@ def main():
         assert saved[-1]['origin_mode']=='local_group'
         assert [g['priority'] for g in saved[-1]['origins']]==[1,1]
         assert {g['members'][0]['target'] for g in saved[-1]['origins']}=={'192.0.2.20','192.0.2.21'}
-        page.get_by_role('button',name='退出',exact=True).click();expect(page.get_by_role('heading',name='管理员登录')).to_be_visible();assert not page.locator('#toast').evaluate("el=>el.classList.contains('visible')");assert page.evaluate("document.body.getBoundingClientRect().height>=innerHeight");capture_page(page,'login-desktop.png');page.set_viewport_size({'width':390,'height':844});capture_page(page,'login-mobile.png');assert not errors,errors;browser.close()
+        page.get_by_role('button',name='退出',exact=True).click();expect(page.get_by_role('heading',name='用户登录')).to_be_visible();assert not page.locator('#toast').evaluate("el=>el.classList.contains('visible')");assert page.evaluate("document.body.getBoundingClientRect().height>=innerHeight");capture_page(page,'login-desktop.png');page.set_viewport_size({'width':390,'height':844});capture_page(page,'login-mobile.png');assert not errors,errors;browser.close()
     server.shutdown();print('Chromium UI: initialization, eight providers, cloud resource discovery, native group editing, SMTP settings, two website groups, clone, filter, AND conditions, pause/resume, independent check, CSV export, charts and mobile layout passed')
 if __name__=='__main__':main()

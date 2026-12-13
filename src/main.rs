@@ -3,9 +3,11 @@ mod engine;
 mod model;
 mod providers;
 mod notifications;
+mod accounts;
+use accounts::{auth,cookie,require_admin};
 use anyhow::{anyhow,Context,Result};
 macro_rules! ensure { ($cond:expr,$msg:literal) => { if !$cond { return Err(anyhow!($msg).into()); } }; }
-use argon2::{password_hash::{PasswordHash,PasswordHasher,PasswordVerifier,SaltString},Argon2};
+use argon2::{password_hash::{PasswordHasher,SaltString},Argon2};
 use axum::{extract::{Path,Query,State,DefaultBodyLimit},http::{HeaderMap,HeaderValue,StatusCode},response::{Html,IntoResponse,Response},routing::{get,post,put},Json,Router};
 use db::{Db,Vault};
 use fs2::FileExt;
@@ -23,18 +25,24 @@ pub struct App {
     db:RwLock<Option<Db>>, bootstrap:SqlitePool, vault:Vault, data:PathBuf,
     env_db:Option<(String,String)>, prepared_db:Mutex<Option<Db>>,
     setup_token:Mutex<String>, setup_lock:Mutex<()>, password:RwLock<String>,
-    sessions:Mutex<HashMap<String,i64>>, login_attempts:Mutex<(i64,u32)>,
-    locks:Mutex<HashMap<String,Arc<Mutex<()>>>>, prober:engine::Prober,
+    sessions:Mutex<HashMap<String,(String,i64)>>, login_attempts:Mutex<HashMap<String,(i64,u32)>>,
+    registration_attempts:Mutex<(i64,u32)>, account_lock:Mutex<()>, password_permits:Arc<Semaphore>, site_creation_lock:Mutex<()>, manual_probe_permits:Semaphore,
+    locks:Mutex<HashMap<String,std::sync::Weak<Mutex<()>>>>, prober:engine::Prober,
     cloud_client:reqwest::Client, cloud_permits:Semaphore,
     notification_lock:Mutex<()>,
 }
 impl App {
-    async fn site_lock(&self,id:&str)->Arc<Mutex<()>> {self.locks.lock().await.entry(id.to_owned()).or_insert_with(||Arc::new(Mutex::new(()))).clone()}
+    async fn site_lock(&self,id:&str)->Arc<Mutex<()>> {
+        let mut locks=self.locks.lock().await;
+        if let Some(lock)=locks.get(id).and_then(std::sync::Weak::upgrade){return lock;}
+        locks.retain(|_,lock|lock.strong_count()>0);
+        let lock=Arc::new(Mutex::new(()));locks.insert(id.to_owned(),Arc::downgrade(&lock));lock
+    }
     async fn database(&self)->Result<Db,ApiError>{self.db.read().await.clone().ok_or_else(||ApiError(StatusCode::CONFLICT,"请先完成初始化".into()))}
 }
 #[derive(Debug)]
 struct ApiError(StatusCode,String);
-impl From<anyhow::Error> for ApiError {fn from(e:anyhow::Error)->Self { Self(StatusCode::BAD_REQUEST,e.to_string()) }}
+impl From<anyhow::Error> for ApiError {fn from(e:anyhow::Error)->Self { if let Some(sql)=e.downcast_ref::<sqlx::Error>(){if sql.as_database_error().is_some_and(|d|d.is_unique_violation()){return Self(StatusCode::CONFLICT,"云资源已由一个站点管理".into());}tracing::warn!(error=%sql,"database operation failed");return Self(StatusCode::INTERNAL_SERVER_ERROR,"数据库操作失败".into());}Self(StatusCode::BAD_REQUEST,e.to_string()) }}
 impl From<sqlx::Error> for ApiError {fn from(e:sqlx::Error)->Self {tracing::warn!(error=%e,"database operation failed");Self(StatusCode::INTERNAL_SERVER_ERROR,"数据库操作失败".into())}}
 impl IntoResponse for ApiError {fn into_response(self)->Response{(self.0,Json(json!({"error":self.1}))).into_response()}}
 type Api<T=Value>=Result<Json<T>,ApiError>;
@@ -42,13 +50,16 @@ fn token()->String{let mut b=[0u8;32];OsRng.fill_bytes(&mut b);hex::encode(b)}
 fn constant_eq(a:&str,b:&str)->bool {a.as_bytes().ct_eq(b.as_bytes()).into()}
 fn csrf(h:&HeaderMap)->Result<(),ApiError>{if h.get("x-originpilot-request").and_then(|v|v.to_str().ok())!=Some("1"){return Err(ApiError(StatusCode::FORBIDDEN,"请求校验失败".into()))}Ok(())}
 fn session_id(h:&HeaderMap)->Option<&str>{h.get("cookie")?.to_str().ok()?.split(';').find_map(|c|c.trim().strip_prefix("op_session="))}
-async fn auth(a:&App,h:&HeaderMap)->Result<(),ApiError>{let t=now();let mut s=a.sessions.lock().await;s.retain(|_,exp|*exp>t);if session_id(h).is_some_and(|id|s.contains_key(id)){Ok(())}else{Err(ApiError(StatusCode::UNAUTHORIZED,"请先登录".into()))}}
-async fn cookie(a:&App)->Response{let id=token();let mut s=a.sessions.lock().await;s.retain(|_,v|*v>now());if s.len()>=128 {s.clear();}s.insert(id.clone(),now()+86400);let secure=if std::env::var("ORIGINPILOT_SECURE_COOKIE").as_deref()==Ok("1"){"; Secure"}else{""};let mut r=Json(json!({"ok":true})).into_response();r.headers_mut().insert("set-cookie",HeaderValue::from_str(&format!("op_session={id}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400{secure}")).unwrap());r}
-async fn status(State(a):State<Arc<App>>,h:HeaderMap)->Json<Value>{Json(json!({"initialized":a.db.read().await.is_some(),"authenticated":auth(&a,&h).await.is_ok(),"version":env!("CARGO_PKG_VERSION"),"environment_database":a.env_db.as_ref().map(|(kind,_)|kind)}))}
+async fn status(State(a):State<Arc<App>>,h:HeaderMap)->Api {
+    let initialized=a.db.read().await.is_some();
+    let user=auth(&a,&h).await.ok();
+    Ok(Json(json!({"initialized":initialized,"authenticated":user.is_some(),"username":user,"version":env!("CARGO_PKG_VERSION"),"environment_database":a.env_db.as_ref().map(|(kind,_)|kind),"registration_enabled":initialized&&accounts::registration_enabled(&a).await?})))
+}
 #[derive(Deserialize)]struct Setup{token:String,password:String,#[serde(default)]db_kind:String,#[serde(default)]db_url:String}
-async fn hash_password(password:String)->Result<String>{
-    anyhow::ensure!((12..=256).contains(&password.len()),"管理员密码须为 12–256 字节");
-    tokio::task::spawn_blocking(move||Argon2::default().hash_password(password.as_bytes(),&SaltString::generate(&mut OsRng)).map(|h|h.to_string()).map_err(|_|anyhow!("无法创建密码哈希"))).await.context("密码处理失败")?
+async fn hash_password(password:String)->Result<String>{hash_password_with_permit(password,None).await}
+async fn hash_password_with_permit(password:String,permit:Option<tokio::sync::OwnedSemaphorePermit>)->Result<String>{
+    anyhow::ensure!((12..=256).contains(&password.len()),"密码须为 12–256 字节");
+    tokio::task::spawn_blocking(move||{let _permit=permit;Argon2::default().hash_password(password.as_bytes(),&SaltString::generate(&mut OsRng)).map(|h|h.to_string()).map_err(|_|anyhow!("无法创建密码哈希"))}).await.context("密码处理失败")?
 }
 fn environment_database()->Result<Option<(String,String)>>{
     match std::env::var("ORIGINPILOT_DATABASE_URL"){
@@ -69,28 +80,49 @@ async fn setup(State(a):State<Arc<App>>,h:HeaderMap,Json(i):Json<Setup>)->Result
     let hash=hash_password(i.password).await?;
     let encrypted=a.vault.seal("database",&url)?;sqlx::query("INSERT INTO installation(id,db_kind,db_url,password_hash) VALUES(1,?,?,?)").bind(&kind).bind(encrypted).bind(&hash).execute(&a.bootstrap).await?;
     *a.prepared_db.lock().await=None;
-    *a.password.write().await=hash;*a.db.write().await=Some(db);a.setup_token.lock().await.clear();let _=fs::remove_file(a.data.join("setup-token"));Ok(cookie(&a).await)
+    *a.password.write().await=hash;*a.db.write().await=Some(db);a.setup_token.lock().await.clear();let _=fs::remove_file(a.data.join("setup-token"));Ok(cookie(&a,"admin").await)
 }
-#[derive(Deserialize)]struct Login{password:String}
-async fn login(State(a):State<Arc<App>>,h:HeaderMap,Json(i):Json<Login>)->Result<Response,ApiError>{csrf(&h)?;let hash=a.password.read().await.clone();if hash.is_empty(){return Err(ApiError(StatusCode::CONFLICT,"请先完成初始化".into()))}if i.password.len()>256{return Err(ApiError(StatusCode::BAD_REQUEST,"密码过长".into()))}
-    {let mut l=a.login_attempts.lock().await;if now()-l.0>=60{*l=(now(),0);}if l.1>=10{return Err(ApiError(StatusCode::TOO_MANY_REQUESTS,"登录尝试过多，请稍后重试".into()))}l.1+=1;}
-    let good=tokio::task::spawn_blocking(move||PasswordHash::new(&hash).is_ok_and(|hash|Argon2::default().verify_password(i.password.as_bytes(),&hash).is_ok())).await.map_err(|_|anyhow!("密码验证失败"))?;
-    if !good{return Err(ApiError(StatusCode::UNAUTHORIZED,"密码错误".into()))}*a.login_attempts.lock().await=(now(),0);Ok(cookie(&a).await)
+async fn logout(State(a):State<Arc<App>>,h:HeaderMap)->Result<Response,ApiError>{csrf(&h)?;if let Some(id)=session_id(&h){a.sessions.lock().await.remove(id);}let mut r=Json(json!({"ok":true})).into_response();r.headers_mut().insert("set-cookie",accounts::session_cookie("",0));Ok(r)}
+async fn overview(State(a):State<Arc<App>>,h:HeaderMap)->Api {
+    let user=auth(&a,&h).await?;let d=a.database().await?;
+    Ok(Json(json!({"sites":d.list_owned(&user).await?,"metrics":d.metrics_owned(&user).await?,"events":d.events_owned(&user,now()-86400,50).await?,"database":d.kind,"environment_database":a.env_db.is_some(),"retention_days":d.retention().await?,"username":user,"is_admin":user=="admin"})))
 }
-async fn logout(State(a):State<Arc<App>>,h:HeaderMap)->Result<Response,ApiError>{csrf(&h)?;if let Some(id)=session_id(&h){a.sessions.lock().await.remove(id);}let mut r=Json(json!({"ok":true})).into_response();r.headers_mut().insert("set-cookie",HeaderValue::from_static("op_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"));Ok(r)}
-async fn overview(State(a):State<Arc<App>>,h:HeaderMap)->Api{auth(&a,&h).await?;let d=a.database().await?;Ok(Json(json!({"sites":d.list().await?,"metrics":d.metrics().await?,"events":d.events(None,now()-86400,50).await?,"database":d.kind,"environment_database":a.env_db.is_some(),"retention_days":d.retention().await?})))}
+fn site_not_found()->ApiError {ApiError(StatusCode::NOT_FOUND,"站点不存在".into())}
+async fn owned_site(d:&Db,id:&str,user:&str)->Result<(Site,String),ApiError>{
+    d.get_owned(id,user).await?.ok_or_else(site_not_found)
+}
+fn validate_user_config(user:&str,cfg:&Config)->Result<()>{
+    if user=="admin"{return Ok(())}
+    anyhow::ensure!(cfg.interval>=30,"普通用户的检查间隔至少为 30 秒");
+    let origins:Vec<_>=cfg.origins.iter().flat_map(|o|if cfg.origin_mode.grouped(){o.members.as_slice()}else{std::slice::from_ref(o)}).collect();
+    anyhow::ensure!(origins.len()<=16,"普通用户每个站点最多检查 16 个源站");
+    for origin in origins{
+        let url=url::Url::parse(&origin.health_url)?;
+        anyhow::ensure!(matches!(url.port_or_known_default(),Some(80|443)),"普通用户仅可使用 HTTP/HTTPS 标准端口");
+        let target=origin.connection_target(&url)?;
+        if let Ok(ip)=target.parse(){anyhow::ensure!(engine::public_probe_ip(ip),"普通用户仅可检查公网地址");}
+    }
+    if !cfg.public_url.is_empty(){
+        let url=url::Url::parse(&cfg.public_url)?;
+        anyhow::ensure!(matches!(url.port_or_known_default(),Some(80|443)),"普通用户仅可使用 HTTP/HTTPS 标准端口");
+        let target=if cfg.public_target.is_empty(){url_host(&url)?}else{cfg.public_target.clone()};
+        if let Ok(ip)=target.parse(){anyhow::ensure!(engine::public_probe_ip(ip),"普通用户仅可检查公网地址");}
+    }
+    Ok(())
+}
 fn credentials(i:&SiteInput,old:Option<Credentials>)->Result<Credentials>{
     if i.access_id.is_empty()&&i.secret_key.is_empty(){return Ok(old.unwrap_or_default())}
     let c=Credentials{access_id:if i.config.provider.token_auth(){String::new()}else{i.access_id.trim().into()},secret_key:i.secret_key.clone()};
     c.validate_for(i.config.provider)?;Ok(c)
 }
-async fn save_new(State(a):State<Arc<App>>,h:HeaderMap,Json(mut i):Json<SiteInput>)->Api{auth(&a,&h).await?;csrf(&h)?;let d=a.database().await?;let c=credentials(&i,None)?;i.config.validate(&c)?;if i.config.mode==Mode::Automatic {let obs=engine::verify(&a,&i.config,&c).await?;ensure!(i.config.by_target(&obs.target).is_some(),"云端当前源站不在优先级列表内");}let id=id();let secret=if c.secret_key.is_empty(){String::new()}else{a.vault.encode_credentials(&id,&c)?};let s=Site{id:id.clone(),config:i.config,runtime:Runtime::default(),has_credentials:!secret.is_empty()};d.create(&s,&secret).await?;Ok(Json(json!({"id":id})))}
-async fn save_existing(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>,Json(mut i):Json<SiteInput>)->Api{auth(&a,&h).await?;csrf(&h)?;let d=a.database().await?;let lock=a.site_lock(&id).await;let _g=lock.lock().await;let (s,secret)=d.get(&id).await?.ok_or_else(||anyhow!("站点不存在"))?;ensure!(s.runtime.pending.is_none(),"正在确认云端切换，请稍后修改");let old=if secret.is_empty()||s.config.provider!=i.config.provider{None}else{Some(a.vault.decode_credentials(&id,&secret)?)};let c=credentials(&i,old)?;i.config.validate(&c)?;if i.config.mode==Mode::Automatic{let obs=engine::verify(&a,&i.config,&c).await?;ensure!(i.config.by_target(&obs.target).is_some(),"云端当前源站不在优先级列表内");}let secret=if c.secret_key.is_empty(){String::new()}else{a.vault.encode_credentials(&id,&c)?};d.update(&Site{id:id.clone(),config:i.config,runtime:Runtime{last_switch:s.runtime.last_switch,..Runtime::default()},has_credentials:!secret.is_empty()},&secret).await?;Ok(Json(json!({"id":id})))}
+async fn save_new(State(a):State<Arc<App>>,h:HeaderMap,Json(mut i):Json<SiteInput>)->Api{let user=auth(&a,&h).await?;csrf(&h)?;let d=a.database().await?;let c=credentials(&i,None)?;i.config.validate(&c)?;validate_user_config(&user,&i.config)?;if i.config.mode==Mode::Automatic {let obs=engine::verify(&a,&i.config,&c).await?;ensure!(i.config.by_target(&obs.target).is_some(),"云端当前源站不在优先级列表内");}let id=id();let secret=if c.secret_key.is_empty(){String::new()}else{a.vault.encode_credentials(&id,&c)?};let s=Site{id:id.clone(),config:i.config,runtime:Runtime::default(),has_credentials:!secret.is_empty()};let _guard=a.site_creation_lock.lock().await;ensure!(user=="admin"||d.count_owned(&user).await?<16,"普通用户最多创建 16 个站点");d.create_owned(&s,&secret,&user).await?;Ok(Json(json!({"id":id})))}
+async fn save_existing(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>,Json(mut i):Json<SiteInput>)->Api{let user=auth(&a,&h).await?;csrf(&h)?;let d=a.database().await?;if d.owner(&id).await?.as_deref()!=Some(user.as_str()){return Err(site_not_found());}let lock=a.site_lock(&id).await;let _g=lock.lock().await;let (s,secret)=owned_site(&d,&id,&user).await?;ensure!(s.runtime.pending.is_none(),"正在确认云端切换，请稍后修改");let old=if secret.is_empty()||s.config.provider!=i.config.provider{None}else{Some(a.vault.decode_credentials(&id,&secret)?)};let c=credentials(&i,old)?;i.config.validate(&c)?;validate_user_config(&user,&i.config)?;if i.config.mode==Mode::Automatic{let obs=engine::verify(&a,&i.config,&c).await?;ensure!(i.config.by_target(&obs.target).is_some(),"云端当前源站不在优先级列表内");}let secret=if c.secret_key.is_empty(){String::new()}else{a.vault.encode_credentials(&id,&c)?};d.update(&Site{id:id.clone(),config:i.config,runtime:Runtime{last_switch:s.runtime.last_switch,..Runtime::default()},has_credentials:!secret.is_empty()},&secret).await?;Ok(Json(json!({"id":id})))}
 #[derive(Deserialize)]struct Enable{enabled:bool}
 async fn enable(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>,Json(i):Json<Enable>)->Api{
-    auth(&a,&h).await?;csrf(&h)?;
-    let d=a.database().await?;let lock=a.site_lock(&id).await;let _g=lock.lock().await;
-    let (mut s,secret)=d.get(&id).await?.ok_or_else(||anyhow!("站点不存在"))?;
+    let user=auth(&a,&h).await?;csrf(&h)?;
+    let d=a.database().await?;if d.owner(&id).await?.as_deref()!=Some(user.as_str()){return Err(site_not_found());}
+    let lock=a.site_lock(&id).await;let _g=lock.lock().await;
+    let (mut s,secret)=owned_site(&d,&id,&user).await?;
     if s.config.enabled!=i.enabled {
         s.config.enabled=i.enabled;
         if i.enabled{s.runtime.reset_observations();}else{s.runtime.status="paused".into();}
@@ -99,28 +131,30 @@ async fn enable(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>,Json(
     Ok(Json(json!({"enabled":s.config.enabled})))
 }
 async fn probe_now(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>)->Api{
-    auth(&a,&h).await?;csrf(&h)?;
-    let d=a.database().await?;let (s,_)=d.get(&id).await?.ok_or_else(||anyhow!("站点不存在"))?;
-    let results=a.prober.check_candidates(&s.config).await;
+    let user=auth(&a,&h).await?;csrf(&h)?;
+    let d=a.database().await?;let (s,_)=owned_site(&d,&id,&user).await?;
+    let _guard=if user=="admin"{None}else{Some(a.manual_probe_permits.try_acquire().map_err(|_|ApiError(StatusCode::TOO_MANY_REQUESTS,"检查请求过多，请稍后重试".into()))?)};
+    let prober=a.prober.for_owner(&user);
+    let results=prober.check_candidates(&s.config).await;
     let rows:Vec<_>=results.iter().map(|(o,sample)|json!({"id":o.id,"name":o.name,"sample":sample})).collect();
     Ok(Json(json!({"origins":rows})))
 }
 async fn discover(State(a):State<Arc<App>>,h:HeaderMap,Json(i):Json<providers::DiscoverInput>)->Api {
-    auth(&a,&h).await?;csrf(&h)?;
+    let user=auth(&a,&h).await?;csrf(&h)?;
     let c=if i.access_id.is_empty()&&i.secret_key.is_empty()&&!i.site_id.is_empty(){
-        let d=a.database().await?;let (s,secret)=d.get(&i.site_id).await?.ok_or_else(||anyhow!("站点不存在"))?;
+        let d=a.database().await?;let (s,secret)=owned_site(&d,&i.site_id,&user).await?;
         ensure!(s.config.provider==i.provider&&!secret.is_empty(),"请填写对应平台的访问凭据");
         a.vault.decode_credentials(&i.site_id,&secret)?
     }else{Credentials{access_id:if i.provider.token_auth(){String::new()}else{i.access_id.trim().into()},secret_key:i.secret_key.clone()}};
     let _permit=a.cloud_permits.acquire().await.map_err(|_|anyhow!("服务正在停止"))?;
     Ok(Json(providers::discover(&a.cloud_client,&i,&c).await?))
 }
-async fn remove(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>)->Api{auth(&a,&h).await?;csrf(&h)?;let d=a.database().await?;let lock=a.site_lock(&id).await;let _g=lock.lock().await;if let Some((s,_))=d.get(&id).await?{ensure!(s.runtime.pending.is_none(),"正在确认云端切换，请稍后删除");d.delete(&id).await?;}Ok(Json(json!({"ok":true})))}
-async fn verify(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>)->Api{auth(&a,&h).await?;csrf(&h)?;let d=a.database().await?;let (s,secret)=d.get(&id).await?.ok_or_else(||anyhow!("站点不存在"))?;ensure!(!secret.is_empty(),"尚未配置云平台凭据");let c=a.vault.decode_credentials(&id,&secret)?;let obs=engine::verify(&a,&s.config,&c).await?;Ok(Json(json!({"target":obs.target,"request_id":obs.request_id,"managed":s.config.by_target(&obs.target).is_some()})))}
+async fn remove(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>)->Api{let user=auth(&a,&h).await?;csrf(&h)?;let d=a.database().await?;if d.owner(&id).await?.as_deref()!=Some(user.as_str()){return Err(site_not_found());}let lock=a.site_lock(&id).await;let _g=lock.lock().await;let (s,_)=owned_site(&d,&id,&user).await?;ensure!(s.runtime.pending.is_none(),"正在确认云端切换，请稍后删除");d.delete(&id).await?;Ok(Json(json!({"ok":true})))}
+async fn verify(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>)->Api{let user=auth(&a,&h).await?;csrf(&h)?;let d=a.database().await?;let (s,secret)=owned_site(&d,&id,&user).await?;ensure!(!secret.is_empty(),"尚未配置云平台凭据");let c=a.vault.decode_credentials(&id,&secret)?;let obs=engine::verify(&a,&s.config,&c).await?;Ok(Json(json!({"target":obs.target,"request_id":obs.request_id,"managed":s.config.by_target(&obs.target).is_some()})))}
 #[derive(Deserialize)]struct Range{#[serde(default="default_hours")]hours:i64}fn default_hours()->i64{24}
-async fn report(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>,Query(r):Query<Range>)->Api<db::Report>{auth(&a,&h).await?;ensure!((1..=2160).contains(&r.hours),"时间范围无效");Ok(Json(a.database().await?.report(&id,r.hours).await?))}
+async fn report(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>,Query(r):Query<Range>)->Api<db::Report>{let user=auth(&a,&h).await?;ensure!((1..=2160).contains(&r.hours),"时间范围无效");let d=a.database().await?;if d.owner(&id).await?.as_deref()!=Some(user.as_str()){return Err(site_not_found());}Ok(Json(d.report(&id,r.hours).await?))}
 #[derive(Deserialize)]struct Retention{days:i64}
-async fn retention(State(a):State<Arc<App>>,h:HeaderMap,Json(i):Json<Retention>)->Api{auth(&a,&h).await?;csrf(&h)?;a.database().await?.set_retention(i.days).await?;Ok(Json(json!({"ok":true})))}
+async fn retention(State(a):State<Arc<App>>,h:HeaderMap,Json(i):Json<Retention>)->Api{require_admin(&a,&h).await?;csrf(&h)?;a.database().await?.set_retention(i.days).await?;Ok(Json(json!({"ok":true})))}
 async fn home()->Html<&'static str>{Html(include_str!("../web/index.html"))}
 async fn js()->impl IntoResponse{([("content-type","text/javascript; charset=utf-8")],include_str!("../web/app.js"))}
 async fn css()->impl IntoResponse{([("content-type","text/css; charset=utf-8")],include_str!("../web/style.css"))}
@@ -158,8 +192,8 @@ fn private_file(path:&std::path::Path,bytes:&[u8])->Result<()> {use std::io::Wri
             let t=fs::read_to_string(p)?;tracing::info!("首次初始化令牌：{t}");(None,String::new(),t)
         }
     };
-    let app=Arc::new(App{db:RwLock::new(database),bootstrap,vault,data,env_db,prepared_db:Mutex::new(prepared_db),setup_token:Mutex::new(setup_token),setup_lock:Mutex::new(()),password:RwLock::new(password),sessions:Mutex::new(HashMap::new()),login_attempts:Mutex::new((0,0)),locks:Mutex::new(HashMap::new()),prober:engine::Prober::new()?,cloud_client:engine::client_builder().timeout(Duration::from_secs(12)).build()?,cloud_permits:Semaphore::new(4),notification_lock:Mutex::new(())});
-    let router=Router::new().route("/",get(home)).route("/app.js",get(js)).route("/style.css",get(css)).route("/healthz",get(||async{"ok"})).route("/api/status",get(status)).route("/api/setup",post(setup)).route("/api/login",post(login)).route("/api/logout",post(logout)).route("/api/overview",get(overview)).route("/api/sites",post(save_new)).route("/api/sites/{id}",put(save_existing).delete(remove)).route("/api/sites/{id}/verify",post(verify)).route("/api/sites/{id}/enable",put(enable)).route("/api/sites/{id}/probe",post(probe_now)).route("/api/sites/{id}/report",get(report)).route("/api/retention",put(retention)).route("/api/discover",post(discover)).route("/api/notifications",get(notifications::get_settings).put(notifications::save_settings)).route("/api/notifications/test",post(notifications::test_mail)).layer(DefaultBodyLimit::max(128*1024)).layer(axum::middleware::from_fn(headers)).with_state(app.clone());
+    let app=Arc::new(App{db:RwLock::new(database),bootstrap,vault,data,env_db,prepared_db:Mutex::new(prepared_db),setup_token:Mutex::new(setup_token),setup_lock:Mutex::new(()),password:RwLock::new(password),sessions:Mutex::new(HashMap::new()),login_attempts:Mutex::new(HashMap::new()),registration_attempts:Mutex::new((0,0)),account_lock:Mutex::new(()),password_permits:Arc::new(Semaphore::new(4)),site_creation_lock:Mutex::new(()),manual_probe_permits:Semaphore::new(2),locks:Mutex::new(HashMap::new()),prober:engine::Prober::new()?,cloud_client:engine::client_builder().timeout(Duration::from_secs(12)).build()?,cloud_permits:Semaphore::new(4),notification_lock:Mutex::new(())});
+    let router=Router::new().route("/",get(home)).route("/app.js",get(js)).route("/style.css",get(css)).route("/healthz",get(||async{"ok"})).route("/api/status",get(status)).route("/api/setup",post(setup)).route("/api/login",post(accounts::login)).route("/api/register",post(accounts::register)).route("/api/accounts",get(accounts::list).post(accounts::create)).route("/api/registration",put(accounts::set_registration)).route("/api/password",put(accounts::change_password)).route("/api/logout",post(logout)).route("/api/overview",get(overview)).route("/api/sites",post(save_new)).route("/api/sites/{id}",put(save_existing).delete(remove)).route("/api/sites/{id}/verify",post(verify)).route("/api/sites/{id}/enable",put(enable)).route("/api/sites/{id}/probe",post(probe_now)).route("/api/sites/{id}/report",get(report)).route("/api/retention",put(retention)).route("/api/discover",post(discover)).route("/api/notifications",get(notifications::get_settings).put(notifications::save_settings)).route("/api/notifications/test",post(notifications::test_mail)).layer(DefaultBodyLimit::max(128*1024)).layer(axum::middleware::from_fn(headers)).with_state(app.clone());
     let mail_worker=tokio::spawn(notifications::run(app.clone()));let scheduler=tokio::spawn(engine::run(app));let addr=std::env::var("ORIGINPILOT_LISTEN").unwrap_or_else(|_|"0.0.0.0:8080".into());let listener=tokio::net::TcpListener::bind(&addr).await?;tracing::info!("OriginPilot listening on {addr}");axum::serve(listener,router).with_graceful_shutdown(shutdown()).await?;scheduler.abort();mail_worker.abort();drop(lock);Ok(())
 }
 

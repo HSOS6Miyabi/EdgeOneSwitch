@@ -29,6 +29,9 @@ pub async fn bootstrap(path: &Path) -> Result<SqlitePool> {
     let options = SqliteConnectOptions::new().filename(path).create_if_missing(true).journal_mode(SqliteJournalMode::Wal).busy_timeout(Duration::from_secs(5));
     let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await?;
     sqlx::query("CREATE TABLE IF NOT EXISTS installation (id INTEGER PRIMARY KEY CHECK(id=1), db_kind TEXT NOT NULL, db_url TEXT NOT NULL, password_hash TEXT NOT NULL)").execute(&pool).await?;
+    sqlx::query("CREATE TABLE IF NOT EXISTS accounts (username TEXT PRIMARY KEY, password_hash TEXT NOT NULL)").execute(&pool).await?;
+    sqlx::query("CREATE TABLE IF NOT EXISTS account_settings (id INTEGER PRIMARY KEY CHECK(id=1), registration_enabled INTEGER NOT NULL CHECK(registration_enabled IN (0,1)))").execute(&pool).await?;
+    sqlx::query("INSERT INTO account_settings(id,registration_enabled) VALUES(1,0) ON CONFLICT(id) DO NOTHING").execute(&pool).await?;
     Ok(pool)
 }
 #[derive(Clone)]
@@ -74,7 +77,7 @@ pub fn database_kind(url:&str)->Result<&'static str> {
     else if url.starts_with("postgres://") || url.starts_with("postgresql://") { Ok("postgresql") }
     else { Err(anyhow!("数据库连接地址必须使用 sqlite:、postgres: 或 postgresql:")) }
 }
-const SCHEMA_VERSION:i64=5;
+const SCHEMA_VERSION:i64=6;
 async fn migrate(pool:&AnyPool,kind:&str)->Result<()> {
     let mut tx=pool.begin().await?;
     if kind=="postgresql" {
@@ -84,7 +87,7 @@ async fn migrate(pool:&AnyPool,kind:&str)->Result<()> {
     sqlx::query("INSERT INTO op_schema_version(id,version) VALUES(1,0) ON CONFLICT(id) DO NOTHING").execute(&mut *tx).await?;
     let version:i64=sqlx::query_scalar("SELECT version FROM op_schema_version WHERE id=1").fetch_one(&mut *tx).await?;
     ensure!((0..=SCHEMA_VERSION).contains(&version),"数据库结构版本高于当前程序支持的版本");
-    for (number,source) in [(1,include_str!("schema.sql")),(2,include_str!("migrations/002_report_index.sql")),(3,include_str!("migrations/003_notifications.sql")),(4,include_str!("migrations/004_public_metrics_index.sql")),(5,include_str!("migrations/005_public_metrics_covering_index.sql"))] {
+    for (number,source) in [(1,include_str!("schema.sql")),(2,include_str!("migrations/002_report_index.sql")),(3,include_str!("migrations/003_notifications.sql")),(4,include_str!("migrations/004_public_metrics_index.sql")),(5,include_str!("migrations/005_public_metrics_covering_index.sql")),(6,include_str!("migrations/006_site_owners.sql"))] {
         if version<number {
             // Each migration consists of standalone DDL/DML statements.
             for statement in source.split(';').map(str::trim).filter(|s|!s.is_empty()) {
@@ -155,6 +158,7 @@ impl Db {
         *self.schedules.lock().await=None;
         Ok(())
     }
+    #[cfg(test)]
     pub async fn list(&self) -> Result<Vec<Site>> {
         let rows = sqlx::query("SELECT id,config,secret,runtime FROM op_sites ORDER BY updated_at DESC,id").fetch_all(&self.pool).await?;
         rows.iter().map(|r| decode_site(r).map(|(s,_)| s)).collect()
@@ -190,15 +194,40 @@ impl Db {
     pub async fn get(&self, id: &str) -> Result<Option<(Site,String)>> {
         sqlx::query("SELECT id,config,secret,runtime FROM op_sites WHERE id=$1").bind(id).fetch_optional(&self.pool).await?.as_ref().map(decode_site).transpose()
     }
-    pub async fn create(&self, site: &Site, secret: &str) -> Result<()> {
+    pub async fn list_owned(&self, username:&str) -> Result<Vec<Site>> {
+        let rows=sqlx::query("SELECT s.id,s.config,s.secret,s.runtime FROM op_sites s JOIN op_site_owners o ON o.site_id=s.id WHERE o.username=$1 ORDER BY s.updated_at DESC,s.id").bind(username).fetch_all(&self.pool).await?;
+        rows.iter().map(|r|decode_site(r).map(|(s,_)|s)).collect()
+    }
+    pub async fn owner(&self,id:&str)->Result<Option<String>> {
+        Ok(sqlx::query_scalar("SELECT username FROM op_site_owners WHERE site_id=$1").bind(id).fetch_optional(&self.pool).await?)
+    }
+    pub async fn count_owned(&self,username:&str)->Result<i64>{
+        Ok(sqlx::query_scalar("SELECT COUNT(*) FROM op_site_owners WHERE username=$1").bind(username).fetch_one(&self.pool).await?)
+    }
+    pub async fn get_owned(&self,id:&str,username:&str)->Result<Option<(Site,String)>> {
+        sqlx::query("SELECT s.id,s.config,s.secret,s.runtime FROM op_sites s JOIN op_site_owners o ON o.site_id=s.id WHERE s.id=$1 AND o.username=$2").bind(id).bind(username).fetch_optional(&self.pool).await?.as_ref().map(decode_site).transpose()
+    }
+    fn resource_key(site:&Site,username:&str)->String {
+        let key=site.config.resource_key();
+        if username=="admin" || site.config.mode==Mode::Automatic {key} else {format!("user:{username}:{key}")}
+    }
+    #[cfg(test)]
+    pub async fn create(&self,site:&Site,secret:&str)->Result<()> {
+        self.create_owned(site,secret,"admin").await
+    }
+    pub async fn create_owned(&self, site: &Site, secret: &str, username:&str) -> Result<()> {
+        let mut tx=self.pool.begin().await?;
         sqlx::query("INSERT INTO op_sites(id,resource_key,config,secret,runtime,updated_at) VALUES($1,$2,$3,$4,$5,$6)")
-            .bind(&site.id).bind(site.config.resource_key()).bind(serde_json::to_string(&site.config)?).bind(secret).bind(serde_json::to_string(&site.runtime)?).bind(now()).execute(&self.pool).await?;
+            .bind(&site.id).bind(Self::resource_key(site,username)).bind(serde_json::to_string(&site.config)?).bind(secret).bind(serde_json::to_string(&site.runtime)?).bind(now()).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO op_site_owners(site_id,username) VALUES($1,$2)").bind(&site.id).bind(username).execute(&mut *tx).await?;
+        tx.commit().await?;
         *self.schedules.lock().await=None;
         Ok(())
     }
     pub async fn update(&self, site: &Site, secret: &str) -> Result<()> {
+        let owner=self.owner(&site.id).await?.ok_or_else(||anyhow!("站点不存在"))?;
         sqlx::query("UPDATE op_sites SET resource_key=$1,config=$2,secret=$3,runtime=$4,updated_at=$5 WHERE id=$6")
-            .bind(site.config.resource_key()).bind(serde_json::to_string(&site.config)?).bind(secret).bind(serde_json::to_string(&site.runtime)?).bind(now()).bind(&site.id).execute(&self.pool).await?;
+            .bind(Self::resource_key(site,&owner)).bind(serde_json::to_string(&site.config)?).bind(secret).bind(serde_json::to_string(&site.runtime)?).bind(now()).bind(&site.id).execute(&self.pool).await?;
         *self.schedules.lock().await=None;
         Ok(())
     }
@@ -207,6 +236,7 @@ impl Db {
         // Explicit deletion also works if a SQLite connection was re-established.
         sqlx::query("DELETE FROM op_checks WHERE site_id=$1").bind(site).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM op_events WHERE site_id=$1").bind(site).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM op_site_owners WHERE site_id=$1").bind(site).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM op_sites WHERE id=$1").bind(site).execute(&mut *tx).await?;
         tx.commit().await?;
         *self.schedules.lock().await=None;
@@ -243,6 +273,15 @@ impl Db {
         }
         Ok(())
     }
+    pub async fn metrics_owned(&self,username:&str)->Result<Vec<Metric>> {
+        let rows=sqlx::query("SELECT c.site_id,COUNT(*) AS total,CAST(SUM(c.ok) AS BIGINT) AS passed,CAST(AVG(c.latency) AS BIGINT) AS avg_ms FROM op_site_owners o JOIN op_checks c ON c.site_id=o.site_id WHERE o.username=$1 AND c.origin_id='@public' AND c.ts >= $2 GROUP BY c.site_id").bind(username).bind(now()-86400).fetch_all(&self.pool).await?;
+        rows.iter().map(|r|Ok(Metric{site_id:r.try_get("site_id")?,total:r.try_get("total")?,passed:r.try_get("passed")?,avg_ms:r.try_get("avg_ms")?})).collect()
+    }
+    pub async fn events_owned(&self,username:&str,since:i64,limit:i64)->Result<Vec<Event>> {
+        let rows=sqlx::query("SELECT e.id,e.site_id,e.ts,e.kind,e.message,e.from_origin,e.to_origin,e.request_id FROM op_events e JOIN op_site_owners o ON o.site_id=e.site_id WHERE o.username=$1 AND e.ts >= $2 ORDER BY e.ts DESC,e.id LIMIT $3").bind(username).bind(since).bind(limit).fetch_all(&self.pool).await?;
+        rows.iter().map(event_row).collect()
+    }
+    #[cfg(test)]
     pub async fn metrics(&self) -> Result<Vec<Metric>> {
         let rows = sqlx::query("SELECT site_id,COUNT(*) AS total,CAST(SUM(ok) AS BIGINT) AS passed,CAST(AVG(latency) AS BIGINT) AS avg_ms FROM op_checks WHERE origin_id='@public' AND ts >= $1 GROUP BY site_id").bind(now()-86400).fetch_all(&self.pool).await?;
         rows.iter().map(|r| Ok(Metric { site_id:r.try_get("site_id")?, total:r.try_get("total")?, passed:r.try_get("passed")?, avg_ms:r.try_get("avg_ms")? })).collect()

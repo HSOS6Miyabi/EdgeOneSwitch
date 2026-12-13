@@ -1,5 +1,5 @@
 //! SMTP settings and a persistent, bounded-window notification queue.
-use crate::{auth,csrf,Api,App,db::{Db,placeholders},model::{self,Config,Event}};
+use crate::{require_admin,csrf,Api,App,db::{Db,placeholders},model::{self,Config,Event}};
 use anyhow::{anyhow,ensure,Result};
 use axum::{extract::State,http::HeaderMap,Json};
 use lettre::{AsyncSmtpTransport,AsyncTransport,Message,Tokio1Executor,message::{Mailbox,header::ContentType},transport::smtp::authentication::Credentials};
@@ -78,6 +78,8 @@ fn notice(c:&Config,e:&Event)->Notice{
     Notice{event_id:e.id.clone(),site_id:e.site_id.clone(),website:if c.website.is_empty(){c.domain.clone()}else{c.website.clone()},name:c.name.clone(),domain:c.domain.clone(),provider:serde_json::to_value(c.provider).ok().and_then(|v|v.as_str().map(str::to_owned)).unwrap_or_default(),kind:e.kind.clone(),ts:e.ts,message:e.message.clone(),from:origin_name(c,&e.from_origin),to:origin_name(c,&e.to_origin)}
 }
 pub async fn enqueue(tx:&mut Transaction<'_,Any>,site:&str,events:&[Event])->Result<()>{
+    let owner:Option<String>=sqlx::query_scalar("SELECT username FROM op_site_owners WHERE site_id=$1").bind(site).fetch_optional(&mut **tx).await?;
+    if owner.as_deref()!=Some("admin"){return Ok(())}
     let raw:String=sqlx::query_scalar("SELECT config FROM op_notification_settings WHERE id=1").fetch_one(&mut **tx).await?;
     let settings:Settings=serde_json::from_str(&raw)?;
     let selected:Vec<_>=events.iter().filter(|e|settings.accepts(&e.kind)).collect();
@@ -116,10 +118,10 @@ fn response(s:&Stored,n:i64)->Value{
     json!({"config":s.config,"has_password":!s.secret.is_empty(),"last_sent":s.last_sent,"last_error":s.last_error,"retry_at":s.retry_at,"pending":n,"event_types":TYPES.iter().map(|(id,label)|json!({"id":id,"label":label})).collect::<Vec<_>>()})
 }
 pub async fn get_settings(State(a):State<Arc<App>>,h:HeaderMap)->Api{
-    auth(&a,&h).await?;let db=a.database().await?;let s=load(&db).await?;Ok(Json(response(&s,pending(&db).await?)))
+    require_admin(&a,&h).await?;let db=a.database().await?;let s=load(&db).await?;Ok(Json(response(&s,pending(&db).await?)))
 }
 pub async fn save_settings(State(a):State<Arc<App>>,h:HeaderMap,Json(mut i):Json<Input>)->Api{
-    auth(&a,&h).await?;csrf(&h)?;
+    require_admin(&a,&h).await?;csrf(&h)?;
     let _g=a.notification_lock.lock().await;let db=a.database().await?;let old=load(&db).await?;
     let plain=if i.clear_password{String::new()}else if i.password.is_empty(){password(&a,&old)?}else{i.password};
     let enabled=i.config.enabled;i.config.validate(&plain,enabled)?;
@@ -155,7 +157,7 @@ async fn send(c:&Settings,password:&str,subject:String,body:String)->Result<()>{
     Ok(())
 }
 pub async fn test_mail(State(a):State<Arc<App>>,h:HeaderMap)->Api{
-    auth(&a,&h).await?;csrf(&h)?;let _g=a.notification_lock.lock().await;let db=a.database().await?;
+    require_admin(&a,&h).await?;csrf(&h)?;let _g=a.notification_lock.lock().await;let db=a.database().await?;
     let s=load(&db).await?;let plain=password(&a,&s)?;
     send(&s.config,&plain,"OriginPilot · SMTP 测试".into(),"这是一封 OriginPilot 测试邮件，表示 SMTP 服务已受理发送请求。".into()).await?;
     Ok(Json(json!({"ok":true})))

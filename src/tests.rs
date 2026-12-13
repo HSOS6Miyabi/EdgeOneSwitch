@@ -130,7 +130,7 @@ async fn migrates_existing_sqlite() {
     let url=format!("sqlite://{}/database.sqlite?mode=rwc",dir.display());
     let db=Db::connect("sqlite",&url).await.unwrap();
     let version:i64=sqlx::query_scalar("SELECT version FROM op_schema_version WHERE id=1").fetch_one(&db.pool).await.unwrap();
-    assert_eq!(version,5);
+    assert_eq!(version,6);
     sqlx::query("DROP INDEX op_checks_site_time").execute(&db.pool).await.unwrap();
     sqlx::query("DROP INDEX op_checks_public_metrics").execute(&db.pool).await.unwrap();
     sqlx::query("DROP TABLE op_schema_version").execute(&db.pool).await.unwrap();
@@ -141,7 +141,7 @@ async fn migrates_existing_sqlite() {
     let public_index:i64=sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='op_checks_public_metrics'").fetch_one(&db.pool).await.unwrap();
     assert_eq!(public_index,1);
     let version:i64=sqlx::query_scalar("SELECT version FROM op_schema_version WHERE id=1").fetch_one(&db.pool).await.unwrap();
-    assert_eq!(version,5);
+    assert_eq!(version,6);
     sqlx::query("DROP INDEX op_checks_public_metrics").execute(&db.pool).await.unwrap();
     sqlx::query("CREATE INDEX op_checks_public_time ON op_checks(ts,site_id) WHERE origin_id='@public'").execute(&db.pool).await.unwrap();
     sqlx::query("UPDATE op_schema_version SET version=4 WHERE id=1").execute(&db.pool).await.unwrap();
@@ -306,4 +306,28 @@ async fn sqlite_space_reclamation() {
         db.pool.close().await;
         std::fs::remove_dir_all(&dir).unwrap();
     }
+}
+
+#[test]
+fn ordinary_users_only_check_public_addresses(){
+    for s in ["127.0.0.1","10.0.0.1","169.254.169.254","::1","fc00::1","::ffff:192.168.1.1","2001:db8::1"]{
+        assert!(!engine::public_probe_ip(s.parse().unwrap()),"{s}");
+    }
+    for s in ["8.8.8.8","2606:4700:4700::1111"]{assert!(engine::public_probe_ip(s.parse().unwrap()),"{s}");}
+}
+#[tokio::test]
+async fn owned_sites_are_isolated(){
+    sqlx::any::install_default_drivers();
+    let db=crate::db::Db::connect("sqlite","sqlite::memory:").await.unwrap();
+    let a=Site{id:id(),config:config(),runtime:Runtime::default(),has_credentials:false};
+    let b=Site{id:id(),config:config(),runtime:Runtime::default(),has_credentials:false};
+    db.create_owned(&a,"","alice").await.unwrap();
+    db.create_owned(&b,"","bob").await.unwrap();
+    assert_eq!(db.list_owned("alice").await.unwrap()[0].id,a.id);
+    assert_eq!(db.list_owned("bob").await.unwrap()[0].id,b.id);
+    assert!(db.get_owned(&a.id,"bob").await.unwrap().is_none());
+    assert!(db.list_owned("admin").await.unwrap().is_empty());
+    db.delete(&a.id).await.unwrap();
+    assert_eq!(db.count_owned("alice").await.unwrap(),0);
+    assert_eq!(db.count_owned("bob").await.unwrap(),1);
 }

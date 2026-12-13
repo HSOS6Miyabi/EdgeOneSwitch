@@ -202,7 +202,7 @@ def run(binary):
                         if screenshots:page.locator("#modal").screenshot(path=str(pathlib.Path(screenshots)/"live-smtp.png"))
                         page.locator("#modal").get_by_role("button",name="关闭").click()
                         page.get_by_role("button",name="退出",exact=True).click()
-                        expect(page.get_by_role("heading",name="管理员登录")).to_be_visible()
+                        expect(page.get_by_role("heading",name="用户登录")).to_be_visible()
                         assert not errors,errors
                         browser.close()
                     print("Live Chromium: embedded HTML/CSP, initialization, authenticated API, native group form and health decisions, reports, SMTP settings and delivery passed",flush=True)

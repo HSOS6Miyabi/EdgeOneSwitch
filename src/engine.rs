@@ -10,23 +10,45 @@ pub fn client_builder() -> reqwest::ClientBuilder {
     Client::builder().redirect(Policy::none()).no_proxy().connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(15)).pool_idle_timeout(Duration::from_secs(60)).pool_max_idle_per_host(2).user_agent(concat!("OriginPilot/",env!("CARGO_PKG_VERSION")))
 }
+// Only globally routable unicast addresses are accepted for non-administrators.
+pub fn public_probe_ip(ip:IpAddr)->bool {
+    match ip {
+        IpAddr::V4(v)=>{
+            let [a,b,c,_]=v.octets();
+            !(a==0||a==10||a==127||a>=224||(a==100&&(64..=127).contains(&b))||
+                (a==169&&b==254)||(a==172&&(16..=31).contains(&b))||
+                (a==192&&(b==168||(b==0&&(c==0||c==2))||(b==88&&c==99)))||
+                (a==198&&(b==18||b==19||(b==51&&c==100)))||(a==203&&b==0&&c==113))
+        },
+        IpAddr::V6(v)=>{
+            if let Some(mapped)=v.to_ipv4_mapped(){return public_probe_ip(IpAddr::V4(mapped))}
+            let s=v.segments();
+            (s[0]&0xe000)==0x2000&&!(s[0]==0x2001&&(s[1]<0x0200||s[1]==0x0db8))&&s[0]!=0x2002&&!(s[0]==0x3fff&&(s[1]&0xf000)==0)
+        }
+    }
+}
 #[derive(Clone)]
 pub struct Prober {
     base: Client,
     pinned: Arc<Mutex<HashMap<String,Client>>>,
     permits: Arc<Semaphore>,
+    public_only:bool,
 }
 pub struct ProbeTarget<'a> { pub id:&'a str, pub name:&'a str }
 impl<'a> From<&'a Origin> for ProbeTarget<'a> {
     fn from(origin:&'a Origin)->Self { Self{id:&origin.id,name:&origin.name} }
 }
 impl Prober {
-    pub fn new() -> Result<Self> { Ok(Self {base:client_builder().build()?,pinned:Arc::new(Mutex::new(HashMap::new())),permits:Arc::new(Semaphore::new(64))}) }
+    pub fn new() -> Result<Self> { Ok(Self {base:client_builder().build()?,pinned:Arc::new(Mutex::new(HashMap::new())),permits:Arc::new(Semaphore::new(64)),public_only:false}) }
+    pub fn for_owner(&self,owner:&str)->Self{
+        let mut prober=self.clone();prober.public_only=owner!="admin";prober
+    }
     async fn client(&self, o: &Origin) -> Result<Client> {
         let url = Url::parse(&o.health_url)?;
         let host = url_host(&url)?;
         let target = o.connection_target(&url)?;
         let port = url.port_or_known_default().ok_or_else(||anyhow!("无效端口"))?;
+        anyhow::ensure!(!self.public_only||matches!(port,80|443),"普通用户仅可使用 HTTP/HTTPS 标准端口");
         // Re-resolve origin domains on every check; reuse the client while the address set is unchanged.
         let mut addresses = match target.parse::<IpAddr>() {
             Ok(ip) => vec![SocketAddr::new(ip, port)],
@@ -37,6 +59,7 @@ impl Prober {
         addresses.dedup();
         anyhow::ensure!(!addresses.is_empty(), "源站 DNS 未返回地址");
         anyhow::ensure!(addresses.iter().all(|a| allowed_probe_ip(a.ip())), "解析结果包含禁止访问的地址");
+        anyhow::ensure!(!self.public_only||addresses.iter().all(|a|public_probe_ip(a.ip())),"普通用户仅可检查公网地址");
         if host.parse::<IpAddr>().is_ok() { return Ok(self.base.clone()); }
         let key = format!("{host}:{addresses:?}");
         let mut cache = self.pinned.lock().await;
@@ -233,13 +256,14 @@ fn assess(cfg:&Config,rt:&Runtime,t:i64)->(&'static str,Decision) {
 async fn cycle(app:Arc<App>,db:Db,site_id:String,kind:CycleKind)->Result<()> {
     let lock=app.site_lock(&site_id).await;let _guard=lock.lock().await;
     let Some((site,secret))=db.get(&site_id).await? else{return Ok(())};
+    let owner=db.owner(&site_id).await?.ok_or_else(||anyhow!("站点缺少归属账户"))?;
     let cfg=&site.config;let mut rt=site.runtime;let mut events=Vec::new();let mut samples=Vec::new();
     let check_health=cfg.enabled&&kind==CycleKind::Health;
     if !check_health&&rt.pending.is_none(){return Ok(())}
     let use_cloud=cfg.mode==Mode::Automatic || rt.pending.is_some();
     let creds=if use_cloud && !secret.is_empty(){app.vault.decode_credentials(&site_id,&secret)?}else{Credentials::default()};
     if check_health {
-        let rows=app.prober.check_site(cfg).await;
+        let prober=app.prober.for_owner(&owner);let rows=prober.check_site(cfg).await;
         for (o,sample) in rows {
             if o.id=="@public" {
                 if rt.public.as_ref().is_some_and(|prev|prev.ok!=sample.ok)||(rt.public.is_none()&&!sample.ok){events.push(Event::new(&site_id,if sample.ok{"public_up"}else{"public_down"},format!("公网网站：{}",sample.detail)));}

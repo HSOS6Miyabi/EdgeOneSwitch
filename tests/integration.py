@@ -80,6 +80,50 @@ def run(binary, kind, db_url=''):
                     except urllib.error.HTTPError as e:
                         raise AssertionError(f"{provider}: HTTP {e.code}: {e.read().decode('utf-8', errors='replace')}") from e
                     instances[other]=[o['id'] for o in clone['origins']]
+                # Separate cookie jars exercise account ownership and registration policy.
+                def client():
+                    other=urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+                    def call(path, method='GET', data=None, status=200):
+                        req=urllib.request.Request(base+path,data=None if data is None else json.dumps(data).encode(),method=method,headers={'Content-Type':'application/json','X-OriginPilot-Request':'1'})
+                        try:
+                            with other.open(req,timeout=8) as r:
+                                assert r.status==status, (path,r.status,status)
+                                return json.load(r)
+                        except urllib.error.HTTPError as e:
+                            assert e.code==status,(path,e.code,status,e.read())
+                            return json.load(e)
+                    return call
+                alice,bob=client(),client()
+                assert api('/api/status')['registration_enabled'] is False
+                alice('/api/register','POST',{'username':'alice','password':'alice-test-password'},403)
+                api('/api/accounts','POST',{'username':'alice','password':'alice-test-password'})
+                alice('/api/login','POST',{'username':'ALICE','password':'alice-test-password'})
+                assert alice('/api/overview')['sites']==[]
+                for suffix,method,body in [('/report','GET',None),('/probe','POST',{}),('/verify','POST',{}),('/enable','PUT',{'enabled':False}),('','PUT',cfg),('','DELETE',None)]:
+                    alice('/api/sites/'+sid+suffix,method,body,404)
+                alice('/api/accounts',status=403)
+                alice('/api/registration','PUT',{'enabled':True},403)
+                api('/api/registration','PUT',{'enabled':True})
+                assert bob('/api/status')['registration_enabled'] is True
+                bob('/api/register','POST',{'username':'bob','password':'bob-test-password'})
+                assert bob('/api/overview')['sites']==[]
+                private=copy.deepcopy(cfg);private.update(interval=30,enabled=False)
+                alice('/api/sites','POST',private,400)
+                own=copy.deepcopy(cfg);own.update(interval=30,enabled=False,public_url='',public_target='')
+                for i,o in enumerate(own['origins']):
+                    o.update(target=f'origin{i}.example.net',health_url=f'https://origin{i}.example.net/health')
+                alice_id=alice('/api/sites','POST',own)['id']
+                assert [s['id'] for s in alice('/api/overview')['sites']]==[alice_id]
+                assert not bob('/api/overview')['sites']
+                assert len(api('/api/overview')['sites'])==8
+                bob('/api/sites/'+alice_id+'/report',status=404)
+                alice('/api/sites/'+alice_id,'DELETE')
+                alice('/api/password','PUT',{'current_password':'alice-test-password','new_password':'alice-new-password'})
+                alice('/api/overview',status=401)
+                alice('/api/login','POST',{'username':'alice','password':'alice-new-password'})
+                api('/api/registration','PUT',{'enabled':False})
+                assert not bob('/api/status')['registration_enabled']
+                assert bob('/api/overview')['sites']==[]
                 def runtime(): return next(s['runtime'] for s in api('/api/overview')['sites'] if s['id']==sid)
                 def all_active(rank):
                     rows=api('/api/overview')['sites']
