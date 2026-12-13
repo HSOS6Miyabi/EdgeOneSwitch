@@ -2,6 +2,7 @@ use crate::model::{canonical_target, Config, Credentials, Provider};
 mod extended;
 mod eo_groups;
 mod discovery;
+mod dns;
 pub use discovery::{DiscoverInput,discover};
 use anyhow::{anyhow, bail, ensure, Result};
 use chrono::{DateTime, Utc};
@@ -39,7 +40,7 @@ fn tc3_authorization(host: &str, action: &str, body: &str, creds: &Credentials, 
     format!("TC3-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed}, Signature={}",creds.access_id,hex::encode(mac(&secret_sign,to_sign.as_bytes())))
 }
 async fn tencent(client: &Client, creds: &Credentials, action: &str, body: Value) -> Result<Value> {
-    let (host,version)=if matches!(action,"DescribeDomains"|"DescribeDomainsConfig"|"UpdateDomainConfig") {("cdn.tencentcloudapi.com","2018-06-06")}else{("teo.tencentcloudapi.com","2022-09-01")};
+    let (host,version)=if matches!(action,"DescribeDomainList"|"DescribeRecordList"|"ModifyRecordFields") {("dnspod.tencentcloudapi.com","2021-03-23")}else if matches!(action,"DescribeDomains"|"DescribeDomainsConfig"|"UpdateDomainConfig") {("cdn.tencentcloudapi.com","2018-06-06")}else{("teo.tencentcloudapi.com","2022-09-01")};
     let body = serde_json::to_string(&body)?; let time = Utc::now();
     let auth = tc3_authorization(host,action,&body,creds,time);
     let response = client.post(format!("https://{host}/")).header("content-type","application/json; charset=utf-8")
@@ -57,7 +58,7 @@ fn acs3_authorization(method: &str, query: &str, headers: &BTreeMap<String,Strin
     format!("ACS3-HMAC-SHA256 Credential={},SignedHeaders={signed},Signature={}",creds.access_id,hex::encode(mac(creds.secret_key.as_bytes(),to_sign.as_bytes())))
 }
 async fn alibaba(client: &Client, config: &Config, creds: &Credentials, method: Method, action: &str, params: BTreeMap<String,String>) -> Result<Value> {
-    let (host,version)=if config.provider==Provider::AlibabaCdn {("cdn.aliyuncs.com".to_owned(),"2018-05-10")}else{
+    let (host,version)=if config.provider==Provider::AlibabaDns {("alidns.aliyuncs.com".to_owned(),"2015-01-09")}else if config.provider==Provider::AlibabaCdn {("cdn.aliyuncs.com".to_owned(),"2018-05-10")}else{
         ensure!(matches!(config.region.as_str(),"cn-hangzhou"|"ap-southeast-1"),"ESA 区域无效");
         (format!("esa.{}.aliyuncs.com",config.region),"2024-09-10")
     };
@@ -249,7 +250,8 @@ pub async fn read(client: &Client, config: &Config, creds: &Credentials) -> Resu
             let v=alibaba(client,config,creds,Method::POST,"DescribeCdnDomainDetail",BTreeMap::from([("DomainName".into(),config.domain.clone())])).await?;
             validate_alibaba_cdn(config,&v)
         }
-        Provider::Cloudflare|Provider::Cloudfront|Provider::HuaweiCdn|Provider::Bunny=>extended::read(client,config,creds).await,
+        Provider::Cloudflare|Provider::CloudflareDns|Provider::Cloudfront|Provider::HuaweiCdn|Provider::Bunny=>extended::read(client,config,creds).await,
+        Provider::Dnspod|Provider::AlibabaDns|Provider::Route53=>dns::read(client,config,creds).await,
     }
 }
 
@@ -279,7 +281,8 @@ pub async fn write(client: &Client, config: &Config, creds: &Credentials, target
             let v=alibaba(client,config,creds,Method::POST,"ModifyCdnDomain",BTreeMap::from([("DomainName".into(),config.domain.clone()),("Sources".into(),sources.to_string())])).await?;
             request_id(&v)
         }
-        Provider::Cloudflare|Provider::Cloudfront|Provider::HuaweiCdn|Provider::Bunny=>extended::write(client,config,creds,target,observed).await,
+        Provider::Cloudflare|Provider::CloudflareDns|Provider::Cloudfront|Provider::HuaweiCdn|Provider::Bunny=>extended::write(client,config,creds,target,observed).await,
+        Provider::Dnspod|Provider::AlibabaDns|Provider::Route53=>dns::write(client,config,creds,target,observed).await,
     }
 }
 

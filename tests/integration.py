@@ -226,7 +226,28 @@ def run(binary, kind, db_url=''):
                 api('/api/sites/'+local_id,'DELETE')
                 assert api('/api/overview')['sites']==[]
                 origins[1].response=(200,False)
-                print(f'{kind}: eight simultaneous CDN services, local group failover and failback, suppression, cascade and reports passed',flush=True)
+                # DNS adapters share the same scheduler, reports and failover decisions.
+                dns_sites={}
+                for provider,zone,record in [('cloudflare_dns','c'*32,'d'*32),('dnspod','example.com','12345'),('alibaba_dns','example.com','54321'),('route53','Z123ABC','A')]:
+                    config=copy.deepcopy(cfg);config.update(name=provider,domain='dns.example.com',provider=provider,zone_id=zone,record_id=record,public_target='')
+                    for origin in config['origins']:origin['id']=str(uuid.uuid4())
+                    if provider=='cloudflare_dns':config['secret_key']='fixture-only-token'
+                    instance=api('/api/sites','POST',config)['id']
+                    dns_sites[instance]=[origin['id'] for origin in config['origins']]
+                def dns_active(rank):
+                    rows=api('/api/overview')['sites']
+                    return len(rows)==4 and all(s['runtime'].get('active')==dns_sites[s['id']][rank] for s in rows)
+                wait(lambda:dns_active(0))
+                origins[0].response=(503,False)
+                wait(lambda:dns_active(1))
+                origins[0].response=(200,False)
+                wait(lambda:dns_active(0))
+                for instance in dns_sites:
+                    rep=api(f'/api/sites/{instance}/report?hours=1')
+                    assert sum(e['kind']=='switch_simulated' for e in rep['events'])==2
+                    api('/api/sites/'+instance,'DELETE')
+                assert api('/api/overview')['sites']==[]
+                print(f'{kind}: eight CDN services, four DNS services, local groups, failover and failback, suppression, cascade and reports passed',flush=True)
             except BaseException:
                 log.seek(0); print(log.read(),file=sys.stderr); raise
             finally:
