@@ -1,0 +1,97 @@
+# OriginPilot
+
+适用于腾讯云 EdgeOne 和阿里云 ESA 的源站可用性监视及自动容灾服务。以严格的源站优先级实施主备调度，持续检查所有源站，并在高优先级源站恢复后自动回切。
+
+## 部署
+
+使用 Rust stable 工具链构建，或者使用 Docker 构建镜像：
+
+```bash
+cargo build --release
+./target/release/originpilot
+```
+
+```bash
+docker build -t originpilot:local .
+docker volume create originpilot-data
+docker run -d --name originpilot --restart unless-stopped \
+  -p 127.0.0.1:8080:8080 \
+  -v originpilot-data:/data originpilot:local
+docker logs originpilot
+```
+
+打开 `http://127.0.0.1:8080`，在初始化界面输入启动日志中的一次性令牌、设置管理员密码，并选择 SQLite 或 PostgreSQL。PostgreSQL 需要提前创建数据库并授予建表及读写权限，连接地址在初始化界面填写，例如 `postgresql://user:password@host:5432/originpilot`。站点、云平台凭据、检查策略、源站优先级和历史保留时间均通过 Web 界面管理。
+
+通过 HTTPS 反向代理提供远程管理服务；此时可设置 `ORIGINPILOT_SECURE_COOKIE=1`。`ORIGINPILOT_LISTEN` 和 `ORIGINPILOT_DATA` 分别控制监听地址和持久化数据目录，默认值为 `0.0.0.0:8080` 和 `./data`。运行镜像使用 `/data`，进程以 UID/GID 10001 运行。若使用宿主机目录挂载，请提前授予相应读写权限。
+
+请部署单个管理实例；同一套站点配置应由唯一控制器管理。即使监控数据存放在 PostgreSQL 中，也须持久化本地数据目录，保存安装信息和用于加密凭据的主密钥。备份时同时保存数据库和该目录，并限制其访问权限。健康检查可访问部署环境中的内部源站，管理界面仅向可信管理员开放。
+
+## 云平台
+
+| 平台 | 查询 | 修改 | 支持的源站 |
+| --- | --- | --- | --- |
+| EdgeOne | `DescribeAccelerationDomains` | `ModifyAccelerationDomain` | `IP_DOMAIN` 类型的 IPv4、IPv6 或普通域名 |
+| ESA | `GetRecord` | `UpdateRecord` | 已开启代理加速的普通单地址记录（`A/AAAA` 使用 IPv4，`CNAME` 使用域名） |
+
+EdgeOne 使用 ZoneId 与加速域名；ESA 使用 RecordId、加速域名及对应的 API 区域。请为各云平台配置专用 CAM/RAM 凭据，仅授予查询与修改目标资源所需权限。对于 EdgeOne 源站组、负载均衡、对象存储，以及 ESA 对象存储、源地址池、多地址解析和负载均衡等特殊源站类型，应另行使用对应的云产品管理接口。
+
+云平台参考文档：
+
+- [EdgeOne：DescribeAccelerationDomains](https://cloud.tencent.com/document/api/1552/86336)
+- [EdgeOne：ModifyAccelerationDomain](https://cloud.tencent.com/document/product/1552/86335)
+- [ESA：GetRecord](https://help.aliyun.com/zh/edge-security-acceleration/esa/api-esa-2024-09-10-getrecord)
+- [ESA：UpdateRecord](https://help.aliyun.com/zh/edge-security-acceleration/esa/api-esa-2024-09-10-updaterecord)
+
+## 监视与调度
+
+每个站点支持 2–16 个源站，列表顺序即为优先级。源站检查提供两种连接方式：
+
+- **自动直连源站（默认）**：检查 URL 可使用同一个网站域名，实际连接每个源站自己的 IP 或源站域名；域名每轮重新解析。必要时填写指定连接 IP，覆盖实际连接地址。URL 中的域名仍用于 TLS SNI、证书验证与默认 HTTP Host；也可设置独立的 HTTP Host。
+- **独立健康检查地址**：直接访问专用检查 URL，使用其自身的 DNS 解析。该 URL 不得使用本站加速域名，也不得同时指定连接 IP。
+
+检查端口由 URL 决定。使用 IP 形式的 URL 时，IP 必须与实际连接 IP 一致。源站服务需要能从监视程序所在网络访问，并配置适用的证书；源站域名或独立检查地址应直接指向源站，不应经过加速服务。公网 URL 使用独立的正常 DNS 解析监视，建议使用不缓存的业务健康检查地址。
+
+提供三种运行模式：仅监视、模拟切换、自动切换。默认新站点为模拟切换模式。
+
+- 当前源站连续满足故障条件后，选择优先级最高且已经确认健康的其他源站。
+- 更高优先级源站持续通过检查并达到恢复确认时间后，自动回切；回切等待时间可配置，紧急故障切换不受该等待时间限制。
+- 没有已确认健康的其他源站时保持现有配置，并记录事件。
+- 自动模式下先读取云端源站、保存待确认的切换记录，然后修改源站，随后再次读取云端配置确认。遇到请求超时或其他异常时先查询当前配置，避免重复修改。
+- 云端配置确认与公网恢复分别记录。边缘节点的实际配置生效时间由云平台决定。
+
+## 自定义故障条件
+
+每个源站具有独立的正常响应判定（状态码范围、可选响应文本）和 1–16 项切换条件。只有正常响应判定失败、所有切换条件均满足且达到连续故障次数时，才触发故障转移。
+
+例如，后端升级时返回 `503` 并附带 `X-Maintenance: true`，可以设置：
+
+1. `HTTP 状态码范围或网络失败`，范围 500–599。
+2. `响应头值不等于或无响应`，名称 `X-Maintenance`，值 `true`。
+
+收到带上述响应头的 503 时，检查仍计入不可用时间，但连续切换故障次数清零；没有维护标记的 503 或无响应的网络故障才计入连续故障次数。只有正常健康检查通过的备用源站可以接管流量。
+
+还可选择 HTTP 状态码、网络错误、响应头存在/不存在、响应头值相等/不相等、响应文本包含/不包含、延迟阈值等条件。响应文本检查最多读取 64 KiB；对于“不包含”条件，只有确认完整响应读取结束且未找到文本时才满足条件。未取得 HTTP 响应时，普通响应头与状态码条件不成立；需要涵盖网络故障时使用明确包含无响应的条件。
+
+## Web 监控报告
+
+- 站点总览、主备源站状态、当前生效源站及连续健康和故障次数。
+- 各切换条件的最新匹配结果。
+- 最近 1 小时至 90 天的可用性时间轴、响应时间趋势、可用率和检查次数。
+- 可用、不可用且切换条件未满足、不可用且切换条件满足、无检查数据四种状态。
+- 切换历史、云 API 错误、云端确认与请求 ID。
+
+Web 资源嵌入 Rust 可执行文件，生产环境不需要 Node.js、外部静态资源服务或 JavaScript 图表库。监视任务采用 Tokio 异步调度，复用 HTTP 连接，限制同时执行的检查和云 API 请求数量。历史数据采用数据库索引、时间区间聚合和定期清理。
+
+## 测试与发布
+
+```bash
+cargo test --release
+cargo build --release
+node --check web/app.js
+python3 tests/sqlite_schema.py
+python3 tests/integration.py target/release/originpilot
+```
+
+设置 `TEST_POSTGRES_URL` 可同时运行 PostgreSQL 数据库及服务集成测试。`tests/frontend.py` 使用 Python Playwright 和 Chromium 执行界面测试，`CHROMIUM_PATH` 可指定浏览器路径。
+
+GitHub Actions 在 `main` 分支提交和手动触发时构建 Linux amd64、arm64，运行测试，并上传各架构的可执行文件。发布任务下载并复用这些构建产物，生成带 SHA-256 校验文件的 GitHub Release 和 Docker Hub 多架构镜像。Pull Request 只执行构建与测试。镜像发布需要仓库 Secret `DOCKER_USERNAME` 和 `DOCKER_PASSWORD`，镜像名称为 `<DOCKER_USERNAME>/edgeoneswitch`，包含 `latest`、版本及构建号、提交 SHA 三类标签。
