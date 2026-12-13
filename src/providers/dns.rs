@@ -1,5 +1,6 @@
 //! Ordinary public DNS adapters. Update a selected existing record without changing its type or TTL.
 use super::*;
+use anyhow::Context;
 use crate::model::{dns_relative_name,dns_target_type,valid_target};
 use roxmltree::{Document,Node};
 
