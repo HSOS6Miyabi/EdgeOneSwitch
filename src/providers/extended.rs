@@ -67,8 +67,8 @@ async fn cloudflare_write(client:&Client,config:&Config,creds:&Credentials,targe
     Ok(trace)
 }
 
-const HUAWEI_HOST:&str="cdn.myhuaweicloud.com";
-fn huawei_signature(method:&str,path:&str,query:&str,body:&str,creds:&Credentials,date:&str)->String {
+pub(super) const HUAWEI_HOST:&str="cdn.myhuaweicloud.com";
+pub(super) fn huawei_signature(method:&str,path:&str,query:&str,body:&str,creds:&Credentials,date:&str)->String {
     let canonical=format!("{method}\n{}/\n{query}\ncontent-type:application/json\nhost:{HUAWEI_HOST}\nx-sdk-date:{date}\n\ncontent-type;host;x-sdk-date\n{}",path.trim_end_matches('/'),sha(body.as_bytes()));
     let sign=format!("SDK-HMAC-SHA256\n{date}\n{}",sha(canonical.as_bytes()));
     format!("SDK-HMAC-SHA256 Access={}, SignedHeaders=content-type;host;x-sdk-date, Signature={}",creds.access_id,hex::encode(mac(creds.secret_key.as_bytes(),sign.as_bytes())))
@@ -169,11 +169,12 @@ async fn bunny_write(client:&Client,config:&Config,creds:&Credentials,target:&st
     Ok(trace)
 }
 
-const AWS_HOST:&str="cloudfront.amazonaws.com";
-fn aws_sign(method:&str,path:&str,headers:&BTreeMap<String,String>,body:&str,creds:&Credentials,date:&str)->String{
+pub(super) const AWS_HOST:&str="cloudfront.amazonaws.com";
+fn aws_sign(method:&str,path:&str,headers:&BTreeMap<String,String>,body:&str,creds:&Credentials,date:&str)->String{aws_sign_query(method,path,"",headers,body,creds,date)}
+pub(super) fn aws_sign_query(method:&str,path:&str,query:&str,headers:&BTreeMap<String,String>,body:&str,creds:&Credentials,date:&str)->String{
     let canonical_headers=headers.iter().map(|(k,v)|format!("{k}:{}\n",v.trim())).collect::<String>();
     let signed=headers.keys().cloned().collect::<Vec<_>>().join(";");
-    let canonical=format!("{method}\n{path}\n\n{canonical_headers}\n{signed}\n{}",sha(body.as_bytes()));
+    let canonical=format!("{method}\n{path}\n{query}\n{canonical_headers}\n{signed}\n{}",sha(body.as_bytes()));
     let short=&date[..8];let scope=format!("{short}/us-east-1/cloudfront/aws4_request");
     let sign=format!("AWS4-HMAC-SHA256\n{date}\n{scope}\n{}",sha(canonical.as_bytes()));
     let k=mac(format!("AWS4{}",creds.secret_key).as_bytes(),short.as_bytes());

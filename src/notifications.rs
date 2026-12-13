@@ -1,0 +1,233 @@
+//! SMTP settings and a persistent, bounded-window notification queue.
+use crate::{auth,csrf,Api,App,db::Db,model::{self,Config,Event}};
+use anyhow::{anyhow,ensure,Result};
+use axum::{extract::State,http::HeaderMap,Json};
+use lettre::{AsyncSmtpTransport,AsyncTransport,Message,Tokio1Executor,message::{Mailbox,header::ContentType},transport::smtp::authentication::Credentials};
+use serde::{Deserialize,Serialize};
+use serde_json::{json,Value};
+use sqlx::{Any,Row,Transaction};
+use std::{collections::{BTreeMap,BTreeSet},sync::Arc,time::Duration};
+
+const SECRET_LABEL:&str="notification-smtp";
+const MAX_BATCH:usize=100;
+const MAX_PENDING:i64=10000;
+const TYPES:&[(&str,&str)]=&[
+    ("origin_down","源站故障"),("origin_up","源站恢复"),("origin_suppressed","切换条件未满足"),
+    ("public_down","公网不可用"),("public_up","公网恢复"),("all_down","无健康备用源站"),
+    ("switch_confirmed","云端切换确认"),("switch_requested","切换请求"),("switch_error","切换失败"),
+    ("switch_timeout","切换确认超时"),("switch_simulated","模拟切换"),("cloud_error","云 API 异常"),
+    ("cloud_observed","云端源站变化")
+];
+fn default_events()->Vec<String>{
+    ["origin_down","origin_up","public_down","public_up","all_down","switch_confirmed","switch_error","switch_timeout","cloud_error"].into_iter().map(str::to_owned).collect()
+}
+#[derive(Clone,Copy,Debug,Default,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(rename_all="snake_case")]
+enum Security {Tls,#[default] Starttls,Plain}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(default)]
+pub struct Settings{
+    enabled:bool,host:String,port:u16,security:Security,username:String,sender:String,
+    recipients:Vec<String>,event_types:Vec<String>,window_seconds:u64,
+}
+impl Default for Settings{
+    fn default()->Self{Self{enabled:false,host:String::new(),port:587,security:Security::Starttls,username:String::new(),sender:String::new(),recipients:vec![],event_types:default_events(),window_seconds:60}}
+}
+#[derive(Deserialize)]
+pub struct Input{
+    #[serde(flatten)] config:Settings,
+    #[serde(default)] password:String,
+    #[serde(default)] clear_password:bool,
+}
+impl Settings{
+    fn validate(&mut self,secret:&str,require:bool)->Result<()>{
+        self.host=self.host.trim().to_owned();self.sender=self.sender.trim().to_owned();self.username=self.username.trim().to_owned();
+        ensure!(self.window_seconds<=900,"合并时间窗口应为 0–900 秒");
+        ensure!(self.port>0,"SMTP 端口无效");
+        ensure!(self.username.len()<=512&&secret.len()<=2048,"SMTP 凭据过长");
+        ensure!(self.event_types.len()<=TYPES.len()&&self.event_types.iter().all(|s|TYPES.iter().any(|(k,_)|*k==s)),"通知事件类型无效");
+        self.event_types.sort();self.event_types.dedup();
+        self.recipients=self.recipients.iter().map(|s|s.trim().to_owned()).filter(|s|!s.is_empty()).collect();
+        self.recipients.sort();self.recipients.dedup();
+        ensure!(self.recipients.len()<=20,"最多配置 20 个收件人");
+        if !self.host.is_empty()||require{
+            ensure!(!self.host.is_empty()&&self.host.len()<=253&&self.host.bytes().all(|b|b.is_ascii_alphanumeric()||b".-:".contains(&b)),"SMTP 主机名无效，请勿填写 URL");
+            if let Ok(ip)=self.host.parse::<std::net::IpAddr>(){ensure!(model::allowed_probe_ip(ip),"SMTP 地址无效");}
+        }
+        if !self.sender.is_empty()||require{self.sender.parse::<Mailbox>().map_err(|_|anyhow!("发件人邮箱地址无效"))?;}
+        for addr in &self.recipients{addr.parse::<Mailbox>().map_err(|_|anyhow!("收件人邮箱地址无效"))?;}
+        if require{ensure!(!self.recipients.is_empty(),"请填写至少一个收件人");}
+        ensure!(self.security!=Security::Plain||(self.username.is_empty()&&secret.is_empty()),"未加密 SMTP 仅支持无需认证的可信邮件中继");
+        if require{ensure!(self.username.is_empty()==secret.is_empty(),"SMTP 用户名与密码应同时填写");}
+        if self.enabled{ensure!(!self.event_types.is_empty(),"请至少选择一种通知事件");}
+        Ok(())
+    }
+    fn accepts(&self,kind:&str)->bool{self.enabled&&self.event_types.iter().any(|s|s==kind)}
+}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+struct Notice{
+    event_id:String,site_id:String,website:String,name:String,domain:String,provider:String,
+    kind:String,ts:i64,message:String,from:String,to:String,
+}
+fn label(kind:&str)->&str{TYPES.iter().find(|(k,_)|*k==kind).map(|(_,v)|*v).unwrap_or(kind)}
+fn origin_name(c:&Config,id:&str)->String{
+    if id.is_empty(){return String::new()}
+    c.origins.iter().flat_map(|o|std::iter::once(o).chain(o.members.iter())).find(|o|o.id==id).map(|o|o.name.clone()).unwrap_or_else(||id.to_owned())
+}
+fn notice(c:&Config,e:&Event)->Notice{
+    Notice{event_id:e.id.clone(),site_id:e.site_id.clone(),website:if c.website.is_empty(){c.domain.clone()}else{c.website.clone()},name:c.name.clone(),domain:c.domain.clone(),provider:serde_json::to_value(c.provider).ok().and_then(|v|v.as_str().map(str::to_owned)).unwrap_or_default(),kind:e.kind.clone(),ts:e.ts,message:e.message.clone(),from:origin_name(c,&e.from_origin),to:origin_name(c,&e.to_origin)}
+}
+pub async fn enqueue(tx:&mut Transaction<'_,Any>,site:&str,events:&[Event])->Result<()>{
+    let raw:String=sqlx::query_scalar("SELECT config FROM op_notification_settings WHERE id=1").fetch_one(&mut **tx).await?;
+    let settings:Settings=serde_json::from_str(&raw)?;
+    if !events.iter().any(|e|settings.accepts(&e.kind)){return Ok(())}
+    let raw:String=sqlx::query_scalar("SELECT config FROM op_sites WHERE id=$1").bind(site).fetch_one(&mut **tx).await?;
+    let cfg:Config=serde_json::from_str(&raw)?;
+    for e in events.iter().filter(|e|settings.accepts(&e.kind)){
+        let n=notice(&cfg,e);
+        sqlx::query("INSERT INTO op_notification_outbox(event_id,queued_at,kind,payload) VALUES($1,$2,$3,$4) ON CONFLICT(event_id) DO NOTHING")
+            .bind(&e.id).bind(model::now()).bind(&e.kind).bind(serde_json::to_string(&n)?).execute(&mut **tx).await?;
+    }
+    Ok(())
+}
+struct Stored{config:Settings,secret:String,last_sent:i64,last_error:String,retry_at:i64,failures:i64}
+async fn load(db:&Db)->Result<Stored>{
+    let r=sqlx::query("SELECT config,secret,last_sent,last_error,retry_at,failures FROM op_notification_settings WHERE id=1").fetch_one(&db.pool).await?;
+    Ok(Stored{config:serde_json::from_str(&r.try_get::<String,_>("config")?)?,secret:r.try_get("secret")?,last_sent:r.try_get("last_sent")?,last_error:r.try_get("last_error")?,retry_at:r.try_get("retry_at")?,failures:r.try_get("failures")?})
+}
+async fn pending(db:&Db)->Result<i64>{Ok(sqlx::query_scalar("SELECT COUNT(*) FROM op_notification_outbox").fetch_one(&db.pool).await?)}
+fn password(a:&App,s:&Stored)->Result<String>{if s.secret.is_empty(){Ok(String::new())}else{a.vault.open(SECRET_LABEL,&s.secret)}}
+fn response(s:&Stored,n:i64)->Value{
+    json!({"config":s.config,"has_password":!s.secret.is_empty(),"last_sent":s.last_sent,"last_error":s.last_error,"retry_at":s.retry_at,"pending":n,"event_types":TYPES.iter().map(|(id,label)|json!({"id":id,"label":label})).collect::<Vec<_>>()})
+}
+pub async fn get_settings(State(a):State<Arc<App>>,h:HeaderMap)->Api{
+    auth(&a,&h).await?;let db=a.database().await?;let s=load(&db).await?;Ok(Json(response(&s,pending(&db).await?)))
+}
+pub async fn save_settings(State(a):State<Arc<App>>,h:HeaderMap,Json(mut i):Json<Input>)->Api{
+    auth(&a,&h).await?;csrf(&h)?;
+    let _g=a.notification_lock.lock().await;let db=a.database().await?;let old=load(&db).await?;
+    let plain=if i.clear_password{String::new()}else if i.password.is_empty(){password(&a,&old)?}else{i.password};
+    let enabled=i.config.enabled;i.config.validate(&plain,enabled)?;
+    let secret=if plain.is_empty(){String::new()}else{a.vault.seal(SECRET_LABEL,&plain)?};
+    let mut tx=db.pool.begin().await?;
+    sqlx::query("UPDATE op_notification_settings SET config=$1,secret=$2,last_error='',retry_at=0,failures=0 WHERE id=1")
+        .bind(serde_json::to_string(&i.config)?).bind(secret).execute(&mut *tx).await?;
+    if !i.config.enabled{sqlx::query("DELETE FROM op_notification_outbox").execute(&mut *tx).await?;}
+    else{for (kind,_) in TYPES.iter().filter(|(k,_)|!i.config.accepts(k)){sqlx::query("DELETE FROM op_notification_outbox WHERE kind=$1").bind(*kind).execute(&mut *tx).await?;}}
+    tx.commit().await?;
+    Ok(Json(response(&load(&db).await?,pending(&db).await?)))
+}
+async fn send(c:&Settings,password:&str,subject:String,body:String)->Result<()>{
+    let mut cfg=c.clone();cfg.validate(password,true)?;
+    let addresses=tokio::time::timeout(Duration::from_secs(5),tokio::net::lookup_host((cfg.host.as_str(),cfg.port))).await.map_err(|_|anyhow!("SMTP DNS 解析超时"))?.map_err(|_|anyhow!("SMTP 主机解析失败"))?.collect::<Vec<_>>();
+    ensure!(!addresses.is_empty()&&addresses.iter().all(|a|model::allowed_probe_ip(a.ip())),"SMTP 主机解析结果无效");
+    let mut message=Message::builder().from(cfg.sender.parse::<Mailbox>().map_err(|_|anyhow!("发件人无效"))?).subject(subject).header(ContentType::TEXT_PLAIN);
+    for to in &cfg.recipients{message=message.bcc(to.parse::<Mailbox>().map_err(|_|anyhow!("收件人无效"))?);}
+    let email=message.body(body).map_err(|_|anyhow!("无法构建通知邮件"))?;
+    let builder=match cfg.security{
+        Security::Tls=>AsyncSmtpTransport::<Tokio1Executor>::relay(&cfg.host).map_err(|_|anyhow!("SMTP TLS 初始化失败"))?,
+        Security::Starttls=>AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&cfg.host).map_err(|_|anyhow!("SMTP STARTTLS 初始化失败"))?,
+        Security::Plain=>AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&cfg.host),
+    };
+    let mut builder=builder.port(cfg.port).timeout(Some(Duration::from_secs(15)));
+    if !cfg.username.is_empty(){builder=builder.credentials(Credentials::new(cfg.username,password.to_owned()));}
+    let transport=builder.build();
+    tokio::time::timeout(Duration::from_secs(30),transport.send(email)).await.map_err(|_|anyhow!("SMTP 发送超时"))?.map_err(|e|{
+        if e.is_client(){anyhow!("SMTP 客户端或 TLS 错误，请检查加密模式和证书")}
+        else if e.is_permanent(){anyhow!("SMTP 拒绝邮件，请检查凭据、发件人和收件人")}
+        else if e.is_transient(){anyhow!("SMTP 暂时拒绝邮件")}
+        else{anyhow!("SMTP 连接或发送失败")}
+    })?;
+    Ok(())
+}
+pub async fn test_mail(State(a):State<Arc<App>>,h:HeaderMap)->Api{
+    auth(&a,&h).await?;csrf(&h)?;let _g=a.notification_lock.lock().await;let db=a.database().await?;
+    let s=load(&db).await?;let plain=password(&a,&s)?;
+    send(&s.config,&plain,"OriginPilot · SMTP 测试".into(),"这是一封 OriginPilot 测试邮件，表示 SMTP 服务已受理发送请求。".into()).await?;
+    Ok(Json(json!({"ok":true})))
+}
+fn format_batch(rows:&[Notice])->(String,String){
+    let distinct:BTreeSet<_>=rows.iter().map(|n|n.site_id.as_str()).collect();
+    let mut groups:BTreeMap<(&str,&str,&str),Vec<&Notice>>=BTreeMap::new();
+    for n in rows{groups.entry((&n.website,&n.name,&n.domain)).or_default().push(n);}
+    let subject=format!("OriginPilot · {} 个加速实例 / {} 条事件",distinct.len(),rows.len());
+    let mut body=format!("监控事件汇总（{} 个加速实例，{} 条事件）\n时间为 UTC。\n\n",distinct.len(),rows.len());
+    for ((website,name,domain),events) in groups{
+        body.push_str(&format!("{website} / {name} ({domain})\n"));
+        for e in events{
+            let date=chrono::DateTime::from_timestamp(e.ts,0).map(|t|t.format("%Y-%m-%d %H:%M:%S").to_string()).unwrap_or_else(||e.ts.to_string());
+            body.push_str(&format!("- {date} [{}] {}：{}\n",e.provider,label(&e.kind),e.message));
+            if !e.to.is_empty(){body.push_str(&format!("  {} → {}\n",e.from,e.to));}
+        }
+        body.push('\n');
+    }
+    (subject,body)
+}
+async fn process(a:&App,db:&Db)->Result<()>{
+    let _g=a.notification_lock.lock().await;
+    let s=load(db).await?;
+    if !s.config.enabled{
+        // Also discard events enqueued by a transaction that raced with disabling notifications.
+        sqlx::query("DELETE FROM op_notification_outbox").execute(&db.pool).await?;
+        return Ok(())
+    }
+    let n=pending(db).await?;
+    if n>MAX_PENDING{
+        // Keep the most recent bounded backlog and make the overflow visible.
+        sqlx::query("DELETE FROM op_notification_outbox WHERE event_id IN (SELECT event_id FROM op_notification_outbox ORDER BY queued_at,event_id LIMIT $1)").bind(n-MAX_PENDING).execute(&db.pool).await?;
+        sqlx::query("UPDATE op_notification_settings SET last_error=$1 WHERE id=1").bind("通知队列达到 10000 条上限，已清理最早事件；监控历史仍按保留策略保存").execute(&db.pool).await?;
+    }
+    for (kind,_) in TYPES.iter().filter(|(k,_)|!s.config.accepts(k)){
+        sqlx::query("DELETE FROM op_notification_outbox WHERE kind=$1").bind(*kind).execute(&db.pool).await?;
+    }
+    let t=model::now();
+    if s.retry_at>t{return Ok(())}
+    let first:Option<i64>=sqlx::query_scalar("SELECT queued_at FROM op_notification_outbox ORDER BY queued_at,event_id LIMIT 1").fetch_optional(&db.pool).await?;
+    let Some(first)=first else{return Ok(())};
+    let cutoff=first.saturating_add(s.config.window_seconds as i64);
+    if t<cutoff{return Ok(())}
+    let rows=sqlx::query("SELECT payload FROM op_notification_outbox WHERE queued_at <= $1 ORDER BY queued_at,event_id LIMIT $2").bind(cutoff).bind(MAX_BATCH as i64).fetch_all(&db.pool).await?;
+    let notices:Vec<Notice>=rows.iter().map(|r|Ok(serde_json::from_str(&r.try_get::<String,_>("payload")?)?)).collect::<Result<_>>()?;
+    if notices.is_empty(){return Ok(())}
+    let (subject,body)=format_batch(&notices);
+    let outcome=match password(a,&s){Ok(p)=>send(&s.config,&p,subject,body).await,Err(e)=>Err(e)};
+    match outcome{
+        Ok(())=>{
+            let mut tx=db.pool.begin().await?;
+            for n in &notices{sqlx::query("DELETE FROM op_notification_outbox WHERE event_id=$1").bind(&n.event_id).execute(&mut *tx).await?;}
+            sqlx::query("UPDATE op_notification_settings SET last_sent=$1,last_error='',retry_at=0,failures=0 WHERE id=1").bind(model::now()).execute(&mut *tx).await?;
+            tx.commit().await?;
+        }
+        Err(e)=>{
+            let failures=s.failures.saturating_add(1);
+            let delay=30i64.saturating_mul(1i64<<failures.saturating_sub(1).clamp(0,7)).min(3600);
+            sqlx::query("UPDATE op_notification_settings SET last_error=$1,retry_at=$2,failures=$3 WHERE id=1").bind(e.to_string()).bind(model::now()+delay).bind(failures).execute(&db.pool).await?;
+        }
+    }
+    Ok(())
+}
+pub async fn run(a:Arc<App>){
+    let mut ticks=tokio::time::interval(Duration::from_secs(5));ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop{
+        ticks.tick().await;
+        let Some(db)=a.db.read().await.clone() else{continue};
+        if let Err(e)=process(&a,&db).await{tracing::warn!(error=%e,"notification worker failed");}
+    }
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]fn aggregation_and_event_filter(){
+        let mut s=Settings::default();assert!(!s.accepts("origin_down"));s.enabled=true;
+        assert!(s.accepts("origin_down"));assert!(!s.accepts("switch_simulated"));
+        let c=crate::tests::config();let e=Event::new("site-a","origin_down","failure");let a=notice(&c,&e);
+        let mut b=a.clone();b.event_id=model::id();b.site_id="site-b".into();b.domain="api.example.com".into();
+        let (subject,body)=format_batch(&[a,b]);assert!(subject.contains("2 个加速实例"));assert!(body.contains("www.example.com")&&body.contains("api.example.com"));
+    }
+    #[test]fn validates_smtp(){
+        let mut s=Settings{enabled:true,host:"smtp.example.com".into(),sender:"sender@example.com".into(),recipients:vec!["ops@example.com".into()],username:"user".into(),..Settings::default()};
+        assert!(s.validate("password",true).is_ok());
+        s.security=Security::Plain;assert!(s.validate("password",true).is_err());
+        s.security=Security::Starttls;s.window_seconds=901;assert!(s.validate("password",true).is_err());
+    }
+}

@@ -172,3 +172,7 @@ docker compose logs originpilot
 GET /healthz 返回 ok 表示 HTTP 服务能够响应。GET /api/status 公开安装状态、登录状态、版本以及是否由环境变量指定数据库类型。这些接口不代表所有网站健康，也不验证全部云 API 的连通性。
 
 站点是否正常运行应以管理界面中的最近检查时间、源站状态、公网可用率及云端错误为准。更多排查方法见 [运维指南](operations.md)。
+
+## 8. 邮件通知部署
+
+如果启用 SMTP 通知，控制器还需要连接配置的 SMTP 服务器及端口。推荐 TLS 或强制 STARTTLS；无加密模式只适用于无认证的可信内部邮件中继。SMTP 设置、密码及待发送事件保存在业务数据库中，备份和恢复时需要同时保存 master.key。详见 [SMTP 邮件通知](notifications.md)。

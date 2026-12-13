@@ -2,6 +2,7 @@ mod db;
 mod engine;
 mod model;
 mod providers;
+mod notifications;
 use anyhow::{anyhow,Context,Result};
 macro_rules! ensure { ($cond:expr,$msg:literal) => { if !$cond { return Err(anyhow!($msg).into()); } }; }
 use argon2::{password_hash::{PasswordHash,PasswordHasher,PasswordVerifier,SaltString},Argon2};
@@ -25,6 +26,7 @@ pub struct App {
     sessions:Mutex<HashMap<String,i64>>, login_attempts:Mutex<(i64,u32)>,
     locks:Mutex<HashMap<String,Arc<Mutex<()>>>>, prober:engine::Prober,
     cloud_client:reqwest::Client, cloud_permits:Semaphore,
+    notification_lock:Mutex<()>,
 }
 impl App {
     async fn site_lock(&self,id:&str)->Arc<Mutex<()>> {self.locks.lock().await.entry(id.to_owned()).or_insert_with(||Arc::new(Mutex::new(()))).clone()}
@@ -99,9 +101,19 @@ async fn enable(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>,Json(
 async fn probe_now(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>)->Api{
     auth(&a,&h).await?;csrf(&h)?;
     let d=a.database().await?;let (s,_)=d.get(&id).await?.ok_or_else(||anyhow!("站点不存在"))?;
-    let results=futures_util::future::join_all(s.config.origins.iter().map(|o|a.prober.check(o,s.config.timeout))).await;
-    let rows:Vec<_>=s.config.origins.iter().zip(results).map(|(o,sample)|json!({"id":o.id,"name":o.name,"sample":sample})).collect();
+    let results=a.prober.check_candidates(&s.config).await;
+    let rows:Vec<_>=results.iter().map(|(o,sample)|json!({"id":o.id,"name":o.name,"sample":sample})).collect();
     Ok(Json(json!({"origins":rows})))
+}
+async fn discover(State(a):State<Arc<App>>,h:HeaderMap,Json(i):Json<providers::DiscoverInput>)->Api {
+    auth(&a,&h).await?;csrf(&h)?;
+    let c=if i.access_id.is_empty()&&i.secret_key.is_empty()&&!i.site_id.is_empty(){
+        let d=a.database().await?;let (s,secret)=d.get(&i.site_id).await?.ok_or_else(||anyhow!("站点不存在"))?;
+        ensure!(s.config.provider==i.provider&&!secret.is_empty(),"请填写对应平台的访问凭据");
+        a.vault.decode_credentials(&i.site_id,&secret)?
+    }else{Credentials{access_id:if i.provider.token_auth(){String::new()}else{i.access_id.trim().into()},secret_key:i.secret_key.clone()}};
+    let _permit=a.cloud_permits.acquire().await.map_err(|_|anyhow!("服务正在停止"))?;
+    Ok(Json(providers::discover(&a.cloud_client,&i,&c).await?))
 }
 async fn remove(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>)->Api{auth(&a,&h).await?;csrf(&h)?;let d=a.database().await?;let lock=a.site_lock(&id).await;let _g=lock.lock().await;if let Some((s,_))=d.get(&id).await?{ensure!(s.runtime.pending.is_none(),"正在确认云端切换，请稍后删除");d.delete(&id).await?;}Ok(Json(json!({"ok":true})))}
 async fn verify(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>)->Api{auth(&a,&h).await?;csrf(&h)?;let d=a.database().await?;let (s,secret)=d.get(&id).await?.ok_or_else(||anyhow!("站点不存在"))?;ensure!(!secret.is_empty(),"尚未配置云平台凭据");let c=a.vault.decode_credentials(&id,&secret)?;let obs=engine::verify(&a,&s.config,&c).await?;Ok(Json(json!({"target":obs.target,"request_id":obs.request_id,"managed":s.config.by_target(&obs.target).is_some()})))}
@@ -146,9 +158,9 @@ fn private_file(path:&std::path::Path,bytes:&[u8])->Result<()> {use std::io::Wri
             let t=fs::read_to_string(p)?;tracing::info!("首次初始化令牌：{t}");(None,String::new(),t)
         }
     };
-    let app=Arc::new(App{db:RwLock::new(database),bootstrap,vault,data,env_db,prepared_db:Mutex::new(prepared_db),setup_token:Mutex::new(setup_token),setup_lock:Mutex::new(()),password:RwLock::new(password),sessions:Mutex::new(HashMap::new()),login_attempts:Mutex::new((0,0)),locks:Mutex::new(HashMap::new()),prober:engine::Prober::new()?,cloud_client:engine::client_builder().timeout(Duration::from_secs(12)).build()?,cloud_permits:Semaphore::new(4)});
-    let router=Router::new().route("/",get(home)).route("/app.js",get(js)).route("/style.css",get(css)).route("/healthz",get(||async{"ok"})).route("/api/status",get(status)).route("/api/setup",post(setup)).route("/api/login",post(login)).route("/api/logout",post(logout)).route("/api/overview",get(overview)).route("/api/sites",post(save_new)).route("/api/sites/{id}",put(save_existing).delete(remove)).route("/api/sites/{id}/verify",post(verify)).route("/api/sites/{id}/enable",put(enable)).route("/api/sites/{id}/probe",post(probe_now)).route("/api/sites/{id}/report",get(report)).route("/api/retention",put(retention)).layer(DefaultBodyLimit::max(128*1024)).layer(axum::middleware::from_fn(headers)).with_state(app.clone());
-    let scheduler=tokio::spawn(engine::run(app));let addr=std::env::var("ORIGINPILOT_LISTEN").unwrap_or_else(|_|"0.0.0.0:8080".into());let listener=tokio::net::TcpListener::bind(&addr).await?;tracing::info!("OriginPilot listening on {addr}");axum::serve(listener,router).with_graceful_shutdown(shutdown()).await?;scheduler.abort();drop(lock);Ok(())
+    let app=Arc::new(App{db:RwLock::new(database),bootstrap,vault,data,env_db,prepared_db:Mutex::new(prepared_db),setup_token:Mutex::new(setup_token),setup_lock:Mutex::new(()),password:RwLock::new(password),sessions:Mutex::new(HashMap::new()),login_attempts:Mutex::new((0,0)),locks:Mutex::new(HashMap::new()),prober:engine::Prober::new()?,cloud_client:engine::client_builder().timeout(Duration::from_secs(12)).build()?,cloud_permits:Semaphore::new(4),notification_lock:Mutex::new(())});
+    let router=Router::new().route("/",get(home)).route("/app.js",get(js)).route("/style.css",get(css)).route("/healthz",get(||async{"ok"})).route("/api/status",get(status)).route("/api/setup",post(setup)).route("/api/login",post(login)).route("/api/logout",post(logout)).route("/api/overview",get(overview)).route("/api/sites",post(save_new)).route("/api/sites/{id}",put(save_existing).delete(remove)).route("/api/sites/{id}/verify",post(verify)).route("/api/sites/{id}/enable",put(enable)).route("/api/sites/{id}/probe",post(probe_now)).route("/api/sites/{id}/report",get(report)).route("/api/retention",put(retention)).route("/api/discover",post(discover)).route("/api/notifications",get(notifications::get_settings).put(notifications::save_settings)).route("/api/notifications/test",post(notifications::test_mail)).layer(DefaultBodyLimit::max(128*1024)).layer(axum::middleware::from_fn(headers)).with_state(app.clone());
+    let mail_worker=tokio::spawn(notifications::run(app.clone()));let scheduler=tokio::spawn(engine::run(app));let addr=std::env::var("ORIGINPILOT_LISTEN").unwrap_or_else(|_|"0.0.0.0:8080".into());let listener=tokio::net::TcpListener::bind(&addr).await?;tracing::info!("OriginPilot listening on {addr}");axum::serve(listener,router).with_graceful_shutdown(shutdown()).await?;scheduler.abort();mail_worker.abort();drop(lock);Ok(())
 }
 
 async fn shutdown(){

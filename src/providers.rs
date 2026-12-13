@@ -1,5 +1,8 @@
 use crate::model::{canonical_target, Config, Credentials, Provider};
 mod extended;
+mod eo_groups;
+mod discovery;
+pub use discovery::{DiscoverInput,discover};
 use anyhow::{anyhow, bail, ensure, Result};
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
@@ -36,7 +39,7 @@ fn tc3_authorization(host: &str, action: &str, body: &str, creds: &Credentials, 
     format!("TC3-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed}, Signature={}",creds.access_id,hex::encode(mac(&secret_sign,to_sign.as_bytes())))
 }
 async fn tencent(client: &Client, creds: &Credentials, action: &str, body: Value) -> Result<Value> {
-    let (host,version)=if matches!(action,"DescribeDomainsConfig"|"UpdateDomainConfig") {("cdn.tencentcloudapi.com","2018-06-06")}else{("teo.tencentcloudapi.com","2022-09-01")};
+    let (host,version)=if matches!(action,"DescribeDomains"|"DescribeDomainsConfig"|"UpdateDomainConfig") {("cdn.tencentcloudapi.com","2018-06-06")}else{("teo.tencentcloudapi.com","2022-09-01")};
     let body = serde_json::to_string(&body)?; let time = Utc::now();
     let auth = tc3_authorization(host,action,&body,creds,time);
     let response = client.post(format!("https://{host}/")).header("content-type","application/json; charset=utf-8")
@@ -166,7 +169,8 @@ pub async fn read(client: &Client, config: &Config, creds: &Credentials) -> Resu
             let rows = v.get("AccelerationDomains").and_then(Value::as_array).ok_or_else(||anyhow!("腾讯云 API 响应缺少域名列表"))?;
             let d = rows.iter().find(|d|d.get("DomainName").and_then(Value::as_str).is_some_and(|s|canonical_target(s)==config.domain)).ok_or_else(||anyhow!("EO 未找到目标加速域名"))?;
             let origin = d.get("OriginDetail").ok_or_else(||anyhow!("EO 响应缺少 OriginDetail"))?;
-            ensure!(origin.get("OriginType").and_then(Value::as_str).is_some_and(|s|s.eq_ignore_ascii_case("IP_DOMAIN")),"EO 仅支持直接 IP/域名源站");
+            if config.origin_mode!=crate::model::OriginMode::Direct {return eo_groups::read(client,config,creds,origin,&v).await;}
+            ensure!(origin.get("OriginType").and_then(Value::as_str).is_some_and(|s|s.eq_ignore_ascii_case("IP_DOMAIN")),"EO 直接源站模式要求 IP_DOMAIN 类型");
             ensure!(origin.get("BackupOrigin").and_then(Value::as_str).unwrap_or("").is_empty(),"EO 当前使用旧版备用源站配置，拒绝覆盖");
             let target = origin.get("Origin").and_then(Value::as_str).ok_or_else(||anyhow!("EO 缺少源站地址"))?;
             Ok(Observed { target:canonical_target(target),record_type:"IP_DOMAIN".into(),request_id:request_id(&v)?,metadata:origin.clone() })
@@ -192,6 +196,7 @@ pub async fn write(client: &Client, config: &Config, creds: &Credentials, target
     ensure!(config.by_target(target).is_some(),"目标源站不在配置列表中");
     match config.provider {
         Provider::Edgeone => {
+            if config.origin_mode!=crate::model::OriginMode::Direct {return eo_groups::write(client,config,creds,target,observed).await;}
             let mut origin = json!({"OriginType":"IP_DOMAIN","Origin":target});
             // Preserve the explicitly configured Host header; protocol and port settings are not sent.
             let host = if config.origin_host.is_empty() { observed.metadata.get("HostHeader").and_then(Value::as_str).unwrap_or("") } else { &config.origin_host };

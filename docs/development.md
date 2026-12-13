@@ -10,6 +10,9 @@
 | src/model.rs | 配置类型、合法性校验、健康状态及调度决策 |
 | src/engine.rs | HTTP 健康检查、并发调度、云端读取及切换确认 |
 | src/providers.rs | 腾讯云及阿里云平台适配器 |
+| src/providers/eo_groups.rs | EdgeOne 原生组权重与整组切换 |
+| src/providers/discovery.rs | 云资源只读发现及分页 |
+| src/notifications.rs | SMTP、通知设置、持久化邮件队列及事件汇总 |
 | src/providers/extended.rs | Cloudflare、CloudFront、华为云 CDN、bunny.net |
 | src/db.rs | SQLite/PostgreSQL 访问、加密存储、数据库迁移 |
 | src/schema.sql | 初始数据表结构 |
@@ -32,6 +35,7 @@ node --check web/app.js
 python3 tests/sqlite_schema.py
 python3 tests/integration.py target/release/originpilot
 python3 tests/environment.py target/release/originpilot
+python3 tests/notifications.py target/release/originpilot
 ```
 
 默认服务地址为 http://127.0.0.1:8080。开发时使用独立数据目录，避免测试配置影响生产环境。
@@ -75,6 +79,10 @@ TEST_ENV_DB=postgresql python tests/frontend.py
 | POST | /api/sites/{id}/probe | 独立检查源站 |
 | GET | /api/sites/{id}/report?hours=24 | 读取聚合历史及事件 |
 | PUT | /api/retention | 设置历史保留天数 |
+| POST | /api/discover | 使用当前表单凭据或已有实例凭据读取云资源 |
+| GET | /api/notifications | 读取通知设置及队列状态（不返回密码） |
+| PUT | /api/notifications | 保存 SMTP 设置与事件筛选 |
+| POST | /api/notifications/test | 使用已保存的配置发送测试邮件 |
 
 请求与响应结构以 src/model.rs、src/main.rs 及 web/app.js 为准。读取站点配置时不会返回存储的云凭据。此管理 API 随项目版本演进，未承诺跨版本不变。
 

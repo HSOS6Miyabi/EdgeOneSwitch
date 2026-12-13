@@ -2,7 +2,7 @@ use super::*;
 use reqwest::header::{HeaderMap,HeaderValue};
 use std::sync::atomic::{AtomicUsize,Ordering};
 fn condition(kind:ConditionKind)->Condition{Condition{kind,name:"x-maintenance".into(),value:"true".into(),min:500,max:599,milliseconds:1000}}
-pub(crate) fn config()->Config {Config {name:"test".into(),website:String::new(),domain:"www.example.com".into(),provider:Provider::Edgeone,mode:Mode::Simulation,enabled:true,zone_id:"zone-test".into(),record_id:String::new(),region:"cn-hangzhou".into(),origin_host:String::new(),public_url:String::new(),public_target:String::new(),interval:5,timeout:2,failure_count:2,recovery_count:2,recovery_seconds:10,dwell_seconds:10,retry_seconds:10,confirm_seconds:30,origins:(0..3).map(|i|Origin{id:id(),name:format!("P{}",i+1),target:format!("192.0.2.{}",i+1),health_url:"http://127.0.0.1:1/health".into(),connect_mode:ConnectionMode::Direct,connect_ip:String::new(),host_header:String::new(),status_min:200,status_max:299,body_contains:String::new(),failure_conditions:vec![condition(ConditionKind::HttpStatusOrTransport),condition(ConditionKind::HeaderNotEqualsOrNoResponse)]}).collect()}}
+pub(crate) fn config()->Config {Config {name:"test".into(),website:String::new(),domain:"www.example.com".into(),provider:Provider::Edgeone,mode:Mode::Simulation,origin_mode:OriginMode::Direct,origin_group_id:String::new(),enabled:true,zone_id:"zone-test".into(),record_id:String::new(),region:"cn-hangzhou".into(),origin_host:String::new(),public_url:String::new(),public_target:String::new(),interval:5,timeout:2,failure_count:2,recovery_count:2,recovery_seconds:10,dwell_seconds:10,retry_seconds:10,confirm_seconds:30,origins:(0..3).map(|i|Origin{id:id(),name:format!("P{}",i+1),target:format!("192.0.2.{}",i+1),health_url:"http://127.0.0.1:1/health".into(),members:vec![],min_healthy:1,connect_mode:ConnectionMode::Direct,connect_ip:String::new(),host_header:String::new(),status_min:200,status_max:299,body_contains:String::new(),failure_conditions:vec![condition(ConditionKind::HttpStatusOrTransport),condition(ConditionKind::HeaderNotEqualsOrNoResponse)]}).collect()}}
 fn sample(ts:i64,ok:bool,eligible:bool)->Sample{Sample{ts,ok,eligible,latency:12,status_code:if ok{200}else{503},detail:String::new(),conditions:vec![]}}
 fn update(rt:&mut Runtime,cfg:&Config,i:usize,ts:i64,ok:bool,eligible:bool){rt.health.entry(cfg.origins[i].id.clone()).or_default().observe(sample(ts,ok,eligible),cfg);}
 #[test]fn all_conditions_are_required(){let c=config();let o=&c.origins[0];let mut h=HeaderMap::new();h.insert("x-maintenance",HeaderValue::from_static("true"));let result=engine::evaluate(o,503,Some(&h),b"",false,false,false,20,"503".into());assert!(!result.ok&&!result.eligible);assert_eq!(result.conditions,vec![true,false]);let result=engine::evaluate(o,503,Some(&HeaderMap::new()),b"",false,false,false,20,"503".into());assert!(!result.ok&&result.eligible);let result=engine::evaluate(o,0,None,b"",false,false,true,20,"timeout".into());assert!(result.eligible);let result=engine::evaluate(o,200,Some(&HeaderMap::new()),b"",false,false,false,20,"200".into());assert!(result.ok&&!result.eligible);}
@@ -64,7 +64,7 @@ async fn migrates_existing_sqlite() {
     let url=format!("sqlite://{}/database.sqlite?mode=rwc",dir.display());
     let db=Db::connect("sqlite",&url).await.unwrap();
     let version:i64=sqlx::query_scalar("SELECT version FROM op_schema_version WHERE id=1").fetch_one(&db.pool).await.unwrap();
-    assert_eq!(version,2);
+    assert_eq!(version,3);
     sqlx::query("DROP INDEX op_checks_site_time").execute(&db.pool).await.unwrap();
     sqlx::query("DROP TABLE op_schema_version").execute(&db.pool).await.unwrap();
     db.set_retention(42).await.unwrap();
@@ -72,7 +72,7 @@ async fn migrates_existing_sqlite() {
     let db=Db::connect("sqlite",&url).await.unwrap();
     assert_eq!(db.retention().await.unwrap(),42);
     let version:i64=sqlx::query_scalar("SELECT version FROM op_schema_version WHERE id=1").fetch_one(&db.pool).await.unwrap();
-    assert_eq!(version,2);
+    assert_eq!(version,3);
     db.pool.close().await;
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -116,4 +116,22 @@ fn extended_provider_credentials_and_resource_keys(){
     assert!(c.validate(&ak).is_ok());
     assert_eq!(c.resource_key(),"cloudfront:E123ABC");
     c.provider=Provider::HuaweiCdn;c.zone_id="0".into();assert!(c.validate(&ak).is_ok());
+}
+
+#[test]
+fn group_threshold_respects_protected_members(){
+    let yes=sample(100,true,false);let no=sample(100,false,true);let protected=sample(100,false,false);
+    assert!(engine::aggregate_group(&[yes.clone(),no.clone()],1).ok);
+    assert!(engine::aggregate_group(&[yes.clone(),no.clone()],2).eligible);
+    assert!(!engine::aggregate_group(&[yes.clone(),protected.clone()],2).eligible);
+    assert!(engine::aggregate_group(&[no.clone(),protected.clone()],2).eligible);
+    let mut c=config();c.origin_mode=OriginMode::GroupSwitch;
+    let mut groups=Vec::new();
+    for i in 0..2{
+        let mut g=c.origins[i].clone();g.id=id();g.target=format!("og-test-{i}");
+        g.members=c.origins.iter().map(|o|{let mut o=o.clone();o.id=id();o.health_url="https://www.example.com/health".into();o}).collect();
+        g.min_healthy=2;groups.push(g);
+    }
+    c.origins=groups;assert!(c.validate(&Credentials::default()).is_ok());
+    c.origins[0].min_healthy=4;assert!(c.validate(&Credentials::default()).is_err());
 }

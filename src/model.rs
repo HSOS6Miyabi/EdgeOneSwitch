@@ -22,6 +22,12 @@ pub enum Mode { Monitor, Simulation, Automatic }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+pub enum OriginMode { #[default] Direct, GroupMembers, GroupSwitch }
+pub fn valid_group_id(s:&str)->bool { (s.starts_with("og-")||s.starts_with("origin-")) && cloud_identifier(s,128) }
+fn one()->usize{1}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum ConnectionMode { #[default] Direct, Independent }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -29,7 +35,9 @@ pub struct Origin {
     pub id: String,
     pub name: String,
     pub target: String,
-    pub health_url: String,
+    #[serde(default)] pub health_url: String,
+    #[serde(default)] pub members: Vec<Origin>,
+    #[serde(default = "one")] pub min_healthy: usize,
     #[serde(default)] pub connect_mode: ConnectionMode,
     #[serde(default)] pub connect_ip: String,
     #[serde(default)] pub host_header: String,
@@ -77,6 +85,8 @@ pub struct Config {
     pub domain: String,
     pub provider: Provider,
     pub mode: Mode,
+    #[serde(default)] pub origin_mode: OriginMode,
+    #[serde(default)] pub origin_group_id: String,
     pub enabled: bool,
     #[serde(default)] pub zone_id: String,
     #[serde(default)] pub record_id: String,
@@ -203,6 +213,9 @@ impl Config {
         self.domain = self.domain.trim().trim_end_matches('.').to_ascii_lowercase();
         self.zone_id = self.zone_id.trim().to_owned();
         self.record_id = self.record_id.trim().to_owned();
+        self.origin_group_id=self.origin_group_id.trim().to_owned();
+        ensure!(self.origin_mode==OriginMode::Direct||self.provider==Provider::Edgeone,"此供应商尚不支持原生源站组模式");
+        if self.origin_mode==OriginMode::GroupMembers {ensure!(valid_group_id(&self.origin_group_id),"请选择有效的源站组");}else{self.origin_group_id.clear();}
         ensure!(!self.name.is_empty() && self.name.chars().count() <= 100, "请输入站点名称（最多 100 个字符）");
         ensure!(is_domain(&self.domain), "请输入有效的加速域名（国际化域名使用 Punycode）");
         ensure!((5..=3600).contains(&self.interval), "检查间隔应为 5–3600 秒");
@@ -248,35 +261,26 @@ impl Config {
         let mut ids = HashSet::new();
         let mut targets = HashSet::new();
         let mut checks = HashSet::new();
-        for o in &mut self.origins {
-            if o.id.is_empty() { o.id = id(); }
-            ensure!(Uuid::parse_str(&o.id).is_ok() && ids.insert(o.id.clone()), "源站标识重复或无效");
-            o.name = o.name.trim().to_owned();
-            o.target = canonical_target(o.target.trim());
-            ensure!(!o.name.is_empty() && o.name.chars().count() <= 100, "请输入源站名称");
-            ensure!(valid_target(&o.target) && targets.insert(o.target.clone()), "源站地址必须为唯一的 IP 或域名");
-            ensure!(o.target != self.domain, "源站地址不得等于加速域名");
-            valid_url(&o.health_url)?;
-            o.connect_ip = o.connect_ip.trim().to_owned();
-            let url = Url::parse(&o.health_url)?;
-            let url_host = url_host(&url)?;
-            if o.connect_mode == ConnectionMode::Independent {
-                ensure!(o.connect_ip.is_empty(), "独立检查地址模式不能同时指定连接 IP");
-                ensure!(canonical_target(&url_host) != self.domain, "独立检查地址不得使用加速域名");
+        if self.origin_mode==OriginMode::GroupSwitch {
+            let mut group_ids=HashSet::new();
+            let mut member_count=0usize;
+            for group in &mut self.origins {
+                if group.id.is_empty(){group.id=id();}
+                ensure!(Uuid::parse_str(&group.id).is_ok()&&ids.insert(group.id.clone()),"源站组标识重复或无效");
+                group.name=group.name.trim().into();group.target=group.target.trim().into();
+                ensure!(!group.name.is_empty()&&group.name.chars().count()<=100&&valid_group_id(&group.target)&&group_ids.insert(group.target.clone()),"源站组名称或 ID 无效、重复");
+                ensure!((1..=16).contains(&group.members.len())&&(1..=group.members.len()).contains(&group.min_healthy),"每组需要 1–16 个成员，最低健康数不能超过成员数");
+                member_count+=group.members.len();ensure!(member_count<=64,"每个实例最多检查 64 个源站组成员");
+                let mut group_targets=HashSet::new();let mut group_checks=HashSet::new();
+                for member in &mut group.members {
+                    validate_origin(member,&self.domain,&mut ids,&mut group_targets,&mut group_checks)?;
+                    targets.insert(member.target.clone());
+                }
+                group.health_url.clear();group.connect_ip.clear();group.host_header.clear();group.body_contains.clear();group.failure_conditions.clear();
             }
-            let target = o.connection_target(&url)?;
-            ensure!(checks.insert((canonical_target(&target),url.to_string(),o.host_header.to_ascii_lowercase())), "不同源站不能使用完全相同的检查连接地址、URL 和 Host");
-            ensure!(o.host_header.is_empty() || valid_target(&o.host_header), "检查 Host 必须为域名或 IP");
-            ensure!((100..=599).contains(&o.status_min) && (o.status_min..=599).contains(&o.status_max), "HTTP 状态码范围无效");
-            ensure!(o.body_contains.len() <= 1024, "响应匹配文本过长");
-            ensure!((1..=16).contains(&o.failure_conditions.len()),"每个源站需要 1–16 项切换条件");
-            for c in &o.failure_conditions { c.validate()?; }
-        }
-        if !self.public_target.is_empty() {
-            ensure!(!targets.contains(&self.public_target),"CDN 检查地址不得与源站地址相同");
-        }
+        }else{for o in &mut self.origins {validate_origin(o,&self.domain,&mut ids,&mut targets,&mut checks)?;}}
+        if !self.public_target.is_empty() {ensure!(!targets.contains(&self.public_target),"CDN 检查地址不得与源站地址相同");}
         if matches!(self.provider,Provider::TencentCdn|Provider::HuaweiCdn) {
-            // The classic CDN IPv6 origin feature requires separate enablement.
             ensure!(self.origins.iter().all(|o| !o.target.parse::<IpAddr>().is_ok_and(|ip|ip.is_ipv6())),"此平台适配器目前仅支持 IPv4 或普通域名源站");
         }
         if matches!(self.provider,Provider::Esa|Provider::Cloudflare) {
@@ -292,9 +296,35 @@ impl Config {
     }
     pub fn origin(&self, origin_id: &str) -> Option<&Origin> { self.origins.iter().find(|o| o.id == origin_id) }
     pub fn by_target(&self, target: &str) -> Option<&Origin> {
-        let target = canonical_target(target);
+        let target = if self.origin_mode==OriginMode::GroupSwitch {target.to_owned()} else {canonical_target(target)};
         self.origins.iter().find(|o| o.target == target)
     }
+}
+fn validate_origin(o:&mut Origin,domain:&str,ids:&mut HashSet<String>,targets:&mut HashSet<String>,checks:&mut HashSet<(String,String,String)>)->Result<()> {
+            ensure!(o.members.is_empty(),"不支持嵌套源站组");
+            if o.id.is_empty() { o.id = id(); }
+            ensure!(Uuid::parse_str(&o.id).is_ok() && ids.insert(o.id.clone()), "源站标识重复或无效");
+            o.name = o.name.trim().to_owned();
+            o.target = canonical_target(o.target.trim());
+            ensure!(!o.name.is_empty() && o.name.chars().count() <= 100, "请输入源站名称");
+            ensure!(valid_target(&o.target) && targets.insert(o.target.clone()), "源站地址必须为唯一的 IP 或域名");
+            ensure!(o.target != domain, "源站地址不得等于加速域名");
+            valid_url(&o.health_url)?;
+            o.connect_ip = o.connect_ip.trim().to_owned();
+            let url = Url::parse(&o.health_url)?;
+            let url_host = url_host(&url)?;
+            if o.connect_mode == ConnectionMode::Independent {
+                ensure!(o.connect_ip.is_empty(), "独立检查地址模式不能同时指定连接 IP");
+                ensure!(canonical_target(&url_host) != domain, "独立检查地址不得使用加速域名");
+            }
+            let target = o.connection_target(&url)?;
+            ensure!(checks.insert((canonical_target(&target),url.to_string(),o.host_header.to_ascii_lowercase())), "不同源站不能使用完全相同的检查连接地址、URL 和 Host");
+            ensure!(o.host_header.is_empty() || valid_target(&o.host_header), "检查 Host 必须为域名或 IP");
+            ensure!((100..=599).contains(&o.status_min) && (o.status_min..=599).contains(&o.status_max), "HTTP 状态码范围无效");
+            ensure!(o.body_contains.len() <= 1024, "响应匹配文本过长");
+            ensure!((1..=16).contains(&o.failure_conditions.len()),"每个源站需要 1–16 项切换条件");
+            for c in &o.failure_conditions { c.validate()?; }
+            Ok(())
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

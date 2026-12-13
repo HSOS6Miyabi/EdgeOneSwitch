@@ -42,6 +42,19 @@ impl Prober {
         cache.insert(key,c.clone());
         Ok(c)
     }
+    pub async fn check_candidates(&self,cfg:&Config)->Vec<(Origin,Sample)>{
+        let checks:Vec<_>=cfg.origins.iter().flat_map(|o|if cfg.origin_mode==OriginMode::GroupSwitch{o.members.clone()}else{vec![o.clone()]}).collect();
+        let results=join_all(checks.iter().map(|o|self.check(o,cfg.timeout))).await;
+        let mut rows:Vec<_>=checks.into_iter().zip(results).collect();
+        if cfg.origin_mode==OriginMode::GroupSwitch {
+            let by_id:HashMap<_,_>=rows.iter().map(|(o,s)|(o.id.clone(),s.clone())).collect();
+            for group in &cfg.origins {
+                let members:Vec<_>=group.members.iter().filter_map(|o|by_id.get(&o.id).cloned()).collect();
+                rows.push((group.clone(),aggregate_group(&members,group.min_healthy)));
+            }
+        }
+        rows
+    }
     pub async fn check(&self, o: &Origin, timeout: u64) -> Sample {
         let _permit = match self.permits.acquire().await { Ok(p)=>p, Err(_)=>return Sample {ts:now(),detail:"监视服务正在停止".into(),..Default::default()} };
         let started = Instant::now();
@@ -78,6 +91,15 @@ impl Prober {
     }
 }
 
+pub fn aggregate_group(members:&[Sample],minimum:usize)->Sample{
+    let good=members.iter().filter(|s|s.ok).count();
+    let failed=members.iter().filter(|s|!s.ok&&s.eligible).count();
+    let suppressed=members.len().saturating_sub(good+failed);
+    let ok=minimum>0&&good>=minimum;
+    // A protected member may account for the shortfall; do not trigger failover in that case.
+    let eligible=!ok&&minimum>0&&!members.is_empty()&&good+suppressed<minimum;
+    Sample{ts:now(),ok,eligible,latency:members.iter().map(|s|s.latency).max().unwrap_or_default(),status_code:0,detail:format!("健康成员 {good}/{}；最低健康数 {minimum}；条件满足的故障 {failed}；条件未满足 {suppressed}",members.len()),conditions:vec![good+suppressed<minimum]}
+}
 pub fn evaluate(o:&Origin,code:u16,headers:Option<&reqwest::header::HeaderMap>,body:&[u8],body_read:bool,complete:bool,transport_error:bool,latency:i64,detail:String)->Sample {
     use ConditionKind::*;
     let contains=|needle:&str| !needle.is_empty() && body.windows(needle.len()).any(|w| w==needle.as_bytes());
@@ -142,18 +164,20 @@ pub async fn cycle(app:Arc<App>,db:Db,site_id:String)->Result<()> {
     if !cfg.enabled && rt.pending.is_none(){return Ok(())}
     let creds=if secret.is_empty(){Credentials::default()}else{app.vault.decode_credentials(&site_id,&secret)?};
     if cfg.enabled {
-        let mut checks=cfg.origins.clone();
-        if !cfg.public_url.is_empty(){checks.push(Origin{id:"@public".into(),name:"公网网站".into(),target:if cfg.public_target.is_empty(){cfg.domain.clone()}else{cfg.public_target.clone()},health_url:cfg.public_url.clone(),connect_mode:if cfg.public_target.is_empty(){ConnectionMode::Independent}else{ConnectionMode::Direct},connect_ip:String::new(),host_header:String::new(),status_min:200,status_max:399,body_contains:String::new(),failure_conditions:vec![Condition{kind:ConditionKind::Unavailable,name:String::new(),value:String::new(),min:0,max:0,milliseconds:0}]});}
-        let results=join_all(checks.iter().map(|o|app.prober.check(o,cfg.timeout))).await;
-        for (o,sample) in checks.iter().zip(results){
+        let mut rows=app.prober.check_candidates(cfg).await;
+        if !cfg.public_url.is_empty(){
+            let public=Origin{id:"@public".into(),name:"公网网站".into(),target:if cfg.public_target.is_empty(){cfg.domain.clone()}else{cfg.public_target.clone()},health_url:cfg.public_url.clone(),members:vec![],min_healthy:1,connect_mode:if cfg.public_target.is_empty(){ConnectionMode::Independent}else{ConnectionMode::Direct},connect_ip:String::new(),host_header:String::new(),status_min:200,status_max:399,body_contains:String::new(),failure_conditions:vec![Condition{kind:ConditionKind::Unavailable,name:String::new(),value:String::new(),min:0,max:0,milliseconds:0}]};
+            let sample=app.prober.check(&public,cfg.timeout).await;rows.push((public,sample));
+        }
+        for (o,sample) in &rows {
             if o.id=="@public" {
-                if let Some(prev)=&rt.public {if prev.ok!=sample.ok {events.push(Event::new(&site_id,if sample.ok{"public_up"}else{"public_down"},format!("公网网站：{}",sample.detail)));}}
+                if rt.public.as_ref().is_some_and(|prev|prev.ok!=sample.ok)||(rt.public.is_none()&&!sample.ok){events.push(Event::new(&site_id,if sample.ok{"public_up"}else{"public_down"},format!("公网网站：{}",sample.detail)));}
                 rt.public=Some(sample.clone());
             }else{
                 let health=rt.health.entry(o.id.clone()).or_default();
                 if health.observe(sample.clone(),cfg){let kind=if health.status==HealthStatus::Unhealthy{"origin_down"}else if health.status==HealthStatus::Healthy{"origin_up"}else if health.status==HealthStatus::Suppressed{"origin_suppressed"}else{"origin_unknown"};events.push(Event::new(&site_id,kind,format!("{}：{}",o.name,match health.status{HealthStatus::Healthy=>"健康",HealthStatus::Unhealthy=>"故障",HealthStatus::Unknown=>"等待检查",HealthStatus::Suppressed=>"切换条件未满足"})).transition(&o.id,"",""));}
             }
-            samples.push((o.id.clone(),sample));
+            samples.push((o.id.clone(),sample.clone()));
         }
     }
     rt.last_cycle=now();

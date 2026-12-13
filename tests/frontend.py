@@ -9,13 +9,20 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
 def main():
     server=http.server.ThreadingHTTPServer(('127.0.0.1',0),Handler);threading.Thread(target=server.serve_forever,daemon=True).start()
-    base=f'http://127.0.0.1:{server.server_port}';sites=[];events=[];state={'init':False,'auth':False,'environment_database':os.getenv('TEST_ENV_DB')};saved=[];errors=[]
+    base=f'http://127.0.0.1:{server.server_port}';sites=[];events=[];state={'init':False,'auth':False,'environment_database':os.getenv('TEST_ENV_DB')};saved=[];errors=[];smtp={'enabled':False,'host':'','port':587,'security':'starttls','username':'','sender':'','recipients':[],'event_types':['origin_down','public_down'],'window_seconds':60};smtp_test=[];smtp_saved=[]
     def handler(route):
         req=route.request;path=req.url.split('/api',1)[1];method=req.method
-        if path=='/status':res={'initialized':state['init'],'authenticated':state['auth'],'version':'0.4.0','environment_database':state['environment_database']}
+        if path=='/status':res={'initialized':state['init'],'authenticated':state['auth'],'version':'0.5.0','environment_database':state['environment_database']}
         elif path=='/setup':state.update(init=True,auth=True);saved.append(req.post_data_json);res={'ok':True}
         elif path=='/login':state['auth']=True;res={'ok':True}
         elif path=='/logout':state['auth']=False;res={'ok':True}
+        elif path=='/notifications' and method=='GET':res={'config':smtp,'has_password':False,'last_sent':0,'last_error':'','retry_at':0,'pending':0,'event_types':[{'id':'origin_down','label':'源站故障'},{'id':'public_down','label':'公网不可用'},{'id':'origin_up','label':'源站恢复'},{'id':'switch_confirmed','label':'云端切换确认'}]}
+        elif path=='/notifications' and method=='PUT':smtp_saved.append(req.post_data_json.copy());smtp.update({k:v for k,v in req.post_data_json.items() if k in smtp});res={'ok':True}
+        elif path=='/notifications/test':smtp_test.append(True);res={'ok':True}
+        elif path=='/discover':
+            reqdata=req.post_data_json
+            if not reqdata.get('scope'):res={'kind':'scopes','items':[{'id':'zone-demo','name':'Example zone'}],'groups':[],'next':None,'group_next':None}
+            else:res={'kind':'domains','items':[{'domain':'group.example.com','zone_id':'zone-demo','record_id':'','cname':'cdn.example.net','status':'online','origin_type':'ORIGIN_GROUP','origin':'origin-primary'}],'groups':[{'id':'origin-primary','name':'Primary cluster','members':[{'target':'192.0.2.10','weight':100},{'target':'192.0.2.11','weight':0}],'host_header':''},{'id':'origin-backup','name':'Backup cluster','members':[{'target':'192.0.2.20','weight':50},{'target':'192.0.2.21','weight':50}],'host_header':''}],'next':None,'group_next':None}
         elif path=='/overview':res={'sites':sites,'metrics':[],'events':events,'database':'postgresql','environment_database':bool(state['environment_database']),'retention_days':30}
         elif path=='/sites' and method=='POST':
             cfg=req.post_data_json;saved.append(cfg);now=int(time.time());p=cfg['origins'][0]['id'];health={};assert len({o['id'] for o in cfg['origins']})==len(cfg['origins'])
@@ -111,6 +118,24 @@ def main():
         if screenshot_dir:page.screenshot(path=str(pathlib.Path(screenshot_dir)/'overview-mobile.png'),full_page=True)
         page.get_by_role('button',name='监控报告').first.click();expect(page.get_by_role('heading',name='可用性时间轴')).to_be_visible();assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth + 1')
         if screenshot_dir:page.screenshot(path=str(pathlib.Path(screenshot_dir)/'report-mobile.png'),full_page=True)
-        page.get_by_role('button',name='← 总览').click();expect(page.get_by_role('heading',name='源站运行总览')).to_be_visible();page.get_by_role('button',name='退出',exact=True).click();expect(page.get_by_role('heading',name='管理员登录')).to_be_visible();assert not errors,errors;browser.close()
-    server.shutdown();print('Chromium UI: initialization, eight providers, two website groups, clone, filter, AND conditions, pause/resume, independent check, CSV export, charts and mobile layout passed')
+        page.get_by_role('button',name='← 总览').click();expect(page.get_by_role('heading',name='源站运行总览')).to_be_visible()
+        page.set_viewport_size({'width':1440,'height':1000})
+        page.get_by_role('button',name='设置',exact=True).click();expect(page.get_by_role('heading',name='SMTP 邮件通知')).to_be_visible();mail=page.locator('#smtp-form')
+        mail.locator('[name=enabled]').check();mail.locator('[name=host]').fill('smtp.example.com');mail.locator('[name=username]').fill('alerts');mail.locator('[name=password]').fill('fixture-password');mail.locator('[name=sender]').fill('alerts@example.com');mail.locator('[name=recipients]').fill('ops@example.com\nadmin@example.com');mail.locator('[name=window_seconds]').fill('90');mail.locator('[name=event_types][value=origin_up]').check();mail.locator('[name=event_types][value=public_down]').uncheck()
+        if screenshot_dir:page.locator('#modal').screenshot(path=str(pathlib.Path(screenshot_dir)/'smtp-settings.png'))
+        mail.get_by_role('button',name='保存邮件设置').click();expect(page.locator('#modal')).not_to_be_visible()
+        assert smtp_saved[-1]['recipients']==['ops@example.com','admin@example.com'] and smtp_saved[-1]['window_seconds']==90
+        assert set(smtp_saved[-1]['event_types'])=={'origin_down','origin_up'}
+        page.get_by_role('button',name='设置',exact=True).click();expect(page.locator('#smtp-form')).to_be_visible();page.locator('#smtp-test').click();expect(page.get_by_text('SMTP 已受理测试邮件')).to_be_visible();assert smtp_test
+        page.locator('#modal').get_by_role('button',name='关闭').click()
+        page.get_by_role('button',name='＋ 添加站点').click();form=page.locator('#editor');form.get_by_role('button',name='拉取云端资源').click();expect(page.locator('#discover-scope')).to_be_visible();page.locator('#discover-scope').select_option('zone-demo');form.get_by_role('button',name='读取该站点资源').click()
+        expect(page.locator('#discover-domain')).to_be_visible();page.locator('#discover-domain').select_option('0');form.get_by_role('button',name='使用所选加速实例').click();expect(form.locator('[name=domain]')).to_have_value('group.example.com')
+        page.locator('#discover-group').select_option('0');form.get_by_role('button',name='导入组内成员').click();expect(form.locator('[name=origin_mode]')).to_have_value('group_members');expect(form.locator('[name=origin_group_id]')).to_have_value('origin-primary');expect(form.locator('[data-origin="0"] [name=target]')).to_have_value('192.0.2.10')
+        page.locator('#discover-group').select_option('0');form.get_by_role('button',name='加入主备组列表').click();page.locator('#discover-group').select_option('1');form.get_by_role('button',name='加入主备组列表').click();expect(form.locator('[name=origin_mode]')).to_have_value('group_switch')
+        expect(form.locator('[data-origin="0"] [data-member]')).to_have_count(2);expect(form.locator('[data-origin="1"] [data-member]')).to_have_count(2)
+        form.locator('[data-origin="0"] [name=min_healthy]').fill('2');form.locator('[data-origin="0"] [data-member="0"] [name=health_url]').fill('https://group.example.com/health')
+        if screenshot_dir:page.locator('#modal').screenshot(path=str(pathlib.Path(screenshot_dir)/'group-discovery.png'))
+        form.get_by_role('button',name='保存配置').click();expect(page.locator('#modal')).not_to_be_visible();assert saved[-1]['origin_mode']=='group_switch';assert saved[-1]['origins'][0]['min_healthy']==2;assert saved[-1]['origins'][0]['members'][0]['health_url']=='https://group.example.com/health'
+        page.get_by_role('button',name='退出',exact=True).click();expect(page.get_by_role('heading',name='管理员登录')).to_be_visible();assert not errors,errors;browser.close()
+    server.shutdown();print('Chromium UI: initialization, eight providers, cloud resource discovery, native group editing, SMTP settings, two website groups, clone, filter, AND conditions, pause/resume, independent check, CSV export, charts and mobile layout passed')
 if __name__=='__main__':main()

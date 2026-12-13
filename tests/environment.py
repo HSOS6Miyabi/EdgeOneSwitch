@@ -55,7 +55,7 @@ with tempfile.TemporaryDirectory() as d:
     assert path.exists()
     import sqlite3
     with sqlite3.connect(path) as db:
-        assert db.execute("SELECT version FROM op_schema_version").fetchone() == (2,)
+        assert db.execute("SELECT version FROM op_schema_version").fetchone() == (3,)
     run(sys.argv[1], root, f"sqlite://{path}", "different-password-is-ignored")
 with tempfile.TemporaryDirectory() as d:
     root = pathlib.Path(d)

@@ -54,7 +54,7 @@ pub fn database_kind(url:&str)->Result<&'static str> {
     else if url.starts_with("postgres://") || url.starts_with("postgresql://") { Ok("postgresql") }
     else { Err(anyhow!("数据库连接地址必须使用 sqlite:、postgres: 或 postgresql:")) }
 }
-const SCHEMA_VERSION:i64=2;
+const SCHEMA_VERSION:i64=3;
 async fn migrate(pool:&AnyPool,kind:&str)->Result<()> {
     let mut tx=pool.begin().await?;
     if kind=="postgresql" {
@@ -64,7 +64,7 @@ async fn migrate(pool:&AnyPool,kind:&str)->Result<()> {
     sqlx::query("INSERT INTO op_schema_version(id,version) VALUES(1,0) ON CONFLICT(id) DO NOTHING").execute(&mut *tx).await?;
     let version:i64=sqlx::query_scalar("SELECT version FROM op_schema_version WHERE id=1").fetch_one(&mut *tx).await?;
     ensure!((0..=SCHEMA_VERSION).contains(&version),"数据库结构版本高于当前程序支持的版本");
-    for (number,source) in [(1,include_str!("schema.sql")),(2,include_str!("migrations/002_report_index.sql"))] {
+    for (number,source) in [(1,include_str!("schema.sql")),(2,include_str!("migrations/002_report_index.sql")),(3,include_str!("migrations/003_notifications.sql"))] {
         if version<number {
             // Each migration consists of standalone DDL/DML statements.
             for statement in source.split(';').map(str::trim).filter(|s|!s.is_empty()) {
@@ -147,6 +147,7 @@ impl Db {
             sqlx::query("INSERT INTO op_events(id,site_id,ts,kind,message,from_origin,to_origin,request_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
                 .bind(&e.id).bind(&e.site_id).bind(e.ts).bind(&e.kind).bind(&e.message).bind(&e.from_origin).bind(&e.to_origin).bind(&e.request_id).execute(&mut *tx).await?;
         }
+        if !events.is_empty(){crate::notifications::enqueue(&mut tx,site,events).await?;}
         tx.commit().await?; Ok(())
     }
     pub async fn metrics(&self) -> Result<Vec<Metric>> {
