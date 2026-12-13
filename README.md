@@ -113,7 +113,7 @@ PostgreSQL 示例：`postgresql://user:password@host:5432/originpilot`。目标�
 | 华为云 CDN | `ShowDomainFullConfig` | `UpdateDomainFullConfig` | 单 IPv4 或域名源站，保留优先级、端口、权重及 Host |
 | bunny.net | Get Pull Zone | Update Pull Zone | 普通 HTTP/HTTPS 源站，保留 URL 协议、端口及路径 |
 
-EdgeOne 使用 ZoneId 与加速域名；ESA 使用 RecordId、加速域名及对应的 API 区域；两家经典 CDN 直接使用加速域名。腾讯云 CDN 若已配置原生备用源站、分路径或分地区源站，程序拒绝覆盖；阿里云 CDN 已有多源站时同样拒绝覆盖。请为各云平台配置专用 CAM/RAM 凭据，仅授予查询与修改目标资源所需权限。对于 EdgeOne 源站组、负载均衡、对象存储，以及 ESA 对象存储、源地址池、多地址解析和负载均衡等特殊源站类型，应另行使用对应的云产品管理接口。
+EdgeOne 使用 ZoneId 与加速域名；ESA 使用 RecordId、加速域名及对应的 API 区域；两家经典 CDN 直接使用加速域名。腾讯云 CDN 若已配置原生备用源站、分路径或分地区源站，程序拒绝覆盖；阿里云 CDN 已有多源站时同样拒绝覆盖。请为各云平台配置专用 CAM/RAM 凭据，仅授予查询与修改目标资源所需权限。EdgeOne 原生源站组可按[源站组指南](docs/origin-groups.md)配置组内权重切换或整组切换。EdgeOne 的负载均衡和对象存储，以及 ESA 的对象存储、源地址池、多地址记录、负载均衡和 VPC 隧道路由，请使用相应云产品的管理接口。
 
 ### 新增平台配置
 
@@ -129,7 +129,7 @@ Cloudflare 仅修改普通代理记录的源站内容，代理保持启用；域
 云平台参考文档：
 
 - [EdgeOne：DescribeAccelerationDomains](https://cloud.tencent.com/document/api/1552/86336)
-- [EdgeOne：ModifyAccelerationDomain](https://cloud.tencent.com/document/product/1552/86335)
+- [EdgeOne：ModifyAccelerationDomain](https://cloud.tencent.com/document/api/1552/86335)
 - [ESA：GetRecord](https://help.aliyun.com/zh/edge-security-acceleration/esa/api-esa-2024-09-10-getrecord)
 - [ESA：UpdateRecord](https://help.aliyun.com/zh/edge-security-acceleration/esa/api-esa-2024-09-10-updaterecord)
 - [腾讯云 CDN：DescribeDomainsConfig](https://cloud.tencent.com/document/api/228/41117)

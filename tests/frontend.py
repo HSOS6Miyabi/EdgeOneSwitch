@@ -95,6 +95,19 @@ def main():
         page.get_by_role('button',name='暂停',exact=True).click();expect(page.get_by_role('button',name='启用',exact=True)).to_be_visible();assert not sites[0]['config']['enabled']
         page.get_by_role('button',name='启用',exact=True).click();expect(page.get_by_role('button',name='暂停',exact=True)).to_be_visible();assert sites[0]['config']['enabled']
         page.get_by_role('button',name='监控报告').click();expect(page.get_by_role('heading',name='可用性时间轴')).to_be_visible();expect(page.get_by_role('heading',name='响应时间趋势 (ms)')).to_be_visible();expect(page.get_by_text('● 不可用，切换条件未满足',exact=True)).to_be_visible();assert page.locator('.cell').count()>0
+        expect(page.locator('.detail-table')).to_contain_text('X-Maintenance ≠ true')
+        assert page.evaluate("""() => {
+            const s=data.sites[0],id=s.config.origins[0].id;
+            const report={since:0,until:60,bucket_seconds:30,events:[],buckets:[
+                {origin_id:id,ts:0,total:4,passed:2,eligible:1,avg_ms:20,max_ms:30},
+                {origin_id:id,ts:30,total:1,passed:1,eligible:0,avg_ms:40,max_ms:40},
+                {origin_id:'removed',ts:30,total:1,passed:1,eligible:0,avg_ms:500,max_ms:500}
+            ]};
+            const view=document.createElement('div');
+            view.innerHTML=historyHtml(report,s);
+            const row=view.querySelectorAll('.statistics-table tbody tr')[1];
+            return Array.from(row.cells).slice(1).map(td=>td.textContent);
+        }""")==['60.00%','5','3','1','1','24 ms']
         page.get_by_role('button',name='立即检查源站').click();expect(page.get_by_role('heading',name='独立源站检查结果')).to_be_visible();assert page.locator('#modal .origin-editor').count()==3;capture_modal(page,'independent-check.png');page.locator('#modal').get_by_role('button',name='关闭').click()
         with page.expect_download() as download:
             page.get_by_role('button',name='导出 CSV').click()
@@ -141,6 +154,7 @@ def main():
         page.locator('#modal').get_by_role('button',name='关闭').click()
         page.get_by_role('button',name='＋ 添加站点').click();form=page.locator('#editor');form.get_by_role('button',name='拉取云端资源').click();expect(page.locator('#discover-scope')).to_be_visible();page.locator('#discover-scope').select_option('zone-demo');form.get_by_role('button',name='读取该站点资源').click()
         expect(page.locator('#discover-domain')).to_be_visible();form.locator('[name=access_id]').fill('changed-fixture-id');expect(page.locator('#discover-domain')).to_have_count(0);form.locator('[name=access_id]').fill('');form.get_by_role('button',name='拉取云端资源').click();expect(page.locator('#discover-scope')).to_be_visible();page.locator('#discover-scope').select_option('zone-demo');form.get_by_role('button',name='读取该站点资源').click();expect(page.locator('#discover-domain')).to_be_visible();page.locator('#discover-domain').select_option('0');form.get_by_role('button',name='使用所选加速实例').click();expect(form.locator('[name=domain]')).to_have_value('group.example.com')
+        expect(form.locator('[name=public_target]')).to_have_value('cdn.example.net')
         page.locator('#discover-group').select_option('0');form.get_by_role('button',name='导入组内成员').click();expect(form.locator('[name=origin_mode]')).to_have_value('group_members');expect(form.locator('[name=origin_group_id]')).to_have_value('origin-primary');expect(form.locator('[data-origin="0"] [name=target]')).to_have_value('192.0.2.10')
         page.locator('#discover-group').select_option('0');form.get_by_role('button',name='加入主备组列表').click();page.locator('#discover-group').select_option('1');form.get_by_role('button',name='加入主备组列表').click();expect(form.locator('[name=origin_mode]')).to_have_value('group_switch');expect(form.locator('[name=origin_host]')).to_have_count(0)
         expect(form.locator('[data-origin="0"] [data-member]')).to_have_count(2);expect(form.locator('[data-origin="1"] [data-member]')).to_have_count(2)
@@ -159,7 +173,10 @@ def main():
         page.set_viewport_size({'width':1440,'height':1000})
         form.get_by_role('button',name='保存配置').click();expect(page.locator('#modal')).not_to_be_visible();assert saved[-1]['origin_mode']=='group_switch';assert saved[-1]['origins'][0]['min_healthy']==2;assert saved[-1]['origins'][0]['members'][0]['health_url']=='https://group.example.com/health'
         page.get_by_role('button',name='＋ 添加站点').click();form=page.locator('#editor')
-        form.locator('[name=provider]').select_option('cloudflare');form.locator('[name=origin_mode]').select_option('local_group')
+        form.locator('[name=public_target]').fill('old-cdn.example.com')
+        form.locator('[name=provider]').select_option('cloudflare')
+        expect(form.locator('[name=public_target]')).to_have_value('')
+        form.locator('[name=origin_mode]').select_option('local_group')
         form.locator('input[name=name]').first.fill('Local group test');form.locator('[name=domain]').fill('local.example.com');form.locator('[name=zone_id]').fill('b'*32)
         for i in range(2):
             form.locator(f'[data-origin="{i}"] [data-member="0"] [name=target]').fill(f'192.0.2.{i+20}')

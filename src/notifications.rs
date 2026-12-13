@@ -1,5 +1,5 @@
 //! SMTP settings and a persistent, bounded-window notification queue.
-use crate::{auth,csrf,Api,App,db::Db,model::{self,Config,Event}};
+use crate::{auth,csrf,Api,App,db::{Db,placeholders},model::{self,Config,Event}};
 use anyhow::{anyhow,ensure,Result};
 use axum::{extract::State,http::HeaderMap,Json};
 use lettre::{AsyncSmtpTransport,AsyncTransport,Message,Tokio1Executor,message::{Mailbox,header::ContentType},transport::smtp::authentication::Credentials};
@@ -80,13 +80,18 @@ fn notice(c:&Config,e:&Event)->Notice{
 pub async fn enqueue(tx:&mut Transaction<'_,Any>,site:&str,events:&[Event])->Result<()>{
     let raw:String=sqlx::query_scalar("SELECT config FROM op_notification_settings WHERE id=1").fetch_one(&mut **tx).await?;
     let settings:Settings=serde_json::from_str(&raw)?;
-    if !events.iter().any(|e|settings.accepts(&e.kind)){return Ok(())}
+    let selected:Vec<_>=events.iter().filter(|e|settings.accepts(&e.kind)).collect();
+    if selected.is_empty(){return Ok(())}
     let raw:String=sqlx::query_scalar("SELECT config FROM op_sites WHERE id=$1").bind(site).fetch_one(&mut **tx).await?;
     let cfg:Config=serde_json::from_str(&raw)?;
-    for e in events.iter().filter(|e|settings.accepts(&e.kind)){
-        let n=notice(&cfg,e);
-        sqlx::query("INSERT INTO op_notification_outbox(event_id,queued_at,kind,payload) VALUES($1,$2,$3,$4) ON CONFLICT(event_id) DO NOTHING")
-            .bind(&e.id).bind(model::now()).bind(&e.kind).bind(serde_json::to_string(&n)?).execute(&mut **tx).await?;
+    let queued_at=model::now();
+    for batch in selected.chunks(MAX_BATCH){
+        let sql=format!("INSERT INTO op_notification_outbox(event_id,queued_at,kind,payload) VALUES {} ON CONFLICT(event_id) DO NOTHING",placeholders(batch.len(),4));
+        let mut query=sqlx::query(&sql);
+        for e in batch{
+            query=query.bind(&e.id).bind(queued_at).bind(&e.kind).bind(serde_json::to_string(&notice(&cfg,e))?);
+        }
+        query.execute(&mut **tx).await?;
     }
     Ok(())
 }
@@ -96,6 +101,16 @@ async fn load(db:&Db)->Result<Stored>{
     Ok(Stored{config:serde_json::from_str(&r.try_get::<String,_>("config")?)?,secret:r.try_get("secret")?,last_sent:r.try_get("last_sent")?,last_error:r.try_get("last_error")?,retry_at:r.try_get("retry_at")?,failures:r.try_get("failures")?})
 }
 async fn pending(db:&Db)->Result<i64>{Ok(sqlx::query_scalar("SELECT COUNT(*) FROM op_notification_outbox").fetch_one(&db.pool).await?)}
+async fn discard_unselected(conn:&mut sqlx::AnyConnection,config:&Settings)->Result<i64>{
+    if !config.enabled || config.event_types.is_empty(){
+        Ok(sqlx::query("DELETE FROM op_notification_outbox").execute(conn).await?.rows_affected() as i64)
+    }else{
+        let sql=format!("DELETE FROM op_notification_outbox WHERE kind NOT IN {}",placeholders(1,config.event_types.len()));
+        let mut query=sqlx::query(&sql);
+        for kind in &config.event_types{query=query.bind(kind);}
+        Ok(query.execute(conn).await?.rows_affected() as i64)
+    }
+}
 fn password(a:&App,s:&Stored)->Result<String>{if s.secret.is_empty(){Ok(String::new())}else{a.vault.open(SECRET_LABEL,&s.secret)}}
 fn response(s:&Stored,n:i64)->Value{
     json!({"config":s.config,"has_password":!s.secret.is_empty(),"last_sent":s.last_sent,"last_error":s.last_error,"retry_at":s.retry_at,"pending":n,"event_types":TYPES.iter().map(|(id,label)|json!({"id":id,"label":label})).collect::<Vec<_>>()})
@@ -112,8 +127,7 @@ pub async fn save_settings(State(a):State<Arc<App>>,h:HeaderMap,Json(mut i):Json
     let mut tx=db.pool.begin().await?;
     sqlx::query("UPDATE op_notification_settings SET config=$1,secret=$2,last_error='',retry_at=0,failures=0 WHERE id=1")
         .bind(serde_json::to_string(&i.config).map_err(|_|anyhow!("无法序列化通知设置"))?).bind(secret).execute(&mut *tx).await?;
-    if !i.config.enabled{sqlx::query("DELETE FROM op_notification_outbox").execute(&mut *tx).await?;}
-    else{for (kind,_) in TYPES.iter().filter(|(k,_)|!i.config.accepts(k)){sqlx::query("DELETE FROM op_notification_outbox WHERE kind=$1").bind(*kind).execute(&mut *tx).await?;}}
+    discard_unselected(&mut tx,&i.config).await?;
     tx.commit().await?;
     Ok(Json(response(&load(&db).await?,pending(&db).await?)))
 }
@@ -168,18 +182,13 @@ async fn process(a:&App,db:&Db)->Result<()>{
     let s=load(db).await?;
     let n=pending(db).await?;
     if n==0{return Ok(())}
-    if !s.config.enabled{
-        // Also discard events enqueued by a transaction that raced with disabling notifications.
-        sqlx::query("DELETE FROM op_notification_outbox").execute(&db.pool).await?;
-        return Ok(())
-    }
+    // A concurrent monitor cycle may have queued events using the previous settings.
+    let n=n-discard_unselected(&mut *db.pool.acquire().await?,&s.config).await?;
+    if n<=0{return Ok(())}
     if n>MAX_PENDING{
         // Keep the most recent bounded backlog and make the overflow visible.
         sqlx::query("DELETE FROM op_notification_outbox WHERE event_id IN (SELECT event_id FROM op_notification_outbox ORDER BY queued_at,event_id LIMIT $1)").bind(n-MAX_PENDING).execute(&db.pool).await?;
         sqlx::query("UPDATE op_notification_settings SET last_error=$1 WHERE id=1").bind("通知队列达到 10000 条上限，已清理最早事件；监控历史仍按保留策略保存").execute(&db.pool).await?;
-    }
-    for (kind,_) in TYPES.iter().filter(|(k,_)|!s.config.accepts(k)){
-        sqlx::query("DELETE FROM op_notification_outbox WHERE kind=$1").bind(*kind).execute(&db.pool).await?;
     }
     let t=model::now();
     if s.retry_at>t{return Ok(())}
@@ -195,7 +204,10 @@ async fn process(a:&App,db:&Db)->Result<()>{
     match outcome{
         Ok(())=>{
             let mut tx=db.pool.begin().await?;
-            for n in &notices{sqlx::query("DELETE FROM op_notification_outbox WHERE event_id=$1").bind(&n.event_id).execute(&mut *tx).await?;}
+            let sql=format!("DELETE FROM op_notification_outbox WHERE event_id IN {}",placeholders(1,notices.len()));
+            let mut query=sqlx::query(&sql);
+            for n in &notices{query=query.bind(&n.event_id);}
+            query.execute(&mut *tx).await?;
             sqlx::query("UPDATE op_notification_settings SET last_sent=$1,last_error='',retry_at=0,failures=0 WHERE id=1").bind(model::now()).execute(&mut *tx).await?;
             tx.commit().await?;
         }

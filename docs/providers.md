@@ -34,7 +34,7 @@ OriginPilot 管理云端已经存在的加速实例。请先在供应商控制�
 
 在腾讯云 CAM 中为专用账号授权上述动作；使用 CAM 控制台的策略生成器确认具体资源权限。切换时提交 OriginInfo，并保留读取到的 HostHeader（若填写独立回源 Host，则使用指定值）；不主动修改回源端口和协议。
 
-官方文档：[查询加速域名](https://cloud.tencent.com/document/api/1552/86336)、[修改加速域名](https://cloud.tencent.com/document/product/1552/86335)。
+官方文档：[查询加速域名](https://cloud.tencent.com/document/api/1552/86336)、[修改加速域名](https://cloud.tencent.com/document/api/1552/86335)、[查询源站组](https://cloud.tencent.com/document/api/1552/80594)、[修改源站组](https://cloud.tencent.com/document/api/1552/80592)。
 
 ## 3. 腾讯云经典 CDN
 
@@ -67,7 +67,9 @@ API 地址为 cdn.tencentcloudapi.com，版本为 2018-06-06。普通单 IPv4 �
 
 使用对应区域的 ESA API 地址及 2024-09-10 版本。须使用已启用代理加速的普通单地址记录。记录 ID、域名和代理状态均需匹配。A 记录和当前适配器支持的 A/AAAA 混合记录使用单 IPv4；AAAA 记录使用单 IPv6；CNAME 记录使用域名。候选源站必须兼容现有记录类型，切换不改变代理状态或记录类型。
 
-资源发现仅列出已启用代理加速、符合单地址普通源站要求的记录。对象存储、源地址池、多地址记录和负载均衡不受支持。当前云端记录不得包含多个源站。若业务通过 ESA 规则改写回源，请确认普通记录仍是实际回源依据。
+资源发现仅列出已启用代理加速的普通单地址记录。对象存储、源地址池、多地址记录、负载均衡和 VPC 隧道路由均不在支持范围内。若业务通过 ESA 规则改写回源，请确认普通记录仍是实际回源依据。
+
+切换视频图片业务的源站时，程序将 `GetRecord` 返回的 `BizName=image_video` 转换为 `UpdateRecord` 使用的 `video_image`。当 `Ttl` 为 1（自动）或 30 至 86400 秒时，程序会在更新请求中保留该值。其他情况下省略此参数。
 
 官方文档：[GetRecord](https://help.aliyun.com/zh/edge-security-acceleration/esa/api-esa-2024-09-10-getrecord)、[UpdateRecord](https://help.aliyun.com/zh/edge-security-acceleration/esa/api-esa-2024-09-10-updaterecord)。
 
@@ -99,7 +101,7 @@ API 地址为 cdn.tencentcloudapi.com，版本为 2018-06-06。普通单 IPv4 �
 
 在 Cloudflare 控制台打开目标站点的概览，取得 Zone ID。进入 DNS 记录页面，确保目标加速域名仅有一个启用代理的普通 A、AAAA 或 CNAME 记录。其他验证用途的 TXT 记录不需要删除。创建仅作用于目标 Zone 的 API Token；无需全局 API Key。
 
-控制器按加速域名查询记录，并根据现有记录类型检查所有候选地址。切换只修改记录内容并保持 proxied=true。A 使用 IPv4、AAAA 使用 IPv6、CNAME 使用域名。
+控制器按加速域名查询记录，并根据现有记录类型检查所有候选地址。A 记录使用 IPv4 地址，AAAA 记录使用 IPv6 地址，CNAME 记录使用域名。切换时仅更新记录内容，并保持 `proxied=true`。如果查询结果中包含同名负载均衡记录，或目标记录使用私有路由、指向 [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/routing-to-tunnel/dns/)、受子域委派影响，程序会停止自动修改。
 
 不要对同一域名同时启用其他修改实际回源的控制器、Cloudflare Load Balancing、Tunnel 或改写源站的 Origin Rules。本适配器不管理这些功能，也不会自动遍历所有规则以验证它们。若目标是 Cloudflare 专有的负载均衡器或 Tunnel 地址，请使用其对应管理方式。
 

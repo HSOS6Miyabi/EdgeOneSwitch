@@ -23,28 +23,48 @@ fn record_matches(typ:&str,target:&str)->bool {
     }
 }
 
-fn cloudflare_record(config:&Config,record:&Value,trace:String)->Result<Observed>{
-    let name=record.get("name").and_then(Value::as_str).unwrap_or("");
+fn cloudflare_tunnel(target:&str)->bool {
+    let host=canonical_target(target);
+    host.ends_with(".cfargotunnel.com") || host.ends_with(".fed-cfargotunnel.com")
+}
+pub(super) fn cloudflare_managed_target(record:&Value)->Result<(&str,&str)> {
     let typ=record.get("type").and_then(Value::as_str).unwrap_or("");
     let record_id=record.get("id").and_then(Value::as_str).unwrap_or("");
-    ensure!(canonical_target(name)==config.domain,"Cloudflare DNS 记录域名不符");
     ensure!(record_id.len()==32&&record_id.bytes().all(|b|b.is_ascii_hexdigit()),"Cloudflare DNS 记录 ID 无效");
     ensure!(record.get("proxied").and_then(Value::as_bool)==Some(true),"Cloudflare DNS 记录尚未启用代理加速");
     ensure!(record.get("private_routing").and_then(Value::as_bool)!=Some(true),"暂不支持 Cloudflare 私有网络回源");
     ensure!(!nonempty(record.pointer("/meta/shadowed_by"))&&record.pointer("/meta/is_glue").and_then(Value::as_bool)!=Some(true),"Cloudflare DNS 记录受委派影响");
     let raw=record.get("content").and_then(Value::as_str).unwrap_or("");
     ensure!(record_matches(typ,raw),"Cloudflare DNS 记录类型或源站格式无效");
+    ensure!(typ!="CNAME" || !cloudflare_tunnel(raw),"暂不支持 Cloudflare Tunnel 回源");
+    Ok((typ,raw))
+}
+fn cloudflare_record(config:&Config,record:&Value,trace:String)->Result<Observed>{
+    let name=record.get("name").and_then(Value::as_str).unwrap_or("");
+    ensure!(canonical_target(name)==config.domain,"Cloudflare DNS 记录域名不符");
+    let (typ,raw)=cloudflare_managed_target(record)?;
     ensure!(config.managed_origins().all(|o|record_matches(typ,&o.target)),"所有候选源站必须与 Cloudflare 现有 DNS 记录类型一致");
-    Ok(Observed{target:canonical_target(raw),record_type:typ.into(),request_id:trace,metadata:json!({"id":record_id})})
+    ensure!(typ!="CNAME" || !config.managed_origins().any(|o|cloudflare_tunnel(&o.target)),"候选源站不能指向 Cloudflare Tunnel");
+    Ok(Observed{target:canonical_target(raw),record_type:typ.into(),request_id:trace,metadata:json!({"id":record["id"]})})
 }
 fn cloudflare_list(config:&Config,value:&Value,trace:String)->Result<Observed>{
     ensure!(value.get("success").and_then(Value::as_bool)==Some(true),"Cloudflare API 查询未成功");
     let rows=value.get("result").and_then(Value::as_array).ok_or_else(||anyhow!("Cloudflare 响应缺少 DNS 记录列表"))?;
     ensure!(value.pointer("/result_info/total_pages").and_then(Value::as_u64).is_none_or(|n|n<=1)&&
             value.pointer("/result_info/total_count").and_then(Value::as_u64).is_none_or(|n|n<=rows.len() as u64),"Cloudflare DNS 记录超过单页，拒绝修改");
-    let matching:Vec<_>=rows.iter().filter(|r|r.get("name").and_then(Value::as_str).is_some_and(|n|canonical_target(n)==config.domain)&&matches!(r.get("type").and_then(Value::as_str),Some("A"|"AAAA"|"CNAME"))).collect();
-    ensure!(matching.len()==1,"Cloudflare 仅支持同一域名具有一条普通代理源站记录的配置");
-    cloudflare_record(config,matching[0],trace)
+    let mut matching=None;
+    for record in rows {
+        if !record["name"].as_str().is_some_and(|name|canonical_target(name)==config.domain){continue;}
+        match record["type"].as_str() {
+            Some("LB")=>bail!("Cloudflare 负载均衡记录优先于同名 DNS 记录，拒绝修改"),
+            Some("A"|"AAAA"|"CNAME")=>{
+                ensure!(matching.is_none(),"Cloudflare 仅支持同一域名具有一条普通代理源站记录的配置");
+                matching=Some(record);
+            }
+            _=>{}
+        }
+    }
+    cloudflare_record(config,matching.ok_or_else(||anyhow!("未找到 Cloudflare 源站记录"))?,trace)
 }
 fn cloudflare_url(config:&Config)->String{
     format!("https://api.cloudflare.com/client/v4/zones/{}/dns_records",config.zone_id)
@@ -56,9 +76,10 @@ async fn cloudflare_read(client:&Client,config:&Config,creds:&Credentials)->Resu
 }
 async fn cloudflare_write(client:&Client,config:&Config,creds:&Credentials,target:&str,old:&Observed)->Result<String>{
     ensure!(record_matches(&old.record_type,target),"Cloudflare 目标源站与记录类型不符");
+    ensure!(old.record_type!="CNAME" || !cloudflare_tunnel(target),"目标源站不能指向 Cloudflare Tunnel");
     let id=old.metadata.get("id").and_then(Value::as_str).ok_or_else(||anyhow!("缺少 Cloudflare 记录 ID"))?;
     ensure!(id.len()==32&&id.bytes().all(|b|b.is_ascii_hexdigit()),"Cloudflare DNS 记录 ID 无效");
-    let r=client.patch(format!("{}/{id}",cloudflare_url(config))).bearer_auth(&creds.secret_key).json(&json!({"type":old.record_type,"content":target,"proxied":true})).send().await.map_err(transport_error)?;
+    let r=client.patch(format!("{}/{id}",cloudflare_url(config))).query(&[("include_shadow_metadata","true")]).bearer_auth(&creds.secret_key).json(&json!({"type":old.record_type,"content":target,"proxied":true})).send().await.map_err(transport_error)?;
     let trace=header_value(&r,"cf-ray");
     let v=json_response(r,"Cloudflare").await?;
     ensure!(v.get("success").and_then(Value::as_bool)==Some(true),"Cloudflare API 修改未成功");
@@ -92,26 +113,33 @@ fn huawei_origin(config:&Config,value:&Value,trace:String)->Result<Observed>{
     let raw=source.get("origin_addr").and_then(Value::as_str).unwrap_or("");
     ensure!(matches!(typ,"ipaddr"|"domain")&&valid_target(raw),"华为云 CDN 源站类型不受支持");
     ensure!(if typ=="ipaddr"{raw.parse::<IpAddr>().is_ok_and(|ip|ip.is_ipv4())}else{raw.parse::<IpAddr>().is_err()},"华为云 CDN 源站地址类型不符");
-    ensure!(config.managed_origins().all(|o|!o.target.parse::<IpAddr>().is_ok_and(|ip|ip.is_ipv6())),"华为云 CDN IPv6 源站暂不支持");
-    let observed=Observed{target:canonical_target(raw),record_type:typ.into(),request_id:trace,metadata:source.clone()};
-    for candidate in config.managed_origins() {huawei_payload(config,&candidate.target,&observed)?;}
-    Ok(observed)
+    ensure!(config.managed_origins().all(|o|huawei_target(&o.target)),"华为云 CDN 仅支持 IPv4 或域名源站");
+    let metadata=huawei_source_options(source)?;
+    Ok(Observed{target:canonical_target(raw),record_type:typ.into(),request_id:trace,metadata})
 }
-fn huawei_payload(config:&Config,target:&str,old:&Observed)->Result<Value>{
-    ensure!(valid_target(target)&&!target.parse::<IpAddr>().is_ok_and(|ip|ip.is_ipv6()),"华为云 CDN 目标源站无效");
-    let priority=old.metadata.get("priority").and_then(Value::as_u64).filter(|n|(1..=1000).contains(n)).ok_or_else(||anyhow!("华为云 CDN 原源站优先级无效"))?;
-    let typ=if target.parse::<IpAddr>().is_ok(){"ipaddr"}else{"domain"};
-    let mut source=json!({"origin_type":typ,"origin_addr":target,"priority":priority});
+fn huawei_target(target:&str)->bool {
+    match target.parse::<IpAddr>() {Ok(ip)=>ip.is_ipv4(),Err(_)=>valid_target(target)}
+}
+fn huawei_source_options(current:&Value)->Result<Value>{
+    let priority=current.get("priority").and_then(Value::as_u64).filter(|n|(1..=1000).contains(n)).ok_or_else(||anyhow!("华为云 CDN 源站优先级无效"))?;
+    let mut source=json!({"priority":priority});
     for (field,max) in [("weight",100),("http_port",65535),("https_port",65535)] {
-        if let Some(v)=old.metadata.get(field).filter(|v|!v.is_null()){
+        if let Some(v)=current.get(field).filter(|v|!v.is_null()){
             ensure!(v.as_u64().is_some_and(|n|(1..=max).contains(&n)),"华为云 CDN 源站 {field} 参数无效");
             source[field]=v.clone();
         }
     }
-    if let Some(v)=old.metadata.get("host_name").filter(|v|!v.is_null()){
+    if let Some(v)=current.get("host_name").filter(|v|!v.is_null()){
         ensure!(v.is_string(),"华为云 CDN 回源 Host 格式无效");
         source["host_name"]=v.clone();
     }
+    Ok(source)
+}
+fn huawei_payload(config:&Config,target:&str,old:&Observed)->Result<Value>{
+    ensure!(huawei_target(target),"华为云 CDN 目标源站无效");
+    let mut source=old.metadata.clone();
+    source["origin_type"]=json!(if target.parse::<IpAddr>().is_ok(){"ipaddr"}else{"domain"});
+    source["origin_addr"]=json!(target);
     if !config.origin_host.is_empty(){source["host_name"]=json!(config.origin_host);}
     Ok(json!({"configs":{"sources":[source]}}))
 }
@@ -160,11 +188,17 @@ fn bunny_origin(config:&Config,value:&Value,trace:String)->Result<Observed>{
 }
 fn bunny_payload(target:&str,old:&Observed)->Result<Value>{
     ensure!(valid_target(target),"bunny.net 目标源站无效");
-    let raw=old.metadata.get("OriginUrl").and_then(Value::as_str).ok_or_else(||anyhow!("缺少 bunny.net 原源站 URL"))?;
-    let mut url=bunny_origin_url(raw)?;
+    let raw=old.metadata.get("OriginUrl").and_then(Value::as_str).ok_or_else(||anyhow!("缺少 bunny.net 源站 URL"))?;
+    // Preserve an explicit default port, an empty path and the exact path encoding.
+    let (scheme,rest)=raw.split_once("://").ok_or_else(||anyhow!("bunny.net 源站 URL 无效"))?;
+    let authority=rest.split('/').next().unwrap_or("").parse::<axum::http::uri::Authority>()
+        .map_err(|_|anyhow!("bunny.net 源站 URL 的主机或端口无效"))?;
+    ensure!(!authority.as_str().contains('@'),"bunny.net 源站 URL 不得包含凭据");
     let host=if target.parse::<IpAddr>().is_ok_and(|ip|ip.is_ipv6()){format!("[{target}]")}else{target.to_owned()};
-    url.set_host(Some(&host)).map_err(|_|anyhow!("bunny.net 目标源站格式无效"))?;
-    Ok(json!({"OriginUrl":url.as_str()}))
+    let next=format!("{scheme}://{host}{}",&rest[authority.host().len()..]);
+    let parsed=bunny_origin_url(&next)?;
+    ensure!(canonical_target(&url_host(&parsed)?)==canonical_target(target),"bunny.net 目标源站与 URL 中的主机不符");
+    Ok(json!({"OriginUrl":next}))
 }
 fn bunny_url(config:&Config)->String{format!("https://api.bunny.net/pullzone/{}",config.record_id)}
 async fn bunny_read(client:&Client,config:&Config,creds:&Credentials)->Result<Observed>{
@@ -182,11 +216,17 @@ async fn bunny_write(client:&Client,config:&Config,creds:&Credentials,target:&st
 }
 
 pub(super) const AWS_HOST:&str="cloudfront.amazonaws.com";
+fn aws_request_id(headers:&reqwest::header::HeaderMap)->String {
+    ["x-amzn-requestid","x-amz-request-id"].into_iter()
+        .find_map(|key|headers.get(key)?.to_str().ok().filter(|v|!v.is_empty()))
+        .unwrap_or_default().to_owned()
+}
 fn aws_sign(method:&str,path:&str,headers:&BTreeMap<String,String>,body:&str,creds:&Credentials,date:&str)->String{aws_sign_query(method,path,"",headers,body,creds,date)}
 pub(super) fn aws_sign_query(method:&str,path:&str,query:&str,headers:&BTreeMap<String,String>,body:&str,creds:&Credentials,date:&str)->String{
     let canonical_headers=headers.iter().map(|(k,v)|format!("{k}:{}\n",v.trim())).collect::<String>();
     let signed=headers.keys().cloned().collect::<Vec<_>>().join(";");
-    let canonical=format!("{method}\n{path}\n{query}\n{canonical_headers}\n{signed}\n{}",sha(body.as_bytes()));
+    let digest=headers.get("x-amz-content-sha256").cloned().unwrap_or_else(||sha(body.as_bytes()));
+    let canonical=format!("{method}\n{path}\n{query}\n{canonical_headers}\n{signed}\n{digest}");
     let short=&date[..8];let scope=format!("{short}/us-east-1/cloudfront/aws4_request");
     let sign=format!("AWS4-HMAC-SHA256\n{date}\n{scope}\n{}",sha(canonical.as_bytes()));
     let k=mac(format!("AWS4{}",creds.secret_key).as_bytes(),short.as_bytes());
@@ -238,7 +278,7 @@ fn cloudfront_payload(config:&Config,target:&str,old:&Observed)->Result<String>{
 }
 async fn cloudfront_read(client:&Client,config:&Config,creds:&Credentials)->Result<Observed>{
     let r=aws_request(client,config,creds,Method::GET,String::new(),None).await?;
-    let trace=header_value(&r,"x-amz-request-id");
+    let trace=aws_request_id(r.headers());
     let etag=header_value(&r,"etag");
     ensure!(r.status().is_success(),"CloudFront API HTTP {}",r.status().as_u16());
     ensure!(!etag.is_empty(),"CloudFront 响应缺少 ETag");
@@ -251,7 +291,7 @@ async fn cloudfront_write(client:&Client,config:&Config,creds:&Credentials,targe
     let r=aws_request(client,config,creds,Method::PUT,cloudfront_payload(config,target,old)?,Some(etag)).await?;
     if r.status().as_u16()==412 {bail!("CloudFront 配置已被其他操作修改，下次将重新读取配置");}
     ensure!(r.status().is_success(),"CloudFront API HTTP {}",r.status().as_u16());
-    Ok(header_value(&r,"x-amz-request-id"))
+    Ok(aws_request_id(r.headers()))
 }
 
 pub(super) async fn read(client:&Client,config:&Config,creds:&Credentials)->Result<Observed>{
@@ -288,9 +328,34 @@ mod tests{
         assert!(record_matches("CNAME","origin.example.net"));
     }
     #[test]
+    fn cloudflare_only_manages_ordinary_origins() {
+        let mut c=crate::tests::config();
+        for (i,o) in c.origins.iter_mut().enumerate(){o.target=format!("origin-{i}.example.net");}
+        let mut record=json!({"id":"0123456789abcdef0123456789abcdef","name":c.domain,"type":"CNAME","content":"origin-0.example.net","proxied":true});
+        let mut list=json!({"success":true,"result":[record,{"name":c.domain,"type":"TXT"}]});
+        assert!(cloudflare_list(&c,&list,String::new()).is_ok());
+        list["result"][1]["type"]=json!("LB");
+        assert!(cloudflare_list(&c,&list,String::new()).is_err());
+        for suffix in ["cfargotunnel.com","FED-CFARGOTUNNEL.COM."] {
+            let tunnel=format!("874f8daf-2a6e-4610-9930-f017b4d3487d.{suffix}");
+            c.origins[1].target=tunnel.clone();
+            assert!(cloudflare_record(&c,&record,String::new()).is_err());
+            let mut current=record.clone();
+            current["content"]=json!(tunnel);
+            assert!(cloudflare_managed_target(&current).is_err());
+        }
+        record["content"]=json!("origin.cfargotunnel.com.example.net");
+        assert!(cloudflare_managed_target(&record).is_ok());
+        record["meta"]=json!({"shadowed_by":["example.com"]});
+        assert!(cloudflare_managed_target(&record).is_err());
+        record["meta"]=json!({});
+        record["private_routing"]=json!(true);
+        assert!(cloudflare_managed_target(&record).is_err());
+    }
+    #[test]
     fn huawei_only_updates_sources(){
         let c=crate::tests::config();
-        let mut v=json!({"configs":{"sources":[{"origin_addr":"192.0.2.1","origin_type":"ipaddr","priority":70,"weight":10,"http_port":8080,"https_port":8443,"host_name":"backend.example.com"}],"cache_rules":[{"ttl":3600}],"flexible_origin":[]}});
+        let mut v=json!({"configs":{"sources":[{"origin_addr":"192.0.2.1","origin_type":"ipaddr","priority":70,"weight":10,"http_port":8080,"https_port":8443,"host_name":"backend.example.com","obs_bucket_type":"public"}],"cache_rules":[{"ttl":3600}],"flexible_origin":[]}});
         let o=huawei_origin(&c,&v,"id".into()).unwrap();
         let p=huawei_payload(&c,"backup.example.net",&o).unwrap();
         assert_eq!(p["configs"]["sources"][0]["origin_addr"],"backup.example.net");
@@ -298,6 +363,11 @@ mod tests{
         assert_eq!(p["configs"]["sources"][0]["https_port"],8443);
         assert_eq!(p["configs"]["sources"][0]["host_name"],"backend.example.com");
         assert!(p["configs"].get("cache_rules").is_none());
+        assert!(p["configs"]["sources"][0].get("obs_bucket_type").is_none());
+        assert!(huawei_payload(&c,"2001:db8::1",&o).is_err());
+        let mut mixed=c.clone();
+        mixed.origins[2].target="2001:db8::1".into();
+        assert!(huawei_origin(&mixed,&v,String::new()).is_err());
         for (field,invalid) in [("weight",101),("http_port",0),("https_port",65536),("priority",0)]{
             let mut invalid_config=v.clone();
             invalid_config["configs"]["sources"][0][field]=json!(invalid);
@@ -322,6 +392,19 @@ mod tests{
         v["OriginType"]=json!(0);
         v["EdgeRules"]=json!([{"Enabled":true,"ActionType":2}]);assert!(bunny_origin(&c,&v,String::new()).is_err());
     }
+    #[test]
+    fn bunny_replaces_only_the_host() {
+        for (raw,expected) in [
+            ("https://origin.example.org","https://backup.example.net"),
+            ("HTTP://192.0.2.1:80","HTTP://backup.example.net:80"),
+            ("https://[2001:db8::1]:443/foo/%2e%2e/bar","https://backup.example.net:443/foo/%2e%2e/bar"),
+            ("https://origin.example.org:8443//a%2Fb","https://backup.example.net:8443//a%2Fb"),
+        ] {
+            let old=Observed{target:url_host(&bunny_origin_url(raw).unwrap()).unwrap(),record_type:"http-origin".into(),request_id:String::new(),metadata:json!({"OriginUrl":raw})};
+            assert_eq!(bunny_payload("backup.example.net",&old).unwrap(),json!({"OriginUrl":expected}));
+            assert!(bunny_payload("127.1",&old).is_err());
+        }
+    }
     const CF_XML:&str=r#"<?xml version="1.0" encoding="UTF-8"?><DistributionConfig xmlns="http://cloudfront.amazonaws.com/doc/2020-05-31/"><CallerReference>original</CallerReference><Aliases><Quantity>1</Quantity><Items><CNAME>www.example.com</CNAME></Items></Aliases><Origins><Quantity>1</Quantity><Items><Origin><Id>backend</Id><DomainName>origin.example.net</DomainName><OriginPath>/content</OriginPath><CustomOriginConfig><HTTPPort>80</HTTPPort><HTTPSPort>443</HTTPSPort></CustomOriginConfig></Origin></Items></Origins><OriginGroups><Quantity>0</Quantity></OriginGroups><DefaultCacheBehavior><TargetOriginId>backend</TargetOriginId></DefaultCacheBehavior><Comment>origin.example.net</Comment><Enabled>true</Enabled></DistributionConfig>"#;
     #[test]
     fn cloudfront_preserves_every_other_xml_byte(){
@@ -335,14 +418,33 @@ mod tests{
         assert!(xml_origin(&c,&CF_XML.replace("<OriginGroups><Quantity>0","<OriginGroups><Quantity>1")).is_err());
     }
     #[test]
-    fn signing_scopes(){
+    fn cloudfront_reads_rest_request_ids() {
+        let mut headers=reqwest::header::HeaderMap::new();
+        headers.insert("x-amz-request-id","alternate".parse().unwrap());
+        assert_eq!(aws_request_id(&headers),"alternate");
+        headers.insert("x-amzn-requestid","primary".parse().unwrap());
+        assert_eq!(aws_request_id(&headers),"primary");
+    }
+    #[test]
+    fn signatures_match_official_sdks(){
         let c=Credentials{access_id:"example".into(),secret_key:"test-secret".into()};
-        let h=huawei_signature("GET","/v1.1/cdn/configuration/domains/www.example.com/configs","",&String::new(),&c,"20260101T000000Z");
-        assert!(h.starts_with("SDK-HMAC-SHA256 Access=example, SignedHeaders=content-type;host;x-sdk-date, Signature="));
-        assert_eq!(h.rsplit_once('=').unwrap().1.len(),64);
-        let headers=BTreeMap::from([("host".into(),AWS_HOST.into()),("x-amz-date".into(),"20260101T000000Z".into())]);
-        let a=aws_sign("GET","/2020-05-31/distribution/E123/config",&headers,"",&c,"20260101T000000Z");
-        assert!(a.starts_with("AWS4-HMAC-SHA256 Credential=example/20260101/us-east-1/cloudfront/aws4_request, SignedHeaders=host;x-amz-date, Signature="));
-        assert_eq!(a.rsplit_once('=').unwrap().1.len(),64);
+        let date="20260101T000000Z";
+        // huaweicloudsdkcore.signer.signer.Signer
+        let path="/v1.1/cdn/configuration/domains/www.example.com/configs";
+        let body=r#"{"configs":{"sources":[{"origin_addr":"192.0.2.2","origin_type":"ipaddr","priority":70}]}}"#;
+        let get=huawei_signature("GET",path,"","",&c,date);
+        let put=huawei_signature("PUT",path,"enterprise_project_id=0",body,&c,date);
+        assert_eq!(get,"SDK-HMAC-SHA256 Access=example, SignedHeaders=content-type;host;x-sdk-date, Signature=a7227a4f58a5725d8b24fc3db4829a98093e82392199c66d03eac59b6186e973");
+        assert_eq!(put,"SDK-HMAC-SHA256 Access=example, SignedHeaders=content-type;host;x-sdk-date, Signature=c1f31e6a4bbd61e0aa207532fe7340938eb008bd823710824fcbdcc47ef6b57f");
+        // botocore.auth.SigV4Auth
+        let path="/2020-05-31/distribution/E123/config";
+        let mut headers=BTreeMap::from([("host".into(),AWS_HOST.into()),("x-amz-content-sha256".into(),sha(b"")),("x-amz-date".into(),date.into())]);
+        let get=aws_sign("GET",path,&headers,"",&c,date);
+        headers.insert("content-type".into(),"application/xml".into());
+        headers.insert("if-match".into(),"E123".into());
+        headers.insert("x-amz-content-sha256".into(),sha(CF_XML.as_bytes()));
+        let put=aws_sign("PUT",path,&headers,CF_XML,&c,date);
+        assert_eq!(get,"AWS4-HMAC-SHA256 Credential=example/20260101/us-east-1/cloudfront/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=d69f8740463920ad89bed4a98eb948d66bd0f4789bf664ab2e15fafd60c06bda");
+        assert_eq!(put,"AWS4-HMAC-SHA256 Credential=example/20260101/us-east-1/cloudfront/aws4_request, SignedHeaders=content-type;host;if-match;x-amz-content-sha256;x-amz-date, Signature=5f437fda6cdc6bbeef3df2fa8158bd5eed946a6ac33a7053b3687f2eac2e73b3");
     }
 }

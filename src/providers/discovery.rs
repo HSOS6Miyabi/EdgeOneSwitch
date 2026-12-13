@@ -45,6 +45,29 @@ fn domain_item(domain:&str,zone:&str,record:&str,cname:&str,status:&str,origin_t
     if !crate::model::valid_target(domain)||domain.parse::<std::net::IpAddr>().is_ok(){return None;}
     Some(json!({"domain":domain,"zone_id":zone,"record_id":record,"cname":cname,"status":status,"origin_type":origin_type,"origin":origin}))
 }
+fn cloudflare_domains(rows:&[Value],zone:&str)->Vec<Value>{
+    let mut counts=std::collections::HashMap::new();
+    for row in rows.iter().filter(|r|matches!(field(r,"type"),"A"|"AAAA"|"CNAME"|"LB")){
+        *counts.entry(canonical_target(field(row,"name"))).or_insert(0usize)+=1;
+    }
+    rows.iter().filter_map(|row|{
+        let name=field(row,"name");
+        if counts.get(&canonical_target(name))!=Some(&1){return None;}
+        let (typ,target)=extended::cloudflare_managed_target(row).ok()?;
+        domain_item(name,zone,field(row,"id"),"","proxied",typ,target)
+    }).collect()
+}
+fn eo_group_page(v:&Value,offset:u64)->Result<(Vec<Value>,Option<String>)>{
+    let rows=array(v,"/OriginGroups")?;
+    let next=page(v,"TotalCount",offset,rows.len()).map(|x|format!("groups:{x}"));
+    Ok((rows.iter().filter_map(eo_groups::public_group).collect(),next))
+}
+fn bunny_cname<'a>(zone:&'a Value,hosts:&'a [Value])->&'a str{
+    let cname=field(zone,"CnameDomain");
+    if crate::model::valid_target(cname){return cname;}
+    hosts.iter().filter(|h|h["IsSystemHostname"]==true).map(|h|field(h,"Value"))
+        .find(|name|crate::model::valid_target(name)).unwrap_or("")
+}
 fn config(i:&DiscoverInput)->Result<Config>{
     // Reuse the existing signing path; this temporary object is never persisted.
     Ok(serde_json::from_value(json!({"name":"discovery","domain":"example.invalid","provider":i.provider,"mode":"monitor","origin_mode":OriginMode::Direct,"enabled":false,"zone_id":i.scope,"region":if i.region.is_empty(){"cn-hangzhou"}else{&i.region},"interval":10,"timeout":3,"failure_count":1,"recovery_count":1,"recovery_seconds":0,"dwell_seconds":0,"retry_seconds":10,"confirm_seconds":30,"origins":[]}))?)
@@ -73,14 +96,21 @@ pub async fn discover(client:&Client,i:&DiscoverInput,c:&Credentials)->Result<Va
                 return Ok(result("scopes",a.iter().filter(|z|valid_scope(field(z,"ZoneId"))).map(|z|scope_item(field(z,"ZoneId"),field(z,"ZoneName"))).collect(),page(&v,"TotalCount",offset,a.len()),groups,None));
             }
             ensure!(i.scope.starts_with("zone-"),"请选择 EO 站点");
-            let go=if group_only{offset}else{0};
-            let gr=eo_groups::list(client,c,&i.scope,None,go).await;
-            let mut group_error=None;
-            match gr {Ok(v)=>{let a=array(&v,"/OriginGroups")?;groups=a.iter().filter_map(eo_groups::public_group).collect();group_next=page(&v,"TotalCount",go,a.len()).map(|x|format!("groups:{x}"));},Err(e)=>{if group_only{return Err(e)}group_error=Some(e.to_string());}}
-            if group_only{return Ok(result("groups",vec![],None,groups,group_next));}
+            if group_only{
+                let v=eo_groups::list(client,c,&i.scope,None,offset).await?;
+                let (groups,next)=eo_group_page(&v,offset)?;
+                return Ok(result("groups",vec![],None,groups,next));
+            }
             let v=tencent(client,c,"DescribeAccelerationDomains",json!({"ZoneId":i.scope,"Offset":offset,"Limit":PAGE})).await?;
             let a=array(&v,"/AccelerationDomains")?;
             let items=a.iter().filter_map(|z|{let o=&z["OriginDetail"];domain_item(field(z,"DomainName"),&i.scope,"",field(z,"Cname"),field(z,"DomainStatus"),field(o,"OriginType"),field(o,"Origin"))}).collect();
+            let mut group_error=None;
+            if offset==0{
+                match eo_groups::list(client,c,&i.scope,None,0).await.and_then(|g|eo_group_page(&g,0)){
+                    Ok(list)=>(groups,group_next)=list,
+                    Err(e)=>group_error=Some(e.to_string()),
+                }
+            }
             let mut r=result("domains",items,page(&v,"TotalCount",offset,a.len()),groups,group_next);
             if let Some(e)=group_error{r["group_error"]=json!(e);}
             Ok(r)
@@ -116,11 +146,13 @@ pub async fn discover(client:&Client,i:&DiscoverInput,c:&Credentials)->Result<Va
                 ensure!(i.scope.len()==32&&i.scope.bytes().all(|b|b.is_ascii_hexdigit()),"Cloudflare Zone ID 无效");
                 format!("https://api.cloudflare.com/client/v4/zones/{}/dns_records",i.scope)
             };
-            let v=json_get(client.get(base).bearer_auth(&c.secret_key).query(&[("page",pnum),("per_page",size)])).await?;
+            let mut req=client.get(base).bearer_auth(&c.secret_key).query(&[("page",pnum),("per_page",size)]);
+            if !i.scope.is_empty(){req=req.query(&[("include_shadow_metadata","true")]);}
+            let v=json_get(req).await?;
             ensure!(v["success"]==true,"Cloudflare 列表查询未成功");
             let a=array(&v,"/result")?;
             let items=if i.scope.is_empty(){a.iter().map(|z|scope_item(field(z,"id"),field(z,"name"))).collect()}else{
-                a.iter().filter(|z|z["proxied"]==true&&matches!(field(z,"type"),"A"|"AAAA"|"CNAME")).filter_map(|z|domain_item(field(z,"name"),&i.scope,field(z,"id"),"","proxied",field(z,"type"),field(z,"content"))).collect()
+                cloudflare_domains(a,&i.scope)
             };
             let next=if v.pointer("/result_info/total_pages").and_then(Value::as_u64).is_some_and(|n|n>pnum){Some((offset+size).to_string())}else{None};
             Ok(result(if i.scope.is_empty(){"scopes"}else{"domains"},items,next,groups,None))
@@ -132,7 +164,12 @@ pub async fn discover(client:&Client,i:&DiscoverInput,c:&Credentials)->Result<Va
                 let id=number_id(z,"Id");
                 if !id.parse::<i64>().is_ok_and(|n|n>0){continue;}
                 let Ok(origin)=extended::bunny_managed_origin(z).and_then(|u|crate::model::url_host(&u)) else{continue};
-                if let Some(h)=z["Hostnames"].as_array(){for host in h{if let Some(x)=domain_item(field(host,"Value"),"",&id,field(z,"CnameDomain"),if z["Enabled"]==false||z["Suspended"]==true{"disabled"}else{"active"},"", &origin){items.push(x);}}}
+                if let Some(hosts)=z["Hostnames"].as_array(){
+                    let cname=bunny_cname(z,hosts);
+                    for host in hosts{
+                        if let Some(x)=domain_item(field(host,"Value"),"",&id,cname,if z["Enabled"]==false||z["Suspended"]==true{"disabled"}else{"active"},"",&origin){items.push(x);}
+                    }
+                }
             }
             Ok(result("domains",items,if v["HasMoreItems"]==true{Some((offset+PAGE).to_string())}else{None},groups,None))
         },
@@ -171,6 +208,35 @@ pub async fn discover(client:&Client,i:&DiscoverInput,c:&Credentials)->Result<Va
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn cloudflare_discovery_filters_special_and_duplicate_records(){
+        let record=json!({"name":"www.example.com","id":"a".repeat(32),"type":"A","content":"192.0.2.1","proxied":true});
+        let mut other=record.clone();
+        other["name"]=json!("WWW.EXAMPLE.COM.");
+        assert!(cloudflare_domains(&[record.clone(),other.clone()],"zone").is_empty());
+        other["type"]=json!("LB");
+        assert!(cloudflare_domains(&[record.clone(),other],"zone").is_empty());
+        let mut delegated=record.clone();
+        delegated["name"]=json!("sub.example.com");
+        delegated["meta"]=json!({"shadowed_by":["sub.example.com"]});
+        let mut tunnel=record.clone();
+        tunnel["name"]=json!("tunnel.example.com");
+        tunnel["type"]=json!("CNAME");
+        tunnel["content"]=json!("test.cfargotunnel.com");
+        let rows=cloudflare_domains(&[record,delegated,tunnel],"zone");
+        assert_eq!(rows.len(),1);
+        assert_eq!(rows[0]["origin"],"192.0.2.1");
+    }
+    #[test]fn group_pagination_counts_unlisted_groups(){
+        let (rows,next)=eo_group_page(&json!({"TotalCount":102,"OriginGroups":[{"Type":"COS"}]}),100).unwrap();
+        assert!(rows.is_empty());
+        assert_eq!(next.as_deref(),Some("groups:101"));
+    }
+    #[test]fn bunny_discovery_uses_the_zone_cname_or_system_hostname(){
+        let hosts=[json!({"Value":"www.example.com"}),json!({"Value":"test.b-cdn.net","IsSystemHostname":true})];
+        assert_eq!(bunny_cname(&json!({"CnameDomain":"cdn.example.net"}),&hosts),"cdn.example.net");
+        assert_eq!(bunny_cname(&json!({"CnameDomain":null}),&hosts),"test.b-cdn.net");
+        assert_eq!(bunny_cname(&json!({}),&hosts[..1]),"");
+    }
     #[test]fn official_pagination_limits(){
         assert_eq!(page_number_and_size(Provider::Cloudflare,"",0).unwrap(),(1,50));
         assert_eq!(page_number_and_size(Provider::Cloudflare,"",50).unwrap(),(2,50));

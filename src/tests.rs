@@ -10,7 +10,61 @@ fn update(rt:&mut Runtime,cfg:&Config,i:usize,ts:i64,ok:bool,eligible:bool){rt.h
 #[test]fn cascade_and_preferred_return(){let c=config();let mut r=Runtime{active:Some(c.origins[0].id.clone()),..Default::default()};for t in [100,105]{update(&mut r,&c,0,t,false,true);update(&mut r,&c,1,t,false,true);update(&mut r,&c,2,t,true,false);}assert_eq!(decide(&c,&r,105),Decision::Switch(c.origins[2].id.clone()));r.active=Some(c.origins[2].id.clone());r.last_switch=105;for t in [110,115,120]{update(&mut r,&c,1,t,true,false);update(&mut r,&c,2,t,true,false);}assert_eq!(decide(&c,&r,120),Decision::Switch(c.origins[1].id.clone()));r.active=Some(c.origins[1].id.clone());r.last_switch=120;for t in [125,130,135]{update(&mut r,&c,0,t,true,false);update(&mut r,&c,1,t,true,false);}assert_eq!(decide(&c,&r,135),Decision::Switch(c.origins[0].id.clone()));r.active=Some(c.origins[0].id.clone());assert_eq!(decide(&c,&r,135),Decision::Stay);}
 #[test]fn refuses_unknown_and_all_down(){let c=config();let mut r=Runtime{active:Some(c.origins[0].id.clone()),..Default::default()};for t in [100,105]{for i in 0..3{update(&mut r,&c,i,t,false,true);}}assert_eq!(decide(&c,&r,105),Decision::NoHealthy);update(&mut r,&c,1,110,true,false);assert_eq!(decide(&c,&r,110),Decision::NoHealthy);r.pending=Some(Pending{from:c.origins[0].id.clone(),to:c.origins[1].id.clone(),since:110,request_id:"test".into()});assert_eq!(decide(&c,&r,110),Decision::Wait);}
 #[tokio::test]async fn actual_http_checks(){let state=Arc::new(AtomicUsize::new(0));let route=axum::Router::new().route("/health",axum::routing::get({let state=state.clone();move||{let n=state.load(Ordering::SeqCst);async move{let mut h=HeaderMap::new();if n==1{h.insert("x-maintenance",HeaderValue::from_static("true"));}(if n==0{StatusCode::OK}else{StatusCode::SERVICE_UNAVAILABLE},h,"test")}}}));let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let addr=listener.local_addr().unwrap();let task=tokio::spawn(async move{axum::serve(listener,route).await.unwrap()});let mut c=config();c.origins[0].health_url=format!("http://unresolvable.invalid:{}/health", addr.port());c.origins[0].target=addr.ip().to_string();let p=engine::Prober::new().unwrap();assert!(p.check(&c.origins[0],2).await.ok);state.store(1,Ordering::SeqCst);let s=p.check(&c.origins[0],2).await;assert!(!s.ok&&!s.eligible);state.store(2,Ordering::SeqCst);let s=p.check(&c.origins[0],2).await;assert!(!s.ok&&s.eligible);task.abort();}
-async fn db_contract(kind:&str,url:&str){sqlx::any::install_default_drivers();let db=Db::connect(kind,url).await.unwrap();let mut c=config();c.zone_id=format!("zone-{}",id());let s=Site{id:id(),config:c,runtime:Runtime::default(),has_credentials:false};db.create(&s,"").await.unwrap();let t=now()-5;let samples=vec![("@public".into(),sample(t,true,false)),("@public".into(),sample(t+1,false,false)),("@public".into(),sample(t+2,false,true))];db.commit(&s.id,&s.runtime,&samples,&[Event::new(&s.id,"test","test")]).await.unwrap();let report=db.report(&s.id,1).await.unwrap();assert_eq!(report.buckets.iter().map(|b|b.total).sum::<i64>(),3);assert_eq!(report.buckets.iter().map(|b|b.passed).sum::<i64>(),1);assert_eq!(report.buckets.iter().map(|b|b.eligible).sum::<i64>(),1);assert_eq!(db.events(Some(&s.id),t,10).await.unwrap().len(),1);assert!(db.get(&s.id).await.unwrap().is_some());db.delete(&s.id).await.unwrap();assert!(db.get(&s.id).await.unwrap().is_none());}
+async fn db_contract(kind:&str,url:&str){
+    sqlx::any::install_default_drivers();
+    let db=Db::connect(kind,url).await.unwrap();
+    let mut c=config();
+    c.zone_id=format!("zone-{}",id());
+    let mut s=Site{id:id(),config:c,runtime:Runtime::default(),has_credentials:false};
+    db.create(&s,"").await.unwrap();
+    let schedule=db.schedules().await.unwrap().into_iter().find(|row|row.id==s.id).unwrap();
+    assert!(schedule.enabled&&!schedule.pending);
+    assert_eq!(schedule.interval,s.config.interval);
+    let t=now()-5;
+    let samples=vec![("@public".into(),sample(t,true,false)),("@public".into(),sample(t+1,false,false)),("@public".into(),sample(t+2,false,true))];
+    db.commit(&s.id,&s.runtime,&samples,&[Event::new(&s.id,"test","test")]).await.unwrap();
+    let report=db.report(&s.id,1).await.unwrap();
+    assert_eq!(report.buckets.iter().map(|b|b.total).sum::<i64>(),3);
+    assert_eq!(report.buckets.iter().map(|b|b.passed).sum::<i64>(),1);
+    assert_eq!(report.buckets.iter().map(|b|b.eligible).sum::<i64>(),1);
+    assert_eq!(db.events(Some(&s.id),t,10).await.unwrap().len(),1);
+    assert!(db.get(&s.id).await.unwrap().is_some());
+
+    s.config.enabled=false;
+    s.runtime.last_cycle=t;
+    s.runtime.last_cloud_attempt=t+1;
+    s.runtime.pending=Some(Pending{from:"a".into(),to:"b".into(),since:t,request_id:"test".into()});
+    db.update(&s,"").await.unwrap();
+    let schedule=db.schedules().await.unwrap().into_iter().find(|row|row.id==s.id).unwrap();
+    assert!(!schedule.enabled&&schedule.pending);
+    assert_eq!((schedule.last_cycle,schedule.last_cloud_attempt),(t,t+1));
+
+    let rows:Vec<_>=(0..101).map(|i|(format!("origin-{i}"),sample(t,true,false))).collect();
+    let events:Vec<_>=(0..101).map(|i|Event::new(&s.id,"test",format!("event-{i}"))).collect();
+    db.commit(&s.id,&s.runtime,&rows,&events).await.unwrap();
+    db.commit(&s.id,&s.runtime,&rows,&[]).await.unwrap();
+    let report=db.report(&s.id,1).await.unwrap();
+    assert_eq!(report.buckets.iter().map(|b|b.total).sum::<i64>(),104);
+    assert_eq!(report.events.len(),102);
+
+    let duplicate=vec![Event::new(&s.id,"test","new"),events[0].clone()];
+    assert!(db.commit(&s.id,&Runtime::default(),&[("rollback".into(),sample(t,true,false))],&duplicate).await.is_err());
+    let report=db.report(&s.id,1).await.unwrap();
+    assert!(report.buckets.iter().all(|b|b.origin_id!="rollback"));
+    assert_eq!(report.events.len(),102);
+    assert!(db.get(&s.id).await.unwrap().unwrap().0.runtime.pending.is_some());
+    let worker=db.clone();
+    assert!(worker.schedules().await.unwrap().iter().any(|r|r.id==s.id&&r.pending));
+    s.runtime.pending=None;
+    s.runtime.last_cycle=t+2;
+    worker.commit(&s.id,&s.runtime,&[],&[]).await.unwrap();
+    let schedule=db.schedules().await.unwrap().into_iter().find(|row|row.id==s.id).unwrap();
+    assert!(!schedule.pending);
+    assert_eq!(schedule.last_cycle,t+2);
+    db.delete(&s.id).await.unwrap();
+    assert!(db.get(&s.id).await.unwrap().is_none());
+    assert!(worker.schedules().await.unwrap().iter().all(|r|r.id!=s.id));
+}
 #[tokio::test]async fn sqlite_contract(){db_contract("sqlite","sqlite::memory:").await;}
 #[tokio::test]async fn postgres_contract(){if let Ok(url)=std::env::var("TEST_POSTGRES_URL"){db_contract("postgresql",&url).await;}else{eprintln!("TEST_POSTGRES_URL is not configured");}}
 #[test]fn encrypted_credentials(){let v=Vault::new(&[7;32]).unwrap();let a=v.seal("site-a","private-value").unwrap();assert_eq!(v.open("site-a",&a).unwrap(),"private-value");assert!(v.open("site-b",&a).is_err());assert_ne!(a,v.seal("site-a","private-value").unwrap());}

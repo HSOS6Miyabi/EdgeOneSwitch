@@ -1,4 +1,4 @@
-use crate::{db::Db, model::*, providers, App};
+use crate::{db::{Db,Schedule}, model::*, providers, App};
 use anyhow::{anyhow, Result};
 use futures_util::future::join_all;
 use reqwest::{Client, redirect::Policy};
@@ -15,6 +15,10 @@ pub struct Prober {
     base: Client,
     pinned: Arc<Mutex<HashMap<String,Client>>>,
     permits: Arc<Semaphore>,
+}
+pub struct ProbeTarget<'a> { pub id:&'a str, pub name:&'a str }
+impl<'a> From<&'a Origin> for ProbeTarget<'a> {
+    fn from(origin:&'a Origin)->Self { Self{id:&origin.id,name:&origin.name} }
 }
 impl Prober {
     pub fn new() -> Result<Self> { Ok(Self {base:client_builder().build()?,pinned:Arc::new(Mutex::new(HashMap::new())),permits:Arc::new(Semaphore::new(64))}) }
@@ -42,25 +46,29 @@ impl Prober {
         cache.insert(key,c.clone());
         Ok(c)
     }
-    pub async fn check_candidates(&self,cfg:&Config)->Vec<(Origin,Sample)>{
-        let checks:Vec<_>=cfg.origins.iter().flat_map(|o|if cfg.origin_mode.grouped(){o.members.clone()}else{vec![o.clone()]}).collect();
+    pub async fn check_candidates<'a>(&self,cfg:&'a Config)->Vec<(ProbeTarget<'a>,Sample)>{
+        let checks:Vec<_>=cfg.origins.iter().flat_map(|o|{
+            if cfg.origin_mode.grouped(){o.members.as_slice()}else{std::slice::from_ref(o)}
+        }).collect();
         let results=join_all(checks.iter().map(|o|self.check(o,cfg.timeout))).await;
-        let mut rows:Vec<_>=checks.into_iter().zip(results).collect();
+        let mut groups=Vec::new();
         if cfg.origin_mode.grouped() {
-            let by_id:HashMap<_,_>=rows.iter().map(|(o,s)|(o.id.clone(),s.clone())).collect();
+            // join_all preserves member order, so each group occupies a contiguous slice.
+            let mut start=0;
             for group in &cfg.origins {
-                let members:Vec<_>=group.members.iter().filter_map(|o|by_id.get(&o.id).cloned()).collect();
-                rows.push((group.clone(),aggregate_group(&members,group.min_healthy)));
+                let end=start+group.members.len();
+                groups.push((ProbeTarget::from(group),aggregate_group(&results[start..end],group.min_healthy)));
+                start=end;
             }
         }
-        rows
+        checks.into_iter().map(ProbeTarget::from).zip(results).chain(groups).collect()
     }
-    pub async fn check_site(&self,cfg:&Config)->Vec<(Origin,Sample)>{
+    pub async fn check_site<'a>(&self,cfg:&'a Config)->Vec<(ProbeTarget<'a>,Sample)>{
         let public_check=async {
             if cfg.public_url.is_empty(){return None;}
             let public=Origin{id:"@public".into(),name:"公网网站".into(),target:if cfg.public_target.is_empty(){cfg.domain.clone()}else{cfg.public_target.clone()},health_url:cfg.public_url.clone(),members:vec![],min_healthy:1,priority:None,connect_mode:if cfg.public_target.is_empty(){ConnectionMode::Independent}else{ConnectionMode::Direct},connect_ip:String::new(),host_header:String::new(),status_min:200,status_max:399,body_contains:String::new(),failure_conditions:vec![Condition{kind:ConditionKind::Unavailable,name:String::new(),value:String::new(),min:0,max:0,milliseconds:0}]};
             let sample=self.check(&public,cfg.timeout).await;
-            Some((public,sample))
+            Some((ProbeTarget{id:"@public",name:"公网网站"},sample))
         };
         let (public,mut rows)=tokio::join!(public_check,self.check_candidates(cfg));
         if let Some(row)=public{rows.push(row);}
@@ -85,16 +93,17 @@ impl Prober {
         let mut response = req.send().await.map_err(|e|anyhow!(if e.is_timeout(){"HTTP 请求超时"}else if e.is_connect(){"连接失败（DNS、TCP 或 TLS）"}else{"HTTP 请求失败"}))?;
         let code = response.status().as_u16();
         let peer = response.remote_addr().map(|a|a.to_string()).unwrap_or_default();
-        let headers=response.headers().clone();
         let need_body=!o.body_contains.is_empty() || o.failure_conditions.iter().any(|c|matches!(c.kind,ConditionKind::BodyContains|ConditionKind::BodyNotContains));
         const BODY_LIMIT:usize=64*1024;
         let mut bytes=Vec::new(); let mut complete=false; let mut error=false;
-        if need_body || response.content_length().is_some_and(|n|n<=BODY_LIMIT as u64) {
+        if need_body || response.content_length().is_none_or(|n|n<=BODY_LIMIT as u64) {
+            let mut remaining=BODY_LIMIT;
             loop {
                 match response.chunk().await {
                     Ok(Some(chunk))=>{
-                        let len=chunk.len().min(BODY_LIMIT-bytes.len());
-                        bytes.extend_from_slice(&chunk[..len]);
+                        let len=chunk.len().min(remaining);
+                        if need_body {bytes.extend_from_slice(&chunk[..len]);}
+                        remaining-=len;
                         if len<chunk.len(){break;}
                     },
                     Ok(None)=>{complete=true;break}, Err(_)=>{error=true;break}
@@ -103,7 +112,7 @@ impl Prober {
         }
         let detail=if error {format!("HTTP {code}；响应读取失败") } else {format!("HTTP {code}")};
         let detail=if peer.is_empty(){detail}else{format!("{detail} · {peer}")};
-        Ok(evaluate(o,code,Some(&headers),&bytes,need_body,complete,error,started.elapsed().as_millis() as i64,detail))
+        Ok(evaluate(o,code,Some(response.headers()),&bytes,need_body,complete,error,started.elapsed().as_millis() as i64,detail))
     }
 }
 
@@ -191,14 +200,34 @@ const CONFIRM_POLL_SECONDS:i64=5;
 enum CycleKind { Health, Confirmation }
 
 #[derive(Clone,Copy,Default)]
-struct LaunchTimes { health:i64, cloud:i64 }
+struct LaunchTimes { health:i64, cloud:i64, updated_at:i64 }
 
-fn next_cycle(cfg:&Config,rt:&Runtime,t:i64,launched:LaunchTimes)->Option<CycleKind>{
-    let health_due=cfg.enabled&&t.saturating_sub(rt.last_cycle.max(launched.health))>=cfg.interval as i64;
-    let confirm_due=rt.pending.is_some()&&t.saturating_sub(rt.last_cloud_attempt.max(launched.cloud))>=CONFIRM_POLL_SECONDS;
-    if health_due {Some(CycleKind::Health)}
-    else if confirm_due {Some(CycleKind::Confirmation)}
+fn next_cycle(site:&Schedule,t:i64,launched:LaunchTimes)->Option<(i64,CycleKind)>{
+    let last=if launched.updated_at==site.updated_at {launched}else{LaunchTimes::default()};
+    let health_due=site.last_cycle.max(last.health).saturating_add(site.interval as i64);
+    let confirm_due=site.last_cloud_attempt.max(last.cloud).saturating_add(CONFIRM_POLL_SECONDS);
+    if site.enabled && t>=health_due {Some((health_due,CycleKind::Health))}
+    else if site.pending && t>=confirm_due {Some((confirm_due,CycleKind::Confirmation))}
     else {None}
+}
+
+fn assess(cfg:&Config,rt:&Runtime,t:i64)->(&'static str,Decision) {
+    if !cfg.enabled {return ("paused",Decision::Wait);}
+    if cfg.mode==Mode::Monitor {return ("monitoring",Decision::Wait);}
+    if rt.pending.is_some() {return ("switching",Decision::Wait);}
+    if cfg.mode==Mode::Automatic && !rt.cloud_error.is_empty() {return ("cloud_error",Decision::Wait);}
+    let Some(active)=rt.active.as_deref() else {
+        let status=if cfg.mode==Mode::Automatic && rt.last_cloud>0 {"unmanaged"}else{"waiting"};
+        return (status,Decision::Wait);
+    };
+    let decision=decide(cfg,rt,t);
+    let status=match decision {
+        Decision::NoHealthy=>"no_healthy",
+        Decision::Wait=>"waiting",
+        _ if cfg.is_primary(active)=>"primary",
+        _=>"fallback",
+    };
+    (status,decision)
 }
 
 async fn cycle(app:Arc<App>,db:Db,site_id:String,kind:CycleKind)->Result<()> {
@@ -207,96 +236,114 @@ async fn cycle(app:Arc<App>,db:Db,site_id:String,kind:CycleKind)->Result<()> {
     let cfg=&site.config;let mut rt=site.runtime;let mut events=Vec::new();let mut samples=Vec::new();
     let check_health=cfg.enabled&&kind==CycleKind::Health;
     if !check_health&&rt.pending.is_none(){return Ok(())}
-    let creds=if secret.is_empty(){Credentials::default()}else{app.vault.decode_credentials(&site_id,&secret)?};
+    let use_cloud=cfg.mode==Mode::Automatic || rt.pending.is_some();
+    let creds=if use_cloud && !secret.is_empty(){app.vault.decode_credentials(&site_id,&secret)?}else{Credentials::default()};
     if check_health {
         let rows=app.prober.check_site(cfg).await;
-        for (o,sample) in &rows {
+        for (o,sample) in rows {
             if o.id=="@public" {
                 if rt.public.as_ref().is_some_and(|prev|prev.ok!=sample.ok)||(rt.public.is_none()&&!sample.ok){events.push(Event::new(&site_id,if sample.ok{"public_up"}else{"public_down"},format!("公网网站：{}",sample.detail)));}
                 rt.public=Some(sample.clone());
             }else{
-                let health=rt.health.entry(o.id.clone()).or_default();
-                if health.observe(sample.clone(),cfg){let kind=if health.status==HealthStatus::Unhealthy{"origin_down"}else if health.status==HealthStatus::Healthy{"origin_up"}else if health.status==HealthStatus::Suppressed{"origin_suppressed"}else{"origin_unknown"};events.push(Event::new(&site_id,kind,format!("{}：{}",o.name,match health.status{HealthStatus::Healthy=>"健康",HealthStatus::Unhealthy=>"故障",HealthStatus::Unknown=>"等待检查",HealthStatus::Suppressed=>"切换条件未满足"})).transition(&o.id,"",""));}
+                let health=rt.health.entry(o.id.to_owned()).or_default();
+                if health.observe(sample.clone(),cfg){let kind=if health.status==HealthStatus::Unhealthy{"origin_down"}else if health.status==HealthStatus::Healthy{"origin_up"}else if health.status==HealthStatus::Suppressed{"origin_suppressed"}else{"origin_unknown"};events.push(Event::new(&site_id,kind,format!("{}：{}",o.name,match health.status{HealthStatus::Healthy=>"健康",HealthStatus::Unhealthy=>"故障",HealthStatus::Unknown=>"等待检查",HealthStatus::Suppressed=>"切换条件未满足"})).transition(o.id,"",""));}
             }
-            samples.push((o.id.clone(),sample.clone()));
+            samples.push((o.id.to_owned(),sample));
         }
         rt.last_cycle=now();
     }
     let t=now();let mut observed=None;
-    if cfg.mode==Mode::Automatic || rt.pending.is_some(){
+    if use_cloud {
         let refresh=if rt.pending.is_some(){CONFIRM_POLL_SECONDS}else{30};
         if rt.last_cloud_attempt==0 || t.saturating_sub(rt.last_cloud_attempt)>=refresh {observed=sync_cloud(&app,&site_id,cfg,&mut rt,&creds,&mut events).await;}
     }else if cfg.mode==Mode::Simulation && rt.active.is_none(){if let Some(o)=cfg.initial_origin(){rt.active=Some(o.id.clone());rt.observed_target=o.target.clone();}}
     else if cfg.mode==Mode::Monitor{rt.active=None;rt.observed_target.clear();}
-    let old_status=rt.status.clone();
-    if !cfg.enabled {rt.status="paused".into();}
-    else if cfg.mode==Mode::Monitor {rt.status="monitoring".into();}
-    else if rt.pending.is_some(){rt.status="switching".into();}
-    else if cfg.mode==Mode::Automatic && !rt.cloud_error.is_empty(){rt.status="cloud_error".into();}
-    else if rt.active.is_none(){rt.status=if cfg.mode==Mode::Automatic && rt.last_cloud>0{"unmanaged"}else{"waiting"}.into();}
-    else {
-        let decision=decide(cfg,&rt,now());
-        rt.status=match &decision {Decision::NoHealthy=>"no_healthy",Decision::Wait=>"waiting",_=>if rt.active.as_deref().is_some_and(|id|cfg.is_primary(id)){"primary"}else{"fallback"}}.into();
-        if rt.status=="no_healthy" && old_status!="no_healthy"{events.push(Event::new(&site_id,"all_down","当前源站故障，暂无已确认健康的备用源站；保持现有云端配置"));}
-        if let (true,Decision::Switch(to))=(check_health,decision) {
-            let can_retry=now().saturating_sub(rt.last_attempt)>=cfg.retry_seconds as i64;
-            if cfg.mode==Mode::Simulation {
-                let from=rt.active.clone().unwrap_or_default();rt.active=Some(to.clone());rt.observed_target=cfg.origin(&to).map(|o|o.target.clone()).unwrap_or_default();rt.last_switch=now();rt.status=if cfg.is_primary(&to){"primary"}else{"fallback"}.into();
-                events.push(Event::new(&site_id,"switch_simulated","模拟切换完成，未调用云 API").transition(&from,&to,""));
-            }else if cfg.mode==Mode::Automatic && can_retry {
-                // Re-read immediately before changing cloud configuration. A pending request is persisted before sending.
-                if observed.is_none(){observed=sync_cloud(&app,&site_id,cfg,&mut rt,&creds,&mut events).await;}
-                if let Some(obs)=observed.as_ref(){
-                    if let Decision::Switch(fresh_to)=decide(cfg,&rt,now()){
-                        let from=rt.active.clone().unwrap_or_default();
-                        let target=cfg.origin(&fresh_to).ok_or_else(||anyhow!("目标源站不存在"))?.target.clone();
-                        rt.last_attempt=now();rt.pending=Some(Pending{from:from.clone(),to:fresh_to.clone(),since:now(),request_id:String::new()});rt.status="switching".into();
-                        events.push(Event::new(&site_id,"switch_requested","已记录切换请求，即将修改云端源站").transition(&from,&fresh_to,""));
-                        db.commit(&site_id,&rt,&samples,&events).await?;samples.clear();events.clear();
-                        let result={let _permit=app.cloud_permits.acquire().await?;providers::write(&app.cloud_client,cfg,&creds,&target,obs).await};
-                        match result {
-                            Ok(request_id)=>{if let Some(p)=rt.pending.as_mut(){p.request_id=request_id.clone();}events.push(Event::new(&site_id,"switch_accepted","云 API 已受理，等待读取云端配置确认").transition(&from,&fresh_to,&request_id));},
-                            Err(e)=>{events.push(Event::new(&site_id,"switch_error",format!("{}；将先查询云端配置，避免重复提交",e)).transition(&from,&fresh_to,""));}
-                        }
-                    }
-                }else{rt.status="cloud_error".into();}
+    let mut assessment=assess(cfg,&rt,now());
+    let can_write=check_health && cfg.mode==Mode::Automatic && now().saturating_sub(rt.last_attempt)>=cfg.retry_seconds as i64;
+    if can_write && observed.is_none() && matches!(assessment.1,Decision::Switch(_)) {
+        // A separate operator may have changed the active origin since the last cloud refresh.
+        observed=sync_cloud(&app,&site_id,cfg,&mut rt,&creds,&mut events).await;
+        assessment=assess(cfg,&rt,now());
+    }
+    let (status,decision)=assessment;
+    if status=="no_healthy" && rt.status!=status {
+        events.push(Event::new(&site_id,"all_down","当前源站故障，暂无已确认健康的备用源站；保持现有云端配置"));
+    }
+    rt.status=status.into();
+    if let (true,Decision::Switch(to))=(check_health,decision) {
+        let from=rt.active.clone().unwrap_or_default();
+        let target=cfg.origin(&to).ok_or_else(||anyhow!("目标源站不存在"))?.target.clone();
+        if cfg.mode==Mode::Simulation {
+            rt.active=Some(to.clone());rt.observed_target=target;rt.last_switch=now();
+            rt.status=if cfg.is_primary(&to){"primary"}else{"fallback"}.into();
+            events.push(Event::new(&site_id,"switch_simulated","模拟切换完成，未调用云 API").transition(&from,&to,""));
+        }else if let (true,Some(obs))=(can_write,observed.as_ref()) {
+            rt.last_attempt=now();rt.pending=Some(Pending{from:from.clone(),to:to.clone(),since:now(),request_id:String::new()});rt.status="switching".into();
+            events.push(Event::new(&site_id,"switch_requested","已记录切换请求，即将修改云端源站").transition(&from,&to,""));
+            db.commit(&site_id,&rt,&samples,&events).await?;samples.clear();events.clear();
+            let result={let _permit=app.cloud_permits.acquire().await?;providers::write(&app.cloud_client,cfg,&creds,&target,obs).await};
+            match result {
+                Ok(request_id)=>{if let Some(p)=rt.pending.as_mut(){p.request_id=request_id.clone();}events.push(Event::new(&site_id,"switch_accepted","云 API 已受理，等待读取云端配置确认").transition(&from,&to,&request_id));},
+                Err(e)=>{events.push(Event::new(&site_id,"switch_error",format!("{}；将先查询云端配置，避免重复提交",e)).transition(&from,&to,""));}
             }
         }
     }
     db.commit(&site_id,&rt,&samples,&events).await?;Ok(())
 }
 
+#[derive(Default)]
+struct Cycles {
+    jobs:JoinSet<Result<()>>,
+    inflight:HashMap<tokio::task::Id,String>,
+    launched:HashMap<String,LaunchTimes>,
+}
+impl Cycles {
+    fn finish(&mut self) {
+        while let Some(result)=self.jobs.try_join_next_with_id() {
+            let (task,result)=match result {
+                Ok(pair)=>pair,
+                Err(error)=>(error.id(),Err(error.into())),
+            };
+            let Some(id)=self.inflight.remove(&task) else {continue};
+            match result {
+                // A successful cycle persisted its timestamps. A later edit or resume can reset them.
+                Ok(())=>{self.launched.remove(&id);}
+                Err(error)=>tracing::warn!(site=%id,%error,"monitor cycle failed"),
+            }
+        }
+    }
+}
+
 pub async fn run(app:Arc<App>) {
     let mut ticks=tokio::time::interval(Duration::from_secs(1));ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut jobs=JoinSet::new();let mut inflight=HashSet::<String>::new();let mut launched=HashMap::<String,LaunchTimes>::new();let mut last_prune=0;
+    let mut cycles=Cycles::default();
+    let mut last_prune=0;
     loop {
         ticks.tick().await;
-        while let Some(result)=jobs.try_join_next(){match result{Ok((id,Ok(())))=>{inflight.remove(&id);},Ok((id,Err(e)))=>{inflight.remove(&id);tracing::warn!(site=%id,error=%e,"monitor cycle failed");},Err(e)=>{tracing::error!(error=%e,"monitor task stopped unexpectedly");inflight.clear();jobs.abort_all();}}}
+        cycles.finish();
         let Some(db)=app.db.read().await.clone() else{continue};
         if now()-last_prune>=3600 {last_prune=now();let db=db.clone();tokio::spawn(async move{if let Err(e)=db.prune().await{tracing::warn!(error=%e,"history cleanup failed");}});}
-        let sites=match db.list().await{Ok(v)=>v,Err(e)=>{tracing::warn!(error=%e,"cannot read sites");continue;}};
-        let ids:HashSet<_>=sites.iter().map(|s|s.id.clone()).collect();launched.retain(|id,_|ids.contains(id));
+        if cycles.inflight.len()>=16 {continue;}
+        let sites=match db.schedules().await{Ok(v)=>v,Err(e)=>{tracing::warn!(error=%e,"cannot read sites");continue;}};
+        let ids:HashSet<_>=sites.iter().map(|s|s.id.as_str()).collect();
+        cycles.launched.retain(|id,_|ids.contains(id.as_str()));
         // Prioritize overdue sites to prevent starvation when the concurrency limit is reached.
         let t=now();
         let mut sites:Vec<_>=sites.into_iter().filter_map(|s|{
-            if inflight.contains(&s.id){return None;}
-            let last=launched.get(&s.id).copied().unwrap_or_default();
-            let kind=next_cycle(&s.config,&s.runtime,t,last)?;
-            let due=match kind{
-                CycleKind::Health=>s.runtime.last_cycle.max(last.health).saturating_add(s.config.interval as i64),
-                CycleKind::Confirmation=>s.runtime.last_cloud_attempt.max(last.cloud).saturating_add(CONFIRM_POLL_SECONDS),
-            };
+            if cycles.inflight.values().any(|id|id==&s.id){return None;}
+            let last=cycles.launched.get(&s.id).copied().unwrap_or_default();
+            let (due,kind)=next_cycle(&s,t,last)?;
             Some((due,kind,s))
         }).collect();
         sites.sort_by_key(|(due,_,_)|*due);
         for (_,kind,s) in sites {
-            if inflight.len()>=16{break}
-            let id=s.id;inflight.insert(id.clone());
-            let last=launched.entry(id.clone()).or_default();
+            if cycles.inflight.len()>=16{break}
+            let last=cycles.launched.entry(s.id.clone()).or_default();
+            if last.updated_at!=s.updated_at {*last=LaunchTimes{updated_at:s.updated_at,..Default::default()};}
             if kind==CycleKind::Health{last.health=t;}
             last.cloud=t;
-            let app=app.clone();let db=db.clone();
-            jobs.spawn(async move{let result=cycle(app,db,id.clone(),kind).await;(id,result)});
+            let job=cycles.jobs.spawn(cycle(app.clone(),db.clone(),s.id.clone(),kind));
+            cycles.inflight.insert(job.id(),s.id);
         }
     }
 }
@@ -326,6 +373,26 @@ mod tests {
         task.abort();
     }
     #[tokio::test]
+    async fn interrupted_chunked_response_fails_without_a_text_condition(){
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr=listener.local_addr().unwrap();
+        let task=tokio::spawn(async move{
+            use tokio::io::{AsyncReadExt,AsyncWriteExt};
+            let (mut socket,_)=listener.accept().await.unwrap();
+            let mut request=Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {request.push(socket.read_u8().await.unwrap());}
+            socket.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n").await.unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        let mut o=crate::tests::config().origins.remove(0);
+        o.target=addr.ip().to_string();
+        o.health_url=format!("http://{addr}/");
+        let sample=Prober::new().unwrap().check(&o,2).await;
+        task.await.unwrap();
+        assert_eq!(sample.status_code,200);
+        assert!(!sample.ok&&sample.eligible);
+    }
+    #[tokio::test]
     async fn body_limit_distinguishes_complete_and_truncated_responses(){
         let router=axum::Router::new()
             .route("/complete",axum::routing::get(||async{(axum::http::StatusCode::SERVICE_UNAVAILABLE,"a".repeat(64*1024))}))
@@ -346,6 +413,28 @@ mod tests {
         task.abort();
     }
     #[test]
+    fn cloud_refresh_updates_selection_and_status_together(){
+        let mut cfg=crate::tests::config();
+        cfg.mode=Mode::Automatic;
+        cfg.failure_count=1;
+        cfg.recovery_count=1;
+        let (primary,backup)=(&cfg.origins[0],&cfg.origins[1]);
+        let mut rt=Runtime{active:Some(primary.id.clone()),..Default::default()};
+        let t=now();
+        rt.health.entry(primary.id.clone()).or_default().observe(Sample{ts:t,eligible:true,..Default::default()},&cfg);
+        rt.health.entry(backup.id.clone()).or_default().observe(Sample{ts:t,ok:true,..Default::default()},&cfg);
+        assert_eq!(assess(&cfg,&rt,t),("primary",Decision::Switch(backup.id.clone())));
+        let mut obs=providers::Observed{target:backup.target.clone(),record_type:String::new(),request_id:String::new(),metadata:serde_json::Value::Null};
+        let mut events=Vec::new();
+        apply_observation("site",&cfg,&mut rt,&obs,&mut events);
+        assert_eq!(assess(&cfg,&rt,t),("fallback",Decision::Stay));
+        obs.target="other.example.org".into();
+        apply_observation("site",&cfg,&mut rt,&obs,&mut events);
+        assert_eq!(assess(&cfg,&rt,t),("unmanaged",Decision::Wait));
+        record_cloud_failure("site",&cfg,&mut rt,&mut events,"API unavailable".into(),t);
+        assert_eq!(assess(&cfg,&rt,t),("cloud_error",Decision::Wait));
+    }
+    #[test]
     fn unreadable_cloud_configuration_expires_pending_confirmation(){
         let cfg=crate::tests::config();
         let mut rt=Runtime{pending:Some(Pending{from:"primary".into(),to:"backup".into(),since:100,request_id:"request".into()}),..Default::default()};
@@ -363,25 +452,44 @@ mod tests {
         record_cloud_failure("site",&cfg,&mut rt,&mut events,"API unavailable".into(),deadline+1);
         assert_eq!(events.len(),2);
     }
+    fn schedule()->Schedule {
+        Schedule{id:"site".into(),interval:3600,enabled:true,last_cycle:100,last_cloud_attempt:100,pending:true,updated_at:95}
+    }
     #[test]
     fn confirmation_schedule_is_independent_of_health_interval(){
-        let mut cfg=crate::tests::config();cfg.interval=3600;
-        let mut rt=Runtime{last_cycle:100,last_cloud_attempt:100,pending:Some(Pending{from:"primary".into(),to:"backup".into(),since:100,request_id:String::new()}),..Default::default()};
-        let last=LaunchTimes{health:100,cloud:100};
-        assert_eq!(next_cycle(&cfg,&rt,104,last),None);
-        assert_eq!(next_cycle(&cfg,&rt,105,last),Some(CycleKind::Confirmation));
-        let last=LaunchTimes{health:100,cloud:105};
-        assert_eq!(next_cycle(&cfg,&rt,106,last),None);
-        cfg.enabled=false;
-        assert_eq!(next_cycle(&cfg,&rt,110,last),Some(CycleKind::Confirmation));
-        cfg.enabled=true;
-        let last=LaunchTimes{health:100,cloud:3699};
-        assert_eq!(next_cycle(&cfg,&rt,3699,last),None);
-        assert_eq!(next_cycle(&cfg,&rt,3700,last),Some(CycleKind::Health));
-        rt.pending=None;
-        assert_eq!(next_cycle(&cfg,&rt,110,LaunchTimes::default()),None);
-        cfg.enabled=false;
-        assert_eq!(next_cycle(&cfg,&rt,3700,LaunchTimes::default()),None);
+        let mut site=schedule();
+        let mut last=LaunchTimes{health:100,cloud:100,updated_at:site.updated_at};
+        assert_eq!(next_cycle(&site,104,last),None);
+        assert_eq!(next_cycle(&site,105,last),Some((105,CycleKind::Confirmation)));
+        last.cloud=105;
+        assert_eq!(next_cycle(&site,106,last),None);
+        site.enabled=false;
+        assert_eq!(next_cycle(&site,110,last),Some((110,CycleKind::Confirmation)));
+        site.enabled=true;
+        last.cloud=3699;
+        assert_eq!(next_cycle(&site,3699,last),None);
+        assert_eq!(next_cycle(&site,3700,last),Some((3700,CycleKind::Health)));
+        site.pending=false;
+        assert_eq!(next_cycle(&site,110,LaunchTimes::default()),None);
+        site.enabled=false;
+        assert_eq!(next_cycle(&site,3700,LaunchTimes::default()),None);
+    }
+    #[tokio::test]
+    async fn successful_checks_follow_saved_schedule_and_failed_checks_back_off(){
+        let mut cycles=Cycles::default();
+        let mut site=schedule();
+        site.pending=false;
+        site.last_cycle=0;
+        for success in [false,true] {
+            let task=cycles.jobs.spawn(async move{anyhow::ensure!(success,"failed");Ok(())});
+            cycles.inflight.insert(task.id(),site.id.clone());
+            cycles.launched.insert(site.id.clone(),LaunchTimes{health:5000,cloud:5000,updated_at:site.updated_at});
+            while !cycles.inflight.is_empty(){tokio::task::yield_now().await;cycles.finish();}
+            let last=cycles.launched.get(&site.id).copied().unwrap_or_default();
+            assert_eq!(next_cycle(&site,5001,last).is_some(),success);
+            site.updated_at+=1;
+            assert_eq!(next_cycle(&site,5001,last),Some((3600,CycleKind::Health)));
+        }
     }
     #[test]fn request_ids_do_not_create_duplicate_cloud_alerts(){
         assert_eq!(cloud_error_key("腾讯云 API 错误：Unauthorized（RequestId: first）"),cloud_error_key("腾讯云 API 错误：Unauthorized（RequestId: second）"));

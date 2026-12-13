@@ -315,9 +315,9 @@ impl Config {
             let domains = self.managed_origins().all(|o| is_domain(&o.target));
             let ips = self.managed_origins().all(|o| o.target.parse::<IpAddr>().is_ok());
             ensure!(domains || ips, "代理 DNS 源站必须全部为域名或全部为 IP；切换不改变记录类型");
-            if self.provider==Provider::Cloudflare && ips {
+            if ips {
                 let ipv4=self.managed_origins().next().expect("validated origins").target.parse::<IpAddr>()?.is_ipv4();
-                ensure!(self.managed_origins().all(|o|o.target.parse::<IpAddr>().is_ok_and(|ip|ip.is_ipv4()==ipv4)),"Cloudflare 源站 IP 必须与现有 A 或 AAAA 记录类型一致");
+                ensure!(self.managed_origins().all(|o|o.target.parse::<IpAddr>().is_ok_and(|ip|ip.is_ipv4()==ipv4)),"同一代理 DNS 记录的源站不能混用 IPv4 和 IPv6 地址");
             }
         }
         Ok(())
@@ -341,12 +341,12 @@ impl Config {
     fn group_index(&self,id:&str)->Option<usize>{
         self.origins.iter().position(|g|g.id==id||self.origin_mode==OriginMode::LocalGroup&&g.members.iter().any(|m|m.id==id))
     }
-    fn best_group<'a>(&'a self,mut eligible:impl FnMut(&Origin)->bool,rng:&mut impl rand::Rng)->Option<&'a Origin>{
+    fn best_group<'a>(&'a self,mut eligible:impl FnMut(&Origin,u32)->bool,rng:&mut impl rand::Rng)->Option<&'a Origin>{
         let mut best=Vec::new();
         let mut priority=u32::MAX;
         for (index,group) in self.origins.iter().enumerate(){
             let rank=self.group_priority(index);
-            if rank<=priority&&eligible(group){
+            if rank<=priority&&eligible(group,rank){
                 if rank<priority {best.clear();priority=rank;}
                 best.push(group);
             }
@@ -355,7 +355,7 @@ impl Config {
     }
     pub fn initial_origin(&self)->Option<&Origin>{
         if !self.origin_mode.grouped(){return self.origins.first();}
-        let group=self.best_group(|_|true,&mut rand::thread_rng())?;
+        let group=self.best_group(|_,_|true,&mut rand::thread_rng())?;
         if self.origin_mode==OriginMode::LocalGroup {group.members.first()}else{Some(group)}
     }
     pub fn is_primary(&self,active:&str)->bool {
@@ -382,8 +382,9 @@ fn validate_origin(o:&mut Origin,domain:&str,ids:&mut HashSet<String>,targets:&m
                 ensure!(canonical_target(&url_host) != domain, "独立检查地址不得使用加速域名");
             }
             let target = o.connection_target(&url)?;
-            ensure!(checks.insert((canonical_target(&target),url.to_string(),o.host_header.to_ascii_lowercase())), "不同源站不能使用完全相同的检查连接地址、URL 和 Host");
             ensure!(o.host_header.is_empty() || valid_target(&o.host_header), "检查 Host 必须为域名或 IP");
+            let host=if o.host_header.is_empty(){&url[url::Position::BeforeHost..url::Position::AfterPort]}else{o.host_header.as_str()};
+            ensure!(checks.insert((canonical_target(&target),url.to_string(),host.to_ascii_lowercase())), "不同源站不能使用完全相同的检查连接地址、URL 和 Host");
             ensure!((100..=599).contains(&o.status_min) && (o.status_min..=599).contains(&o.status_max), "HTTP 状态码范围无效");
             ensure!(o.body_contains.len() <= 1024, "响应匹配文本过长");
             ensure!((1..=16).contains(&o.failure_conditions.len()),"每个源站需要 1–16 项切换条件");
@@ -479,7 +480,7 @@ fn decide_grouped(config:&Config,runtime:&Runtime,t:i64,current:&str,rng:&mut im
         if local {ready_member(g,config,runtime,t,stable).map(|m|m.id.clone())}else{Some(g.id.clone())}
     };
     if group_health.failed(config,t){
-        if let Some(next)=config.best_group(|g|g.id!=group.id&&ready_group(g,false),rng){
+        if let Some(next)=config.best_group(|g,_|g.id!=group.id&&ready_group(g,false),rng){
             if let Some(target)=group_target(next,false){return Decision::Switch(target);}
         }
         // A healthy member can still serve traffic if no other group satisfies its threshold.
@@ -495,7 +496,7 @@ fn decide_grouped(config:&Config,runtime:&Runtime,t:i64,current:&str,rng:&mut im
     if group_health.status==HealthStatus::Unknown&&config.is_primary(current){return Decision::Wait;}
     if t.saturating_sub(runtime.last_switch)<config.dwell_seconds as i64{return Decision::Stay;}
     let priority=config.group_priority(index);
-    if let Some(next)=config.best_group(|g|config.origins.iter().position(|x|x.id==g.id).is_some_and(|i|config.group_priority(i)<priority)&&ready_group(g,true),rng){
+    if let Some(next)=config.best_group(|g,rank|rank<priority&&ready_group(g,true),rng){
         if let Some(target)=group_target(next,true){return Decision::Switch(target);}
     }
     // Equal-priority groups keep the current selection until it fails.
@@ -554,6 +555,29 @@ mod group_selection_tests {
             h.observe(Sample{ts,ok,eligible,..Default::default()},cfg);
         }
         rt.health.insert(id.to_owned(),h);
+    }
+    #[test]
+    fn proxy_dns_members_must_share_an_address_family(){
+        for provider in [Provider::Esa,Provider::Cloudflare] {
+            let mut cfg=local_config();
+            cfg.provider=provider;
+            cfg.record_id="42".into();
+            cfg.zone_id=if provider==Provider::Esa{"12".into()}else{"a".repeat(32)};
+            for group in &mut cfg.origins {group.members[0].health_url="https://www.example.com/health".into();}
+            cfg.validate(&Credentials::default()).unwrap();
+            cfg.origins[1].members[0].target="2001:db8::1".into();
+            assert!(cfg.validate(&Credentials::default()).is_err());
+        }
+    }
+    #[test]
+    fn default_host_and_explicit_host_can_describe_the_same_check(){
+        let mut cfg=crate::tests::config();
+        for origin in &mut cfg.origins {origin.health_url="https://www.example.com/health".into();}
+        cfg.origins[0].connect_ip=cfg.origins[1].target.clone();
+        cfg.origins[0].host_header="WWW.example.com".into();
+        assert!(cfg.validate(&Credentials::default()).is_err());
+        cfg.origins[0].host_header="other.example.com".into();
+        cfg.validate(&Credentials::default()).unwrap();
     }
     #[test]
     fn equal_priority_selection_is_random_and_sticky(){

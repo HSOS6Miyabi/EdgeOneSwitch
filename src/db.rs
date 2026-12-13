@@ -4,7 +4,7 @@ use anyhow::{anyhow, ensure, Context, Result};
 use rand::{rngs::OsRng, RngCore};
 use serde::Serialize;
 use sqlx::{migrate::MigrateDatabase, Postgres, Sqlite, any::{AnyPoolOptions, AnyRow}, sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions}, AnyPool, Row, SqlitePool};
-use std::{path::Path, time::Duration};
+use std::{collections::HashMap, path::Path, sync::Arc, time::{Duration, Instant}};
 
 #[derive(Clone)]
 pub struct Vault(Aes256Gcm);
@@ -32,7 +32,27 @@ pub async fn bootstrap(path: &Path) -> Result<SqlitePool> {
     Ok(pool)
 }
 #[derive(Clone)]
-pub struct Db { pub pool: AnyPool, pub kind: String }
+pub struct Db {
+    pub pool: AnyPool,
+    pub kind: String,
+    schedules: Arc<tokio::sync::Mutex<Option<ScheduleCache>>>,
+}
+
+struct ScheduleCache {
+    loaded: Instant,
+    sites: HashMap<String, Schedule>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Schedule {
+    pub id: String,
+    pub enabled: bool,
+    pub interval: u64,
+    pub last_cycle: i64,
+    pub last_cloud_attempt: i64,
+    pub pending: bool,
+    pub updated_at: i64,
+}
 #[derive(Serialize)]
 pub struct Bucket { pub origin_id: String, pub ts: i64, pub total: i64, pub passed: i64, pub eligible: i64, pub avg_ms: i64, pub min_ms: i64, pub max_ms: i64 }
 #[derive(Serialize)]
@@ -76,6 +96,21 @@ async fn migrate(pool:&AnyPool,kind:&str)->Result<()> {
     tx.commit().await?;
     Ok(())
 }
+pub(crate) fn placeholders(rows: usize, columns: usize) -> String {
+    use std::fmt::Write;
+    let mut sql = String::with_capacity(rows * (columns * 5 + 2));
+    for row in 0..rows {
+        if row > 0 { sql.push(','); }
+        sql.push('(');
+        for col in 1..=columns {
+            if col > 1 { sql.push(','); }
+            write!(sql, "${}", row * columns + col).unwrap();
+        }
+        sql.push(')');
+    }
+    sql
+}
+
 impl Db {
     pub async fn connect(kind: &str, url: &str) -> Result<Self> {
         ensure!(database_kind(url)? == kind, "数据库连接地址与类型不符");
@@ -97,7 +132,7 @@ impl Db {
             sqlx::query("PRAGMA busy_timeout=5000").execute(&pool).await?;
         }
         migrate(&pool,kind).await.context("无法升级数据库结构")?;
-        Ok(Self { pool, kind: kind.into() })
+        Ok(Self { pool, kind: kind.into(), schedules: Arc::default() })
     }
     pub async fn reset_runtime(&self)->Result<()> {
         let mut tx=self.pool.begin().await?;
@@ -109,11 +144,40 @@ impl Db {
             sqlx::query("UPDATE op_sites SET runtime=$1 WHERE id=$2").bind(serde_json::to_string(&rt)?).bind(id).execute(&mut *tx).await?;
         }
         tx.commit().await?;
+        *self.schedules.lock().await=None;
         Ok(())
     }
     pub async fn list(&self) -> Result<Vec<Site>> {
         let rows = sqlx::query("SELECT id,config,secret,runtime FROM op_sites ORDER BY updated_at DESC,id").fetch_all(&self.pool).await?;
         rows.iter().map(|r| decode_site(r).map(|(s,_)| s)).collect()
+    }
+    pub async fn schedules(&self) -> Result<Vec<Schedule>> {
+        // The controller shares one schedule across all workers. A periodic reload also
+        // reconciles writes completed by the database after a caller was cancelled.
+        let mut cache=self.schedules.lock().await;
+        if let Some(current)=cache.as_ref().filter(|c|c.loaded.elapsed()<Duration::from_secs(60)){
+            return Ok(current.sites.values().cloned().collect());
+        }
+        #[derive(serde::Deserialize)]
+        struct Timing { enabled:bool, interval:u64 }
+        #[derive(Default,serde::Deserialize)]
+        #[serde(default)]
+        struct Progress { last_cycle:i64, last_cloud_attempt:i64, pending:Option<serde::de::IgnoredAny> }
+
+        let rows=sqlx::query("SELECT id,updated_at,config,runtime FROM op_sites").fetch_all(&self.pool).await?;
+        let mut sites=HashMap::with_capacity(rows.len());
+        for r in rows {
+            let id:String=r.try_get("id")?;
+            let cfg:Timing=serde_json::from_str(r.try_get("config")?)?;
+            let rt:Progress=serde_json::from_str(r.try_get("runtime")?)?;
+            sites.insert(id.clone(),Schedule {
+                id, updated_at:r.try_get("updated_at")?, enabled:cfg.enabled, interval:cfg.interval,
+                last_cycle:rt.last_cycle, last_cloud_attempt:rt.last_cloud_attempt, pending:rt.pending.is_some(),
+            });
+        }
+        let result=sites.values().cloned().collect();
+        *cache=Some(ScheduleCache{loaded:Instant::now(),sites});
+        Ok(result)
     }
     pub async fn get(&self, id: &str) -> Result<Option<(Site,String)>> {
         sqlx::query("SELECT id,config,secret,runtime FROM op_sites WHERE id=$1").bind(id).fetch_optional(&self.pool).await?.as_ref().map(decode_site).transpose()
@@ -121,11 +185,13 @@ impl Db {
     pub async fn create(&self, site: &Site, secret: &str) -> Result<()> {
         sqlx::query("INSERT INTO op_sites(id,resource_key,config,secret,runtime,updated_at) VALUES($1,$2,$3,$4,$5,$6)")
             .bind(&site.id).bind(site.config.resource_key()).bind(serde_json::to_string(&site.config)?).bind(secret).bind(serde_json::to_string(&site.runtime)?).bind(now()).execute(&self.pool).await?;
+        *self.schedules.lock().await=None;
         Ok(())
     }
     pub async fn update(&self, site: &Site, secret: &str) -> Result<()> {
         sqlx::query("UPDATE op_sites SET resource_key=$1,config=$2,secret=$3,runtime=$4,updated_at=$5 WHERE id=$6")
             .bind(site.config.resource_key()).bind(serde_json::to_string(&site.config)?).bind(secret).bind(serde_json::to_string(&site.runtime)?).bind(now()).bind(&site.id).execute(&self.pool).await?;
+        *self.schedules.lock().await=None;
         Ok(())
     }
     pub async fn delete(&self, site: &str) -> Result<()> {
@@ -134,21 +200,40 @@ impl Db {
         sqlx::query("DELETE FROM op_checks WHERE site_id=$1").bind(site).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM op_events WHERE site_id=$1").bind(site).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM op_sites WHERE id=$1").bind(site).execute(&mut *tx).await?;
-        tx.commit().await?; Ok(())
+        tx.commit().await?;
+        *self.schedules.lock().await=None;
+        Ok(())
     }
     pub async fn commit(&self, site: &str, rt: &Runtime, samples: &[(String,Sample)], events: &[Event]) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("UPDATE op_sites SET runtime=$1 WHERE id=$2").bind(serde_json::to_string(rt)?).bind(site).execute(&mut *tx).await?;
-        for (origin, s) in samples {
-            sqlx::query("INSERT INTO op_checks(site_id,origin_id,ts,ok,eligible,latency,status_code,detail) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(site_id,origin_id,ts) DO NOTHING")
-                .bind(site).bind(origin).bind(s.ts).bind(if s.ok {1i64} else {0i64}).bind(if s.eligible {1i64} else {0i64}).bind(s.latency).bind(s.status_code).bind(&s.detail).execute(&mut *tx).await?;
+        // Use numbered parameters on both backends, staying below SQLite's 999-variable limit.
+        for batch in samples.chunks(100) {
+            let sql = format!("INSERT INTO op_checks(site_id,origin_id,ts,ok,eligible,latency,status_code,detail) VALUES {} ON CONFLICT(site_id,origin_id,ts) DO NOTHING", placeholders(batch.len(), 8));
+            let mut query = sqlx::query(&sql);
+            for (origin, s) in batch {
+                query = query.bind(site).bind(origin).bind(s.ts).bind(i64::from(s.ok))
+                    .bind(i64::from(s.eligible)).bind(s.latency).bind(s.status_code).bind(&s.detail);
+            }
+            query.execute(&mut *tx).await?;
         }
-        for e in events {
-            sqlx::query("INSERT INTO op_events(id,site_id,ts,kind,message,from_origin,to_origin,request_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
-                .bind(&e.id).bind(&e.site_id).bind(e.ts).bind(&e.kind).bind(&e.message).bind(&e.from_origin).bind(&e.to_origin).bind(&e.request_id).execute(&mut *tx).await?;
+        for batch in events.chunks(100) {
+            let sql = format!("INSERT INTO op_events(id,site_id,ts,kind,message,from_origin,to_origin,request_id) VALUES {}", placeholders(batch.len(), 8));
+            let mut query = sqlx::query(&sql);
+            for e in batch {
+                query = query.bind(&e.id).bind(&e.site_id).bind(e.ts).bind(&e.kind).bind(&e.message)
+                    .bind(&e.from_origin).bind(&e.to_origin).bind(&e.request_id);
+            }
+            query.execute(&mut *tx).await?;
         }
         if !events.is_empty(){crate::notifications::enqueue(&mut tx,site,events).await?;}
-        tx.commit().await?; Ok(())
+        tx.commit().await?;
+        if let Some(entry)=self.schedules.lock().await.as_mut().and_then(|c|c.sites.get_mut(site)){
+            entry.last_cycle=rt.last_cycle;
+            entry.last_cloud_attempt=rt.last_cloud_attempt;
+            entry.pending=rt.pending.is_some();
+        }
+        Ok(())
     }
     pub async fn metrics(&self) -> Result<Vec<Metric>> {
         let rows = sqlx::query("SELECT site_id,COUNT(*) AS total,CAST(SUM(ok) AS BIGINT) AS passed,CAST(AVG(latency) AS BIGINT) AS avg_ms FROM op_checks WHERE origin_id='@public' AND ts >= $1 GROUP BY site_id").bind(now()-86400).fetch_all(&self.pool).await?;
