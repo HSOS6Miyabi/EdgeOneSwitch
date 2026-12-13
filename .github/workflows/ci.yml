@@ -43,6 +43,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: linux-${{ matrix.arch }}-bookworm
+          cache-on-failure: true
       - name: Install integration test utilities
         run: apt-get update && apt-get install -y --no-install-recommends python3 nodejs
       - name: Test release profile

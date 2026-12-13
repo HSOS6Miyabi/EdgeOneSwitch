@@ -64,8 +64,14 @@ async fn migrate(pool:&AnyPool,kind:&str)->Result<()> {
     sqlx::query("INSERT INTO op_schema_version(id,version) VALUES(1,0) ON CONFLICT(id) DO NOTHING").execute(&mut *tx).await?;
     let version:i64=sqlx::query_scalar("SELECT version FROM op_schema_version WHERE id=1").fetch_one(&mut *tx).await?;
     ensure!((0..=SCHEMA_VERSION).contains(&version),"数据库结构版本高于当前程序支持的版本");
-    if version<1 {sqlx::raw_sql(include_str!("schema.sql")).execute(&mut *tx).await?;}
-    if version<2 {sqlx::raw_sql(include_str!("migrations/002_report_index.sql")).execute(&mut *tx).await?;}
+    for (number,source) in [(1,include_str!("schema.sql")),(2,include_str!("migrations/002_report_index.sql"))] {
+        if version<number {
+            // Each migration consists of standalone DDL/DML statements.
+            for statement in source.split(';').map(str::trim).filter(|s|!s.is_empty()) {
+                sqlx::query(statement).execute(&mut *tx).await?;
+            }
+        }
+    }
     sqlx::query("UPDATE op_schema_version SET version=$1 WHERE id=1").bind(SCHEMA_VERSION).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(())
