@@ -39,3 +39,40 @@ fn direct_connection_config_validation() {
     assert!(!allowed_probe_ip("169.254.169.254".parse().unwrap()));
     assert!(!allowed_probe_ip("::ffff:169.254.169.254".parse().unwrap()));
 }
+
+#[test]
+fn restart_requires_fresh_health_and_preserves_pending() {
+    let c=config();
+    let mut r=Runtime{active:Some(c.origins[2].id.clone()),last_switch:100,last_cloud:110,last_cloud_attempt:110,..Default::default()};
+    for t in [100,105,110] { for i in 0..3 { update(&mut r,&c,i,t,true,false); } }
+    r.reset_observations();
+    assert_eq!(r.last_cloud_attempt,0);
+    assert_eq!(r.last_switch,100);
+    assert_eq!(decide(&c,&r,111),Decision::Wait);
+    for t in [115,120,125] { for i in 0..3 { update(&mut r,&c,i,t,true,false); } }
+    assert_eq!(decide(&c,&r,125),Decision::Switch(c.origins[0].id.clone()));
+    r.pending=Some(Pending{from:c.origins[2].id.clone(),to:c.origins[0].id.clone(),since:125,request_id:"request".into()});
+    r.reset_observations();
+    assert!(r.pending.is_some());
+    assert_eq!(decide(&c,&r,130),Decision::Wait);
+}
+#[tokio::test]
+async fn migrates_existing_sqlite() {
+    sqlx::any::install_default_drivers();
+    let dir=std::env::temp_dir().join(format!("originpilot-{}",id()));
+    std::fs::create_dir(&dir).unwrap();
+    let url=format!("sqlite://{}/database.sqlite?mode=rwc",dir.display());
+    let db=Db::connect("sqlite",&url).await.unwrap();
+    let version:i64=sqlx::query_scalar("SELECT version FROM op_schema_version WHERE id=1").fetch_one(&db.pool).await.unwrap();
+    assert_eq!(version,2);
+    sqlx::query("DROP INDEX op_checks_site_time").execute(&db.pool).await.unwrap();
+    sqlx::query("DROP TABLE op_schema_version").execute(&db.pool).await.unwrap();
+    db.set_retention(42).await.unwrap();
+    db.pool.close().await;
+    let db=Db::connect("sqlite",&url).await.unwrap();
+    assert_eq!(db.retention().await.unwrap(),42);
+    let version:i64=sqlx::query_scalar("SELECT version FROM op_schema_version WHERE id=1").fetch_one(&db.pool).await.unwrap();
+    assert_eq!(version,2);
+    db.pool.close().await;
+    std::fs::remove_dir_all(dir).unwrap();
+}

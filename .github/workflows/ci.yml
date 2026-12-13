@@ -54,6 +54,7 @@ jobs:
           node --check web/app.js
           python3 tests/sqlite_schema.py
           python3 tests/integration.py target/release/originpilot
+          python3 tests/environment.py target/release/originpilot
       - name: Prepare executable for publication
         run: |
           mkdir -p dist/linux-${{ matrix.arch }}
@@ -87,7 +88,7 @@ jobs:
           tag="v${version}-build.${GITHUB_RUN_NUMBER}"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           test -n "$DOCKER_USERNAME"
-          image="${DOCKER_USERNAME,,}/edgeoneswitch"
+          image="kenvix/originpilot"
           echo "image=$image" >> "$GITHUB_OUTPUT"
           mkdir release
           for arch in amd64 arm64; do

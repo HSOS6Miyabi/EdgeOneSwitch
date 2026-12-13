@@ -3,7 +3,7 @@ use aes_gcm::{aead::{Aead, KeyInit, Payload}, Aes256Gcm, Nonce};
 use anyhow::{anyhow, ensure, Context, Result};
 use rand::{rngs::OsRng, RngCore};
 use serde::Serialize;
-use sqlx::{any::{AnyPoolOptions, AnyRow}, sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions}, AnyPool, Row, SqlitePool};
+use sqlx::{migrate::MigrateDatabase, Postgres, Sqlite, any::{AnyPoolOptions, AnyRow}, sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions}, AnyPool, Row, SqlitePool};
 use std::{path::Path, time::Duration};
 
 #[derive(Clone)]
@@ -49,18 +49,61 @@ fn decode_site(row: &AnyRow) -> Result<(Site, String)> {
 fn event_row(r: &AnyRow) -> Result<Event> {
     Ok(Event { id: r.try_get("id")?, site_id: r.try_get("site_id")?, ts: r.try_get("ts")?, kind: r.try_get("kind")?, message: r.try_get("message")?, from_origin: r.try_get("from_origin")?, to_origin: r.try_get("to_origin")?, request_id: r.try_get("request_id")? })
 }
+pub fn database_kind(url:&str)->Result<&'static str> {
+    if url.starts_with("sqlite:") { Ok("sqlite") }
+    else if url.starts_with("postgres://") || url.starts_with("postgresql://") { Ok("postgresql") }
+    else { Err(anyhow!("数据库连接地址必须使用 sqlite:、postgres: 或 postgresql:")) }
+}
+const SCHEMA_VERSION:i64=2;
+async fn migrate(pool:&AnyPool,kind:&str)->Result<()> {
+    let mut tx=pool.begin().await?;
+    if kind=="postgresql" {
+        sqlx::query("SELECT pg_advisory_xact_lock(418027310214)").execute(&mut *tx).await?;
+    }
+    sqlx::query("CREATE TABLE IF NOT EXISTS op_schema_version (id BIGINT PRIMARY KEY CHECK (id=1), version BIGINT NOT NULL)").execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO op_schema_version(id,version) VALUES(1,0) ON CONFLICT(id) DO NOTHING").execute(&mut *tx).await?;
+    let version:i64=sqlx::query_scalar("SELECT version FROM op_schema_version WHERE id=1").fetch_one(&mut *tx).await?;
+    ensure!((0..=SCHEMA_VERSION).contains(&version),"数据库结构版本高于当前程序支持的版本");
+    if version<1 {sqlx::raw_sql(include_str!("schema.sql")).execute(&mut *tx).await?;}
+    if version<2 {sqlx::raw_sql(include_str!("migrations/002_report_index.sql")).execute(&mut *tx).await?;}
+    sqlx::query("UPDATE op_schema_version SET version=$1 WHERE id=1").bind(SCHEMA_VERSION).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
 impl Db {
     pub async fn connect(kind: &str, url: &str) -> Result<Self> {
-        ensure!(matches!(kind,"sqlite"|"postgresql"), "数据库类型无效");
-        ensure!(if kind == "sqlite" { url.starts_with("sqlite:") } else { url.starts_with("postgres://") || url.starts_with("postgresql://") }, "数据库连接地址格式无效");
-        let pool = AnyPoolOptions::new().max_connections(if kind == "sqlite" {1} else {8}).acquire_timeout(Duration::from_secs(10)).connect(url).await.context("无法连接数据库")?;
+        ensure!(database_kind(url)? == kind, "数据库连接地址与类型不符");
+        if kind == "sqlite" && !url.contains(":memory:") && !Sqlite::database_exists(url).await? {
+            Sqlite::create_database(url).await.context("无法创建 SQLite 数据库")?;
+        }
+        let options = || AnyPoolOptions::new().max_connections(if kind == "sqlite" {1} else {8}).acquire_timeout(Duration::from_secs(10));
+        let pool = match options().connect(url).await {
+            Ok(pool) => pool,
+            Err(e) if kind == "postgresql" && e.as_database_error().and_then(|d| d.code()).as_deref() == Some("3D000") => {
+                Postgres::create_database(url).await.context("无法创建 PostgreSQL 数据库，请检查 CREATEDB 权限")?;
+                options().connect(url).await.context("无法连接新建数据库")?
+            }
+            Err(e) => return Err(e).context("无法连接数据库"),
+        };
         if kind == "sqlite" {
             sqlx::query("PRAGMA journal_mode=WAL").execute(&pool).await?;
             sqlx::query("PRAGMA foreign_keys=ON").execute(&pool).await?;
             sqlx::query("PRAGMA busy_timeout=5000").execute(&pool).await?;
         }
-        sqlx::raw_sql(include_str!("schema.sql")).execute(&pool).await.context("无法初始化数据表")?;
+        migrate(&pool,kind).await.context("无法升级数据库结构")?;
         Ok(Self { pool, kind: kind.into() })
+    }
+    pub async fn reset_runtime(&self)->Result<()> {
+        let mut tx=self.pool.begin().await?;
+        let rows=sqlx::query("SELECT id,runtime FROM op_sites").fetch_all(&mut *tx).await?;
+        for row in rows {
+            let id:String=row.try_get("id")?;
+            let mut rt:Runtime=serde_json::from_str(&row.try_get::<String,_>("runtime")?)?;
+            rt.reset_observations();
+            sqlx::query("UPDATE op_sites SET runtime=$1 WHERE id=$2").bind(serde_json::to_string(&rt)?).bind(id).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
     pub async fn list(&self) -> Result<Vec<Site>> {
         let rows = sqlx::query("SELECT id,config,secret,runtime FROM op_sites ORDER BY updated_at DESC,id").fetch_all(&self.pool).await?;

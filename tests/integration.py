@@ -56,6 +56,13 @@ def run(binary, kind, db_url=''):
                 sid=api('/api/sites','POST',cfg)['id']; p=[o['id'] for o in cfg['origins']]
                 def runtime(): return next(s['runtime'] for s in api('/api/overview')['sites'] if s['id']==sid)
                 wait(lambda: runtime().get('status')=='primary')
+                assert api('/api/sites/'+sid+'/enable','PUT',{'enabled':False})['enabled'] is False
+                before=runtime()
+                check=api('/api/sites/'+sid+'/probe','POST',{})
+                assert len(check['origins'])==3 and all(o['sample']['ok'] for o in check['origins'])
+                assert runtime()['health']==before['health']
+                assert api('/api/sites/'+sid+'/enable','PUT',{'enabled':True})['enabled'] is True
+                wait(lambda: runtime().get('status')=='primary')
                 origins[0].response=(503,True)
                 wait(lambda:runtime().get('health',{}).get(p[0],{}).get('status')=='suppressed')
                 assert runtime()['active']==p[0]

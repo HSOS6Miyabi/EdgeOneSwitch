@@ -295,6 +295,13 @@ pub struct Runtime {
     pub status: String,
     pub cloud_error: String,
 }
+impl Runtime {
+    pub fn reset_observations(&mut self) {
+        self.health.clear(); self.public=None; self.last_cycle=0;
+        self.last_cloud=0; self.last_cloud_attempt=0; self.cloud_error.clear();
+        self.status=if self.pending.is_some(){"switching"}else{"waiting"}.into();
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Decision { Stay, NoHealthy, Wait, Switch(String) }
 

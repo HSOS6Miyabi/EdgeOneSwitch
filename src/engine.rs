@@ -160,7 +160,7 @@ pub async fn cycle(app:Arc<App>,db:Db,site_id:String)->Result<()> {
     let t=now();let mut observed=None;
     if cfg.mode==Mode::Automatic || rt.pending.is_some(){
         let refresh=if rt.pending.is_some(){5}else{30};
-        if t.saturating_sub(rt.last_cloud_attempt)>=refresh {observed=sync_cloud(&app,&site_id,cfg,&mut rt,&creds,&mut events).await;}
+        if rt.last_cloud_attempt==0 || t.saturating_sub(rt.last_cloud_attempt)>=refresh {observed=sync_cloud(&app,&site_id,cfg,&mut rt,&creds,&mut events).await;}
     }else if cfg.mode==Mode::Simulation && rt.active.is_none(){rt.active=cfg.origins.first().map(|o|o.id.clone());rt.observed_target=cfg.origins.first().map(|o|o.target.clone()).unwrap_or_default();}
     else if cfg.mode==Mode::Monitor{rt.active=None;rt.observed_target.clear();}
     let old_status=rt.status.clone();

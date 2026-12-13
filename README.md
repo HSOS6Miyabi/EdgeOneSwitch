@@ -12,19 +12,41 @@ cargo build --release
 ```
 
 ```bash
-docker build -t originpilot:local .
+docker pull kenvix/originpilot:latest
 docker volume create originpilot-data
 docker run -d --name originpilot --restart unless-stopped \
   -p 127.0.0.1:8080:8080 \
-  -v originpilot-data:/data originpilot:local
+  -v originpilot-data:/data kenvix/originpilot:latest
 docker logs originpilot
 ```
 
-打开 `http://127.0.0.1:8080`，在初始化界面输入启动日志中的一次性令牌、设置管理员密码，并选择 SQLite 或 PostgreSQL。PostgreSQL 需要提前创建数据库并授予建表及读写权限，连接地址在初始化界面填写，例如 `postgresql://user:password@host:5432/originpilot`。站点、云平台凭据、检查策略、源站优先级和历史保留时间均通过 Web 界面管理。
+打开 `http://127.0.0.1:8080`，在初始化界面输入启动日志中的一次性令牌、设置管理员密码，并选择 SQLite 或 PostgreSQL。PostgreSQL 连接地址在初始化界面填写，例如 `postgresql://user:password@host:5432/originpilot`。站点、云平台凭据、检查策略、源站优先级和历史保留时间均通过 Web 界面管理。
 
 通过 HTTPS 反向代理提供远程管理服务；此时可设置 `ORIGINPILOT_SECURE_COOKIE=1`。`ORIGINPILOT_LISTEN` 和 `ORIGINPILOT_DATA` 分别控制监听地址和持久化数据目录，默认值为 `0.0.0.0:8080` 和 `./data`。运行镜像使用 `/data`，进程以 UID/GID 10001 运行。若使用宿主机目录挂载，请提前授予相应读写权限。
 
 请部署单个管理实例；同一套站点配置应由唯一控制器管理。即使监控数据存放在 PostgreSQL 中，也须持久化本地数据目录，保存安装信息和用于加密凭据的主密钥。备份时同时保存数据库和该目录，并限制其访问权限。健康检查可访问部署环境中的内部源站，管理界面仅向可信管理员开放。
+
+### 环境变量部署
+
+| 环境变量 | 说明 |
+| --- | --- |
+| `ORIGINPILOT_DATABASE_URL` | SQLite 或 PostgreSQL 连接地址；启动时自动创建数据库并执行版本迁移，优先于安装向导保存的地址。 |
+| `ORIGINPILOT_ADMIN_PASSWORD` | 可选。首次安装时与数据库环境变量同时使用，自动创建管理员，密码至少 12 字节。已有安装不会因该变量而修改密码。 |
+| `ORIGINPILOT_DATA` | 安装信息和加密密钥目录，必须持久化。 |
+| `ORIGINPILOT_LISTEN` | HTTP 监听地址。 |
+| `ORIGINPILOT_SECURE_COOKIE` | HTTPS 反向代理下设置为 1。 |
+
+```bash
+docker run -d --name originpilot --restart unless-stopped \
+  -p 127.0.0.1:8080:8080 \
+  -v originpilot-data:/data \
+  -e ORIGINPILOT_DATABASE_URL='sqlite:///data/originpilot.sqlite?mode=rwc' \
+  kenvix/originpilot:latest
+```
+
+PostgreSQL 示例：`postgresql://user:password@host:5432/originpilot`。目标数据库不存在时，账号须有 CREATEDB 权限及访问维护数据库的权限；现有数据库只需要建表、升级结构和读写权限。SQLite 文件的父目录须存在且可写。数据库连接失败时服务终止启动，不会改用另一数据库。
+
+未设置管理员密码环境变量时，首次启动自动准备数据库，管理员仍通过一次性令牌完成 Web 初始化。已经初始化的服务可使用环境变量覆盖数据库连接地址；该覆盖只在变量存在时生效。不同数据库之间不会自动复制数据。请同时保存数据目录和数据库备份，尤其是加密密钥。
 
 ## 云平台
 
@@ -58,6 +80,8 @@ EdgeOne 使用 ZoneId 与加速域名；ESA 使用 RecordId、加速域名及对
 - 没有已确认健康的其他源站时保持现有配置，并记录事件。
 - 自动模式下先读取云端源站、保存待确认的切换记录，然后修改源站，随后再次读取云端配置确认。遇到请求超时或其他异常时先查询当前配置，避免重复修改。
 - 云端配置确认与公网恢复分别记录。边缘节点的实际配置生效时间由云平台决定。
+- 服务启动时重新检查所有源站并查询云端，保留待确认的切换请求及最近切换时间。当前使用备用源站时，主源站达到健康确认条件即可回切。
+- 站点总览可直接暂停或启用监视；暂停后仍会确认此前已提交的切换请求。报告页的“立即检查源站”仅发起独立检查，不改变调度状态和历史统计。
 
 ## 自定义故障条件
 
@@ -94,4 +118,4 @@ python3 tests/integration.py target/release/originpilot
 
 设置 `TEST_POSTGRES_URL` 可同时运行 PostgreSQL 数据库及服务集成测试。`tests/frontend.py` 使用 Python Playwright 和 Chromium 执行界面测试，`CHROMIUM_PATH` 可指定浏览器路径。
 
-GitHub Actions 在 `main` 分支提交和手动触发时构建 Linux amd64、arm64，运行测试，并上传各架构的可执行文件。发布任务下载并复用这些构建产物，生成带 SHA-256 校验文件的 GitHub Release 和 Docker Hub 多架构镜像。Pull Request 只执行构建与测试。镜像发布需要仓库 Secret `DOCKER_USERNAME` 和 `DOCKER_PASSWORD`，镜像名称为 `<DOCKER_USERNAME>/edgeoneswitch`，包含 `latest`、版本及构建号、提交 SHA 三类标签。
+GitHub Actions 在 `main` 分支提交和手动触发时构建 Linux amd64、arm64，运行测试，并上传各架构的可执行文件。发布任务下载并复用这些构建产物，生成带 SHA-256 校验文件的 GitHub Release 和 Docker Hub 多架构镜像。Pull Request 只执行构建与测试。镜像发布需要仓库 Secret `DOCKER_USERNAME` 和 `DOCKER_PASSWORD`，镜像名称为 `kenvix/originpilot`，包含 `latest`、版本及构建号、提交 SHA 三类标签。
