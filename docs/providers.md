@@ -32,7 +32,7 @@ OriginPilot 管理云端已经存在的加速实例和普通公网 DNS 记录。
 
 使用 TC3 签名访问 teo.tencentcloudapi.com，API 版本为 2022-09-01。当前支持 IP_DOMAIN 类型的普通 IPv4、IPv6 和域名源站；旧版 BackupOrigin 配置会被拒绝。已有原生负载均衡、源站组或规则引擎改写回源的站点，应先确认实际回源方式；直接源站模式只修改域名的普通源站配置；组模式支持直接引用的同站点源站组，见 [源站组指南](origin-groups.md)。
 
-在腾讯云 CAM 中为专用账号授权上述动作；使用 CAM 控制台的策略生成器确认具体资源权限。切换时提交 OriginInfo，并保留读取到的 HostHeader（若填写独立回源 Host，则使用指定值）；不主动修改回源端口和协议。
+在腾讯云 CAM 中为专用账号授权上述动作；使用 CAM 控制台的策略生成器确认具体资源权限。切换时提交 OriginInfo，并保留读取到的 HostHeader（若填写独立回源 Host，则使用指定值）；回源协议保持原设置；在直接源站或本地源站组模式下，可为每个候选源站分别设置 HTTP 和 HTTPS 回源端口。
 
 官方文档：[查询加速域名](https://cloud.tencent.com/document/api/1552/86336)、[修改加速域名](https://cloud.tencent.com/document/api/1552/86335)、[查询源站组](https://cloud.tencent.com/document/api/1552/80594)、[修改源站组](https://cloud.tencent.com/document/api/1552/80592)。
 
@@ -49,7 +49,7 @@ OriginPilot 管理云端已经存在的加速实例和普通公网 DNS 记录。
 
 API 地址为 cdn.tencentcloudapi.com，版本为 2018-06-06。普通单 IPv4 或域名源站受支持。适配器拒绝检测到的备用源站、分路径源站及分地区源站配置，修改时保留原有 Origin 对象中的回源协议、Host 和端口等字段。
 
-候选源站地址不填写端口和权重，控制器从现有源站读取这些属性，包括省略端口的 `IP::权重` 格式。读取云端配置时会检查所有候选源站与现有回源属性的兼容性。若已有 IP 权重配置而计划切换到域名，先调整为兼容的普通源站配置。当前不支持此平台的 IPv6 回源。
+候选源站地址仅填写 IP 或域名。IPv4 源站可单独填写回源端口；权重及未指定的端口沿用云端设置，包括省略端口的 `IP::权重` 格式。设置自定义端口要求云端回源协议为固定 HTTP 或 HTTPS。读取云端配置时会检查所有候选源站与现有回源属性的兼容性。若已有 IP 权重配置而计划切换到域名，先调整为兼容的普通源站配置。当前不支持此平台的 IPv6 回源。
 
 官方文档：[DescribeDomainsConfig](https://cloud.tencent.com/document/api/228/41117)、[UpdateDomainConfig](https://cloud.tencent.com/document/api/228/41116)。
 
@@ -83,7 +83,7 @@ API 地址为 cdn.tencentcloudapi.com，版本为 2018-06-06。普通单 IPv4 �
 | 查询动作 | cdn:DescribeCdnDomainDetail |
 | 修改动作 | cdn:ModifyCdnDomain |
 
-使用 cdn.aliyuncs.com，API 版本为 2018-05-10。支持单个启用的普通 IP 或域名源站。通过 Sources 参数修改目标地址并保留原端口、优先级、权重。既有多源站配置将被拒绝；OSS 和其他特殊源站不受支持。
+使用 cdn.aliyuncs.com，API 版本为 2018-05-10。支持单个启用的普通 IP 或域名源站。通过 Sources 参数修改目标地址和已指定的回源端口，保留优先级和权重。设置端口时还查询 DescribeCdnDomainConfigs，拒绝存在独立回源端口或协议规则的配置。既有多源站配置将被拒绝；OSS 和其他特殊源站不受支持。
 
 官方文档：[DescribeCdnDomainDetail](https://help.aliyun.com/zh/cdn/developer-reference/api-cdn-2018-05-10-describecdndomaindetail)、[ModifyCdnDomain](https://help.aliyun.com/zh/cdn/developer-reference/api-cdn-2018-05-10-modifycdndomain)。
 
@@ -169,7 +169,7 @@ IAM 授权时在官方接口文档的授权信息中查看 cdn:configuration:que
 | 查询 | GET https://api.bunny.net/pullzone/{id} |
 | 修改 | POST https://api.bunny.net/pullzone/{id} |
 
-在 bunny.net 控制台创建普通 HTTP/HTTPS Pull Zone，取得数字 ID 和能读取、更新该 Pull Zone 的 API Key。目标 Pull Zone 必须已启用，且 API 返回的 OriginType 为 0（普通 URL 源站）。控制器修改 OriginUrl 的主机部分，保留协议、端口和路径；候选源站可以使用 IP 或域名。原 URL 不得包含用户凭据、查询参数和片段。
+在 bunny.net 控制台创建普通 HTTP/HTTPS Pull Zone，取得数字 ID 和能读取、更新该 Pull Zone 的 API Key。目标 Pull Zone 必须已启用，且 API 返回的 OriginType 为 0（普通 URL 源站）。控制器修改 OriginUrl 的主机及已指定的端口，保留协议和路径；候选源站可以使用 IP 或域名。原 URL 不得包含用户凭据、查询参数和片段。
 
 DNS 加速、Storage Zone、Load Balancer、Push Zone、Stream Library、特殊源站、AWS 回源签名、脚本和修改回源的边缘规则不属于普通 Pull Zone 管理范围。资源发现仅列出符合普通 URL 源站要求的 Pull Zone。程序对可识别的特殊配置执行检查；部署者应另外核对该 Pull Zone 的 Edge Rules。API Key 可能具有较广的账号权限，应限制其存储与使用范围。
 
@@ -195,7 +195,7 @@ CloudFront 接入地址示例 d123example.cloudfront.net；EdgeOne 接入地址�
 | AWS Route 53 | Hosted Zone ID、记录类型 | IAM Access Key | ListHostedZones、GetHostedZone、ListResourceRecordSets | ChangeResourceRecordSets |
 
 - 支持单值 A、AAAA、CNAME，所有候选源站必须与所选记录类型一致。主域名本身可通过 `@` 主机记录管理，子域名使用其完整名称。
-- Cloudflare DNS 只管理未开启代理的记录，并要求同一名称仅有一条普通地址记录。已开启代理的记录使用原有 Cloudflare 供应商。
+- Cloudflare DNS 只管理未开启代理的记录，允许同一名称分别管理一条 A 和一条 AAAA 记录；同名同类型存在多条记录或任一同名地址记录开启代理时拒绝更新。已开启代理的记录使用原有 Cloudflare 供应商。
 - DNSPod 和阿里云 DNS 只管理默认解析线路内的普通记录。若同名同类型存在多条启用记录，程序拒绝更新。DNSPod 已配置权重或服务商健康监控的记录，以及阿里云 DNS 已锁定或启用权重负载均衡的记录不在管理范围内。
 - Route 53 仅支持 AWS 国际站的公网 Hosted Zone、简单路由和单值记录集，不支持 Alias、原生健康检查或其他路由策略。更新采用同一事务内删除原记录集、创建新记录集的方式，保留名称、类型和 TTL。
 - DNSPod 使用 TC3-HMAC-SHA256（API 2021-03-23），仅修改 `value` 字段。阿里云 DNS 使用 ACS3-HMAC-SHA256（API 2015-01-09），提交原主机记录、线路和 TTL。Cloudflare 仅提交 `content`。Route 53 使用 AWS Signature Version 4（`us-east-1/route53`）。
@@ -208,3 +208,20 @@ CloudFront 接入地址示例 d123example.cloudfront.net；EdgeOne 接入地址�
 - [DNSPod DescribeRecordList](https://cloud.tencent.com/document/api/1427/56166)、[ModifyRecordFields](https://cloud.tencent.com/document/api/1427/83364)
 - [阿里云 DNS API 概览](https://www.alibabacloud.com/help/zh/dns/api-alidns-2015-01-09-overview)、[官方 Go SDK](https://github.com/alibabacloud-go/alidns-20150109)
 - [Route 53 ListResourceRecordSets](https://docs.aws.amazon.com/Route53/latest/APIReference/API_ListResourceRecordSets.html)、[ChangeResourceRecordSets](https://docs.aws.amazon.com/Route53/latest/APIReference/API_ChangeResourceRecordSets.html)
+
+## 12. 供应商特有的回源端口和 DNS 记录类型
+
+| 供应商 | 每个候选源站的可选回源端口 | API 字段 |
+| --- | --- | --- |
+| EdgeOne（直接源站、本地源站组） | HTTP、HTTPS | HttpOriginPort、HttpsOriginPort |
+| 腾讯云 CDN（IPv4） | 回源端口 | Origin.Origins 的 IP:端口[:权重] |
+| 阿里云 CDN | 回源端口 | Sources.port |
+| 华为云 CDN | HTTP、HTTPS | sources.http_port、sources.https_port |
+| AWS CloudFront | HTTP、HTTPS（80、443 或 1024–65535） | CustomOriginConfig.HTTPPort、HTTPSPort |
+| bunny.net | 回源端口 | OriginUrl 的端口部分 |
+
+端口留空时保留云端设置。同一端口字段须为所有候选源站填写，或全部留空。启用自动切换前，当前云端源站的端口须与对应候选项一致；切换确认时同时检查地址和已配置的端口。回源协议维持供应商现有设置，独立健康检查的协议和端口由健康检查 URL 指定。ESA 的自定义端口列表以及 Cloudflare 的 Origin Rules 仍由原平台独立配置，原生 EdgeOne 源站组的端口也由供应商管理。
+
+所有普通 DNS 供应商均提供显式的 A、AAAA、CNAME 选择，资源发现会导入记录类型。A 仅接受 IPv4，AAAA 仅接受 IPv6，CNAME 仅接受域名。旧版配置自动根据原候选地址推导类型。DNS 记录类型在切换时保持不变，不设置 CDN 回源端口。
+
+官方文档：[EdgeOne 修改加速域名](https://cloud.tencent.com/document/product/1552/86335)、[腾讯云 CDN Origin 数据结构](https://cloud.tencent.com/document/api/228/30987)、[阿里云 CDN 回源端口及协议配置](https://help.aliyun.com/zh/cdn/user-guide/configure-the-origin-protocol-policy/)、[CloudFront Origin settings](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/DownloadDistValuesOrigin.html)、[华为云 CDN 修改域名配置](https://support.huaweicloud.com/api-cdn/UpdateDomainFullConfig.html)。

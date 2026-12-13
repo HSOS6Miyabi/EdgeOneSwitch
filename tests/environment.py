@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Verify database provisioning, first-run configuration, and restart."""
-import http.cookiejar, json, os, pathlib, socket, sqlite3, subprocess, sys, tempfile, time, urllib.error, urllib.request, uuid
+import http.cookiejar, json, os, pathlib, re, socket, sqlite3, subprocess, sys, tempfile, time, urllib.error, urllib.request, uuid
 
-MIGRATIONS = pathlib.Path(__file__).resolve().parents[1] / 'src' / 'migrations'
-SCHEMA_VERSION = max([1] + [int(path.name.split('_', 1)[0]) for path in MIGRATIONS.glob('[0-9]*_*.sql')])
+SCHEMA_VERSION = int(re.search(r'const SCHEMA_VERSION:i64=(\d+);', (pathlib.Path(__file__).resolve().parents[1] / 'src' / 'db.rs').read_text()).group(1))
 
 def verify_schema(path):
     with sqlite3.connect(path) as db:

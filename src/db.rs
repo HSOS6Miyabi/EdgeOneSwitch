@@ -83,7 +83,7 @@ pub fn database_kind(url:&str)->Result<&'static str> {
     else if url.starts_with("postgres://") || url.starts_with("postgresql://") { Ok("postgresql") }
     else { Err(anyhow!("数据库连接地址必须使用 sqlite:、postgres: 或 postgresql:")) }
 }
-const SCHEMA_VERSION:i64=6;
+const SCHEMA_VERSION:i64=7;
 async fn migrate(pool:&AnyPool,kind:&str)->Result<()> {
     let mut tx=pool.begin().await?;
     if kind=="postgresql" {
@@ -99,6 +99,17 @@ async fn migrate(pool:&AnyPool,kind:&str)->Result<()> {
             for statement in source.split(';').map(str::trim).filter(|s|!s.is_empty()) {
                 sqlx::query(statement).execute(&mut *tx).await?;
             }
+        }
+    }
+    if version<7{
+        let rows=sqlx::query("SELECT s.id,s.config,o.username FROM op_sites s JOIN op_site_owners o ON o.site_id=s.id WHERE s.resource_key LIKE 'cloudflare:%' OR s.resource_key LIKE 'user:%:cloudflare:%'").fetch_all(&mut *tx).await?;
+        for row in rows{
+            let cfg:Config=serde_json::from_str(&row.try_get::<String,_>("config")?)?;
+            if cfg.provider!=crate::model::Provider::CloudflareDns{continue;}
+            let owner:String=row.try_get("username")?;
+            let key=cfg.resource_key();
+            let key=if owner=="admin"||cfg.mode==Mode::Automatic{key}else{format!("user:{owner}:{key}")};
+            sqlx::query("UPDATE op_sites SET resource_key=$1 WHERE id=$2").bind(key).bind(row.try_get::<String,_>("id")?).execute(&mut *tx).await?;
         }
     }
     sqlx::query("UPDATE op_schema_version SET version=$1 WHERE id=1").bind(SCHEMA_VERSION).execute(&mut *tx).await?;
