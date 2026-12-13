@@ -58,6 +58,7 @@ def run(binary, kind, db_url=''):
                 instances={sid:p}
                 for provider in ('esa','tencent_cdn','alibaba_cdn','cloudflare','cloudfront','huawei_cdn','bunny'):
                     clone=copy.deepcopy(cfg);clone.update(name=provider,provider=provider,record_id='4321',public_url=f'http://www.example.invalid:{public_edge.server_port}/health',public_target='127.0.0.4')
+                    if provider=='esa':clone.update(zone_id='1234')
                     if provider=='alibaba_cdn':clone.update(website='API',domain='api.example.com')
                     if provider=='cloudflare':clone.update(zone_id='a'*32,secret_key='integration-test-token')
                     if provider=='bunny':clone.update(record_id='42',secret_key='integration-test-token')
@@ -66,7 +67,19 @@ def run(binary, kind, db_url=''):
                         clone.update(zone_id='E123ABC')
                         for i,origin in enumerate(clone['origins']):origin.update(target=f'origin{i}.example.net',connect_ip=f'127.0.0.{i+1}')
                     for origin in clone['origins']:origin['id']=str(uuid.uuid4())
-                    other=api('/api/sites','POST',clone)['id'];instances[other]=[o['id'] for o in clone['origins']]
+                    if provider=='esa':
+                        invalid=copy.deepcopy(clone);invalid['zone_id']='zone-invalid'
+                        try:
+                            api('/api/sites','POST',invalid)
+                        except urllib.error.HTTPError as e:
+                            assert e.code==400 and 'SiteId' in json.load(e)['error']
+                        else:
+                            raise AssertionError('ESA accepted an invalid SiteId')
+                    try:
+                        other=api('/api/sites','POST',clone)['id']
+                    except urllib.error.HTTPError as e:
+                        raise AssertionError(f"{provider}: HTTP {e.code}: {e.read().decode('utf-8', errors='replace')}") from e
+                    instances[other]=[o['id'] for o in clone['origins']]
                 def runtime(): return next(s['runtime'] for s in api('/api/overview')['sites'] if s['id']==sid)
                 def all_active(rank):
                     rows=api('/api/overview')['sites']
