@@ -95,3 +95,25 @@ fn multiple_websites_and_providers_have_distinct_resources(){
     c.public_target="api.example.com".into();
     assert!(c.validate(&Credentials::default()).is_err());
 }
+
+#[test]
+fn extended_provider_credentials_and_resource_keys(){
+    let mut c=config();
+    for o in &mut c.origins{o.health_url="https://www.example.com/health".into();}
+    c.provider=Provider::Cloudflare;c.zone_id="a".repeat(32);c.mode=Mode::Automatic;
+    let token=Credentials{access_id:String::new(),secret_key:"token-value".into()};
+    assert!(c.validate(&token).is_ok());
+    assert!(c.validate(&Credentials::default()).is_err());
+    let key=c.resource_key();
+    c.origins[0].target="2001:db8::1".into();assert!(c.validate(&token).is_err());
+    c.origins[0].target="192.0.2.1".into();
+    c.provider=Provider::Bunny;c.record_id="00042".into();assert!(c.validate(&token).is_ok());
+    assert_eq!(c.resource_key(),"bunny:42");assert_ne!(key,c.resource_key());
+    c.provider=Provider::Cloudfront;c.zone_id="E123ABC".into();
+    let ak=Credentials{access_id:"TESTKEY".into(),secret_key:"test-secret".into()};
+    assert!(c.validate(&ak).is_err());
+    for (i,o) in c.origins.iter_mut().enumerate(){o.target=format!("origin{i}.example.net");}
+    assert!(c.validate(&ak).is_ok());
+    assert_eq!(c.resource_key(),"cloudfront:E123ABC");
+    c.provider=Provider::HuaweiCdn;c.zone_id="0".into();assert!(c.validate(&ak).is_ok());
+}

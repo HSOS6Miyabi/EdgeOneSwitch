@@ -1,6 +1,6 @@
 # OriginPilot
 
-适用于腾讯云 EdgeOne、腾讯云 CDN、阿里云 ESA 和阿里云 CDN 的多网站源站可用性监视及自动容灾服务。以严格的源站优先级实施主备调度，持续检查所有源站，并在高优先级源站恢复后自动回切。
+适用于腾讯云 EdgeOne、腾讯云 CDN、阿里云 ESA、阿里云 CDN、Cloudflare、AWS CloudFront、华为云 CDN 和 bunny.net 的多网站源站可用性监视及自动容灾服务。以严格的源站优先级实施主备调度，持续检查所有源站，并在高优先级源站恢复后自动回切。
 
 ## 部署
 
@@ -56,8 +56,23 @@ PostgreSQL 示例：`postgresql://user:password@host:5432/originpilot`。目标�
 | ESA | `GetRecord` | `UpdateRecord` | 已开启代理加速的普通单地址记录（`A/AAAA` 使用 IPv4，`CNAME` 使用域名） |
 | 腾讯云 CDN | `DescribeDomainsConfig` | `UpdateDomainConfig` | 普通单 IPv4 或域名源站，保留回源协议、Host 和端口 |
 | 阿里云 CDN | `DescribeCdnDomainDetail` | `ModifyCdnDomain` | 普通单 IP 或域名源站，保留端口、优先级及权重 |
+| Cloudflare | List DNS Records | PATCH DNS Record | 同一域名的一条已代理 A、AAAA 或 CNAME 记录，不改变记录类型 |
+| AWS CloudFront | `GetDistributionConfig` | `UpdateDistribution` | 含本站自定义域名的单普通自定义域名源站，ETag 并发保护 |
+| 华为云 CDN | `ShowDomainFullConfig` | `UpdateDomainFullConfig` | 单 IPv4 或域名源站，保留优先级、端口、权重及 Host |
+| bunny.net | Get Pull Zone | Update Pull Zone | 普通 HTTP/HTTPS 源站，保留 URL 协议、端口及路径 |
 
 EdgeOne 使用 ZoneId 与加速域名；ESA 使用 RecordId、加速域名及对应的 API 区域；两家经典 CDN 直接使用加速域名。腾讯云 CDN 若已配置原生备用源站、分路径或分地区源站，程序拒绝覆盖；阿里云 CDN 已有多源站时同样拒绝覆盖。请为各云平台配置专用 CAM/RAM 凭据，仅授予查询与修改目标资源所需权限。对于 EdgeOne 源站组、负载均衡、对象存储，以及 ESA 对象存储、源地址池、多地址解析和负载均衡等特殊源站类型，应另行使用对应的云产品管理接口。
+
+### 新增平台配置
+
+| 平台 | 资源标识 | 凭据及权限 |
+| --- | --- | --- |
+| Cloudflare | Zone ID、加速域名 | 目标 Zone 的 DNS Write API Token |
+| AWS CloudFront | Distribution ID、已绑定的自定义加速域名 | 专用 IAM Access Key，具有 `cloudfront:GetDistributionConfig`、`cloudfront:UpdateDistribution` 权限 |
+| 华为云 CDN | 加速域名、可选企业项目 ID | AK/SK，具有查询和修改该域名配置的权限 |
+| bunny.net | Pull Zone ID、绑定的加速域名 | 具有目标 Pull Zone 读取及更新权限的 API Key |
+
+Cloudflare 仅修改普通代理记录的源站内容，代理保持启用；域名必须只有一条 A、AAAA 或 CNAME 记录，不能同时管理 Cloudflare Load Balancing、Tunnel 或改写源站的 Origin Rules。CloudFront 仅管理国际站普通自定义源站，不支持 S3、VPC 源站、Origin Access Control、原生源站组及临时 STS 凭据；保留分配配置原文，仅替换源站域名，并使用 ETag 提交。华为云高级回源和多源站配置不受支持。bunny.net 使用 Storage Zone、Load Balancer 或改写源站的边缘规则时拒绝自动修改。各平台的配置确认表示云端控制配置已更新，边缘节点部署完成仍以公网监视为准。
 
 云平台参考文档：
 
@@ -69,12 +84,16 @@ EdgeOne 使用 ZoneId 与加速域名；ESA 使用 RecordId、加速域名及对
 - [腾讯云 CDN：UpdateDomainConfig](https://cloud.tencent.com/document/api/228/41116)
 - [阿里云 CDN：DescribeCdnDomainDetail](https://help.aliyun.com/zh/cdn/developer-reference/api-cdn-2018-05-10-describecdndomaindetail)
 - [阿里云 CDN：ModifyCdnDomain](https://help.aliyun.com/zh/cdn/developer-reference/api-cdn-2018-05-10-modifycdndomain)
+- [Cloudflare：List DNS Records](https://developers.cloudflare.com/api/dns/records/methods/list/) · [Update DNS Record](https://developers.cloudflare.com/api/dns/records/methods/edit/)
+- [AWS CloudFront：GetDistributionConfig](https://docs.aws.amazon.com/cloudfront/latest/APIReference/API_GetDistributionConfig.html) · [UpdateDistribution](https://docs.aws.amazon.com/cloudfront/latest/APIReference/API_UpdateDistribution.html)
+- [华为云 CDN：ShowDomainFullConfig](https://support.huaweicloud.com/api-cdn/ShowDomainFullConfig.html) · [UpdateDomainFullConfig](https://support.huaweicloud.com/api-cdn/UpdateDomainFullConfig.html)
+- [bunny.net：Get Pull Zone](https://bunny.net/docs/api-reference/core/pull-zone/get-pull-zone) · [Update Pull Zone](https://bunny.net/docs/api-reference/core/pull-zone/update-pull-zone)
 
 ## 多网站与多供应商
 
 每个加速实例独立保存云平台、域名、凭据、源站优先级、切换策略、监控记录及待确认的切换请求。同一网站可在多个供应商下同时启用独立实例，网站分组名称用于集中展示；留空时按加速域名分组。
 
-在总览中选择“添加同站点加速实例”，可复制源站列表和健康检查策略，再配置新的供应商及凭据。新实例默认使用模拟模式。各实例的配置修改互不影响，实际切换及确认独立执行。多供应商使用同一域名时，可填写各自的 CDN 专用 CNAME 或 IP，公网检查会直连该接入地址，并保留公网 URL 的 Host、TLS SNI 和证书验证；留空则使用正常 DNS 解析。监视服务只修改加速实例的回源配置，不修改公网 DNS 的流量分配。
+在总览中选择“添加同站点加速实例”，可复制源站列表和健康检查策略，再配置新的供应商及凭据。新实例默认使用模拟模式。各实例的配置修改互不影响，实际切换及确认独立执行。多供应商使用同一域名时，可填写各自的 CDN 专用 CNAME 或 IP，公网检查会直连该接入地址，并保留公网 URL 的 Host、TLS SNI 和证书验证；留空则使用正常 DNS 解析。监视服务只修改所选加速实例的回源配置；Cloudflare 通过修改已代理 DNS 记录调整源站，其他 CDN 之间的公网 DNS 流量分配由外部 DNS 服务管理。
 
 ## 监视与调度
 
@@ -132,4 +151,4 @@ python3 tests/integration.py target/release/originpilot
 
 设置 `TEST_POSTGRES_URL` 可同时运行 PostgreSQL 数据库及服务集成测试。`tests/frontend.py` 使用 Python Playwright 和 Chromium 执行界面测试，`CHROMIUM_PATH` 可指定浏览器路径。
 
-GitHub Actions 在 `main` 分支提交和手动触发时构建 Linux amd64、arm64，运行测试，并上传各架构的可执行文件。独立 Chromium 任务验证四种供应商、多个网站、复制配置、筛选及移动端界面，并上传 WebUI 截图供检查；全部测试通过后才执行发布。发布任务下载并复用这些构建产物，生成带 SHA-256 校验文件的 GitHub Release 和 Docker Hub 多架构镜像。Pull Request 只执行构建与测试。镜像发布需要仓库 Secret `DOCKER_USERNAME` 和 `DOCKER_PASSWORD`，镜像名称为 `kenvix/originpilot`，包含 `latest`、版本及构建号、提交 SHA 三类标签。
+GitHub Actions 在 `main` 分支提交和手动触发时构建 Linux amd64、arm64，运行测试，并上传各架构的可执行文件。独立 Chromium 任务验证八种加速服务、多个网站、复制配置、筛选及移动端界面，并上传 WebUI 截图供检查；全部测试通过后才执行发布。发布任务下载并复用这些构建产物，生成带 SHA-256 校验文件的 GitHub Release 和 Docker Hub 多架构镜像。Pull Request 只执行构建与测试。镜像发布需要仓库 Secret `DOCKER_USERNAME` 和 `DOCKER_PASSWORD`，镜像名称为 `kenvix/originpilot`，包含 `latest`、版本及构建号、提交 SHA 三类标签。

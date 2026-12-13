@@ -1,4 +1,5 @@
 use crate::model::{canonical_target, Config, Credentials, Provider};
+mod extended;
 use anyhow::{anyhow, bail, ensure, Result};
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
@@ -158,7 +159,7 @@ fn alibaba_cdn_sources(target:&str,observed:&Observed)->Result<Value>{
 }
 
 pub async fn read(client: &Client, config: &Config, creds: &Credentials) -> Result<Observed> {
-    ensure!(!creds.access_id.is_empty() && !creds.secret_key.is_empty(),"尚未配置访问密钥");
+    creds.validate_for(config.provider)?;
     match config.provider {
         Provider::Edgeone => {
             let v = tencent(client,creds,"DescribeAccelerationDomains",json!({"ZoneId":config.zone_id,"Filters":[{"Name":"domain-name","Values":[config.domain],"Fuzzy":false}],"Limit":20})).await?;
@@ -182,10 +183,12 @@ pub async fn read(client: &Client, config: &Config, creds: &Credentials) -> Resu
             let v=alibaba(client,config,creds,Method::POST,"DescribeCdnDomainDetail",BTreeMap::from([("DomainName".into(),config.domain.clone())])).await?;
             validate_alibaba_cdn(config,&v)
         }
+        Provider::Cloudflare|Provider::Cloudfront|Provider::HuaweiCdn|Provider::Bunny=>extended::read(client,config,creds).await,
     }
 }
 
 pub async fn write(client: &Client, config: &Config, creds: &Credentials, target: &str, observed: &Observed) -> Result<String> {
+    creds.validate_for(config.provider)?;
     ensure!(config.by_target(target).is_some(),"目标源站不在配置列表中");
     match config.provider {
         Provider::Edgeone => {
@@ -217,6 +220,7 @@ pub async fn write(client: &Client, config: &Config, creds: &Credentials, target
             let v=alibaba(client,config,creds,Method::POST,"ModifyCdnDomain",BTreeMap::from([("DomainName".into(),config.domain.clone()),("Sources".into(),sources.to_string())])).await?;
             request_id(&v)
         }
+        Provider::Cloudflare|Provider::Cloudfront|Provider::HuaweiCdn|Provider::Bunny=>extended::write(client,config,creds,target,observed).await,
     }
 }
 

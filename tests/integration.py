@@ -56,16 +56,26 @@ def run(binary, kind, db_url=''):
                     cfg['origins'].append({'id':str(uuid.uuid4()),'name':f'P{i+1}','target':f'127.0.0.{i+1}','health_url':f'http://www.example.invalid:{server.server_port}/health','connect_mode':'direct','status_min':200,'status_max':299,'failure_conditions':[{'kind':'http_status_or_transport','min':500,'max':599},{'kind':'header_not_equals_or_no_response','name':'x-maintenance','value':'true'}]})
                 sid=api('/api/sites','POST',cfg)['id']; p=[o['id'] for o in cfg['origins']]
                 instances={sid:p}
-                for provider in ('esa','tencent_cdn','alibaba_cdn'):
+                for provider in ('esa','tencent_cdn','alibaba_cdn','cloudflare','cloudfront','huawei_cdn','bunny'):
                     clone=copy.deepcopy(cfg);clone.update(name=provider,provider=provider,record_id='4321',public_url=f'http://www.example.invalid:{public_edge.server_port}/health',public_target='127.0.0.4')
                     if provider=='alibaba_cdn':clone.update(website='API',domain='api.example.com')
+                    if provider=='cloudflare':clone.update(zone_id='a'*32,secret_key='integration-test-token')
+                    if provider=='bunny':clone.update(record_id='42',secret_key='integration-test-token')
+                    if provider=='huawei_cdn':clone.update(zone_id='0')
+                    if provider=='cloudfront':
+                        clone.update(zone_id='E123ABC')
+                        for i,origin in enumerate(clone['origins']):origin.update(target=f'origin{i}.example.net',connect_ip=f'127.0.0.{i+1}')
                     for origin in clone['origins']:origin['id']=str(uuid.uuid4())
                     other=api('/api/sites','POST',clone)['id'];instances[other]=[o['id'] for o in clone['origins']]
                 def runtime(): return next(s['runtime'] for s in api('/api/overview')['sites'] if s['id']==sid)
                 def all_active(rank):
                     rows=api('/api/overview')['sites']
-                    return len(rows)==4 and all(s['runtime'].get('active')==instances[s['id']][rank] for s in rows)
+                    return len(rows)==8 and all(s['runtime'].get('active')==instances[s['id']][rank] for s in rows)
                 wait(lambda:all_active(0))
+                all_sites=api('/api/overview')['sites']
+                assert len(all_sites)==8 and len({s['config']['provider'] for s in all_sites})==8
+                assert all(s['has_credentials'] for s in all_sites if s['config']['provider'] in ('cloudflare','bunny'))
+                assert 'integration-test-token' not in json.dumps(all_sites)
                 assert {s['config']['website'] for s in api('/api/overview')['sites']}=={'Production','API'}
                 wait(lambda: runtime().get('status')=='primary')
                 assert api('/api/sites/'+sid+'/enable','PUT',{'enabled':False})['enabled'] is False
@@ -95,7 +105,7 @@ def run(binary, kind, db_url=''):
                 assert sum(e['kind']=='switch_simulated' for e in report['events'])==4
                 for instance in instances:api('/api/sites/'+instance,'DELETE')
                 assert api('/api/overview')['sites']==[]
-                print(f'{kind}: four simultaneous cloud providers, two websites, isolated CDN monitoring, suppression, cascade, failback and reports passed',flush=True)
+                print(f'{kind}: eight simultaneous CDN services, two websites, isolated CDN monitoring, suppression, cascade, failback and reports passed',flush=True)
             except BaseException:
                 log.seek(0); print(log.read(),file=sys.stderr); raise
             finally:

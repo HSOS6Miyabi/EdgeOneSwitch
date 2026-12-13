@@ -9,7 +9,13 @@ pub fn id() -> String { Uuid::new_v4().to_string() }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum Provider { Edgeone, Esa, TencentCdn, AlibabaCdn }
+pub enum Provider { Edgeone, Esa, TencentCdn, AlibabaCdn, Cloudflare, Cloudfront, HuaweiCdn, Bunny }
+impl Provider {
+    pub fn token_auth(self)->bool { matches!(self,Self::Cloudflare|Self::Bunny) }
+}
+fn cloud_identifier(s:&str,max:usize)->bool {
+    !s.is_empty() && s.len()<=max && s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')
+}
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode { Monitor, Simulation, Automatic }
@@ -92,6 +98,18 @@ fn default_region() -> String { "cn-hangzhou".into() }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Credentials { pub access_id: String, pub secret_key: String }
+impl Credentials {
+    pub fn validate_for(&self,provider:Provider)->Result<()> {
+        ensure!(!self.secret_key.is_empty()&&self.secret_key.len()<=512,"请输入有效的云平台密钥或 API Token");
+        if provider.token_auth() {
+            ensure!(self.access_id.is_empty(),"此平台仅需要 API Token");
+            ensure!(self.secret_key.bytes().all(|b|b.is_ascii_graphic()),"API Token 格式无效");
+        } else {
+            ensure!(cloud_identifier(&self.access_id,256),"访问密钥 ID 格式无效");
+        }
+        Ok(())
+    }
+}
 #[derive(Deserialize)]
 pub struct SiteInput {
     #[serde(flatten)] pub config: Config,
@@ -171,6 +189,10 @@ impl Config {
             Provider::Esa => format!("esa:{}:{}", self.region, self.record_id),
             Provider::TencentCdn => format!("tencent-cdn:{}", self.domain.to_ascii_lowercase()),
             Provider::AlibabaCdn => format!("alibaba-cdn:{}", self.domain.to_ascii_lowercase()),
+            Provider::Cloudflare => format!("cloudflare:{}:{}",self.zone_id,self.domain),
+            Provider::Cloudfront => format!("cloudfront:{}",self.zone_id),
+            Provider::HuaweiCdn => format!("huawei-cdn:{}",self.domain),
+            Provider::Bunny => format!("bunny:{}",self.record_id),
         }
     }
     pub fn validate(&mut self, credentials: &Credentials) -> Result<()> {
@@ -198,12 +220,24 @@ impl Config {
                 ensure!(matches!(self.region.as_str(), "cn-hangzhou" | "ap-southeast-1"), "ESA 区域无效");
             }
             Provider::TencentCdn | Provider::AlibabaCdn => {}
+            Provider::Cloudflare => {
+                self.zone_id=self.zone_id.to_ascii_lowercase();
+                ensure!(self.zone_id.len()==32&&self.zone_id.bytes().all(|b|b.is_ascii_hexdigit()),"请输入 Cloudflare Zone ID（32 位十六进制）");
+            }
+            Provider::Cloudfront => {
+                self.zone_id=self.zone_id.to_ascii_uppercase();
+                ensure!(cloud_identifier(&self.zone_id,64)&&self.zone_id.bytes().all(|b|b.is_ascii_alphanumeric()),"请输入 CloudFront Distribution ID");
+                ensure!(self.origins.iter().all(|o|is_domain(o.target.trim())),"CloudFront 自定义源站必须使用域名");
+            }
+            Provider::HuaweiCdn => ensure!(self.zone_id.is_empty()||cloud_identifier(&self.zone_id,64),"华为云企业项目 ID 格式无效"),
+            Provider::Bunny => {
+                let id=self.record_id.parse::<u64>().ok().filter(|n|*n>0&&*n<=i64::MAX as u64).ok_or_else(||anyhow::anyhow!("请输入 bunny.net Pull Zone ID（正整数）"))?;
+                self.record_id=id.to_string();
+            }
         }
-        if self.mode == Mode::Automatic {
-            ensure!(!credentials.access_id.trim().is_empty() && !credentials.secret_key.is_empty(), "自动切换需要云平台访问密钥");
+        if self.mode == Mode::Automatic || !credentials.secret_key.is_empty() || !credentials.access_id.is_empty() {
+            credentials.validate_for(self.provider)?;
         }
-        ensure!(credentials.access_id.len() <= 256 && credentials.secret_key.len() <= 512, "访问密钥过长");
-        ensure!(credentials.access_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'), "访问密钥 ID 格式不正确");
         if !self.public_url.is_empty() { valid_url(&self.public_url)?; }
         if !self.public_target.is_empty() {
             ensure!(!self.public_url.is_empty(),"指定 CDN 检查地址时必须填写公网监视 URL");
@@ -241,14 +275,18 @@ impl Config {
         if !self.public_target.is_empty() {
             ensure!(!targets.contains(&self.public_target),"CDN 检查地址不得与源站地址相同");
         }
-        if self.provider == Provider::TencentCdn {
+        if matches!(self.provider,Provider::TencentCdn|Provider::HuaweiCdn) {
             // The classic CDN IPv6 origin feature requires separate enablement.
-            ensure!(self.origins.iter().all(|o| !o.target.parse::<IpAddr>().is_ok_and(|ip|ip.is_ipv6())),"腾讯云经典 CDN 目前仅支持 IPv4 或普通域名源站");
+            ensure!(self.origins.iter().all(|o| !o.target.parse::<IpAddr>().is_ok_and(|ip|ip.is_ipv6())),"此平台适配器目前仅支持 IPv4 或普通域名源站");
         }
-        if self.provider == Provider::Esa {
+        if matches!(self.provider,Provider::Esa|Provider::Cloudflare) {
             let domains = self.origins.iter().all(|o| is_domain(&o.target));
             let ips = self.origins.iter().all(|o| o.target.parse::<IpAddr>().is_ok());
-            ensure!(domains || ips, "ESA 源站必须全部为域名或全部为 IP；切换不改变记录类型");
+            ensure!(domains || ips, "代理 DNS 源站必须全部为域名或全部为 IP；切换不改变记录类型");
+            if self.provider==Provider::Cloudflare && ips {
+                let ipv4=self.origins[0].target.parse::<IpAddr>()?.is_ipv4();
+                ensure!(self.origins.iter().all(|o|o.target.parse::<IpAddr>().is_ok_and(|ip|ip.is_ipv4()==ipv4)),"Cloudflare 源站 IP 必须与现有 A 或 AAAA 记录类型一致");
+            }
         }
         Ok(())
     }

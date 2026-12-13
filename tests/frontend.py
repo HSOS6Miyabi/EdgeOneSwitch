@@ -12,7 +12,7 @@ def main():
     base=f'http://127.0.0.1:{server.server_port}';sites=[];events=[];state={'init':False,'auth':False,'environment_database':os.getenv('TEST_ENV_DB')};saved=[];errors=[]
     def handler(route):
         req=route.request;path=req.url.split('/api',1)[1];method=req.method
-        if path=='/status':res={'initialized':state['init'],'authenticated':state['auth'],'version':'0.2.0','environment_database':state['environment_database']}
+        if path=='/status':res={'initialized':state['init'],'authenticated':state['auth'],'version':'0.4.0','environment_database':state['environment_database']}
         elif path=='/setup':state.update(init=True,auth=True);saved.append(req.post_data_json);res={'ok':True}
         elif path=='/login':state['auth']=True;res={'ok':True}
         elif path=='/logout':state['auth']=False;res={'ok':True}
@@ -84,19 +84,33 @@ def main():
         page.get_by_role('button',name='← 总览').click();expect(page.get_by_role('heading',name='源站运行总览')).to_be_visible()
         screenshot_dir=os.getenv('SCREENSHOT_DIR')
         if screenshot_dir:pathlib.Path(screenshot_dir).mkdir(parents=True,exist_ok=True)
-        for provider,name,website in [('tencent_cdn','Tencent CDN · web','Production website'),('alibaba_cdn','Alibaba CDN · web','Production website'),('edgeone','EdgeOne · API','API website')]:
+        for provider,name,website in [('tencent_cdn','Tencent CDN · web','Production website'),('alibaba_cdn','Alibaba CDN · web','Production website'),('edgeone','EdgeOne · API','API website'),('cloudflare','Cloudflare · web','Production website'),('cloudfront','CloudFront · web','Production website'),('huawei_cdn','Huawei CDN · web','Production website'),('bunny','bunny.net · web','Production website')]:
             page.get_by_role('button',name='＋ 添加同站点加速实例').first.click();form=page.locator('#editor');form.locator('[name=provider]').select_option(provider);form.locator('input[name=name]').first.fill(name);form.locator('input[name=website]').fill(website)
             if provider=='edgeone':form.locator('[name=zone_id]').fill('zone-demo');form.locator('[name=domain]').fill('api.example.com')
+            elif provider=='cloudflare':form.locator('[name=zone_id]').fill('a'*32)
+            elif provider=='cloudfront':
+                form.locator('[name=zone_id]').fill('E123ABC')
+                for i in range(3):form.locator(f'[data-origin="{i}"] [name=target]').fill(f'origin{i}.example.net')
+            elif provider=='huawei_cdn':form.locator('[name=zone_id]').fill('0')
+            elif provider=='bunny':form.locator('[name=record_id]').fill('42')
             else:expect(form.locator('[name=zone_id]')).to_have_count(0);expect(form.locator('[name=record_id]')).to_have_count(0)
+            if provider in ('cloudflare','bunny'):
+                expect(form.locator('[name=access_id]')).to_have_count(0)
+                form.locator('[name=secret_key]').fill('fixture-only-token')
+            else:expect(form.locator('[name=access_id]')).to_have_count(1)
             form.locator('[name=public_target]').fill(provider.replace('_','-')+'.example.net');assert len({o['id'] for o in sites[0]['config']['origins']})==3
-            if screenshot_dir and provider=='tencent_cdn':page.locator('#modal').screenshot(path=str(pathlib.Path(screenshot_dir)/'editor.png'))
+            if screenshot_dir:
+                form.locator('[name=secret_key]').fill('')
+                page.locator('#modal').screenshot(path=str(pathlib.Path(screenshot_dir)/f'editor-{provider}.png'))
+                if provider in ('cloudflare','bunny'):form.locator('[name=secret_key]').fill('fixture-only-token')
             form.get_by_role('button',name='保存配置').click();expect(page.get_by_role('heading',name=name,exact=True)).to_be_visible();assert saved[-1]['provider']==provider and saved[-1]['website']==website and saved[-1]['mode']=='simulation';assert len(saved[-1]['origins'])==3;assert not saved[-1]['access_id'];assert {o['id'] for o in saved[-1]['origins']}.isdisjoint({o['id'] for o in sites[0]['config']['origins']})
-        expect(page.locator('.website-group')).to_have_count(2);expect(page.locator('.site')).to_have_count(4);page.locator('#provider-filter').select_option('alibaba_cdn');expect(page.locator('.site')).to_have_count(1);page.locator('#provider-filter').select_option('');page.locator('#site-search').fill('API website');expect(page.locator('.site')).to_have_count(1);page.locator('#site-search').fill('');expect(page.locator('.site')).to_have_count(4);page.locator('h1').click();page.evaluate("document.querySelector('#toast').classList.remove('visible')")
+            if provider in ('cloudflare','bunny'):assert saved[-1]['secret_key']=='fixture-only-token'
+        expect(page.locator('.website-group')).to_have_count(2);expect(page.locator('.site')).to_have_count(8);page.locator('#provider-filter').select_option('alibaba_cdn');expect(page.locator('.site')).to_have_count(1);page.locator('#provider-filter').select_option('');page.locator('#site-search').fill('API website');expect(page.locator('.site')).to_have_count(1);page.locator('#site-search').fill('');expect(page.locator('.site')).to_have_count(8);page.locator('h1').click();page.evaluate("document.querySelector('#toast').classList.remove('visible')")
         if screenshot_dir:page.screenshot(path=str(pathlib.Path(screenshot_dir)/'overview-desktop.png'),full_page=True)
         page.set_viewport_size({'width':390,'height':844});assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth + 1')
         if screenshot_dir:page.screenshot(path=str(pathlib.Path(screenshot_dir)/'overview-mobile.png'),full_page=True)
         page.get_by_role('button',name='监控报告').first.click();expect(page.get_by_role('heading',name='可用性时间轴')).to_be_visible();assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth + 1')
         if screenshot_dir:page.screenshot(path=str(pathlib.Path(screenshot_dir)/'report-mobile.png'),full_page=True)
         page.get_by_role('button',name='← 总览').click();expect(page.get_by_role('heading',name='源站运行总览')).to_be_visible();page.get_by_role('button',name='退出',exact=True).click();expect(page.get_by_role('heading',name='管理员登录')).to_be_visible();assert not errors,errors;browser.close()
-    server.shutdown();print('Chromium UI: initialization, four providers, two website groups, clone, filter, AND conditions, pause/resume, independent check, CSV export, charts and mobile layout passed')
+    server.shutdown();print('Chromium UI: initialization, eight providers, two website groups, clone, filter, AND conditions, pause/resume, independent check, CSV export, charts and mobile layout passed')
 if __name__=='__main__':main()
