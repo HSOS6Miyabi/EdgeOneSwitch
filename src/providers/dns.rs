@@ -19,7 +19,7 @@ fn fqdn(rr:&str,zone:&str)->Option<String>{
     if rr=="@"{domain_name(zone)}else if rr.is_empty(){None}else{domain_name(&format!("{rr}.{zone}"))}
 }
 fn record_type(cfg:&Config)->Result<&'static str>{
-    let typ=cfg.managed_origins().next().and_then(|o|dns_target_type(&o.target)).ok_or_else(||anyhow!("无效的 DNS 候选地址"))?;
+    let typ=match cfg.dns_type(){Some("A")=>"A",Some("AAAA")=>"AAAA",Some("CNAME")=>"CNAME",_=>bail!("无效的 DNS 记录类型")};
     ensure!(cfg.managed_origins().all(|o|dns_target_type(&o.target)==Some(typ)&&o.target!=cfg.domain),"DNS 候选地址的类型与记录不符");
     Ok(typ)
 }

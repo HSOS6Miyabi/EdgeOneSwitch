@@ -45,7 +45,10 @@ fn cloudflare_record(config:&Config,record:&Value,trace:String)->Result<Observed
     ensure!(canonical_target(name)==config.domain,"Cloudflare DNS 记录域名不符");
     let plain=config.provider==Provider::CloudflareDns;
     let (typ,raw)=cloudflare_target(record,!plain)?;
-    if plain{ensure!(record["id"].as_str().is_some_and(|s|s.eq_ignore_ascii_case(&config.record_id)),"Cloudflare DNS 记录 ID 与配置不符");}
+    if plain{
+        ensure!(record["id"].as_str().is_some_and(|s|s.eq_ignore_ascii_case(&config.record_id)),"Cloudflare DNS 记录 ID 与配置不符");
+        ensure!(config.dns_type()==Some(typ),"Cloudflare DNS 记录类型与配置不符");
+    }
     ensure!(config.managed_origins().all(|o|record_matches(typ,&o.target)),"所有候选源站必须与 Cloudflare 现有 DNS 记录类型一致");
     ensure!(typ!="CNAME" || !config.managed_origins().any(|o|cloudflare_tunnel(&o.target)),"候选源站不能指向 Cloudflare Tunnel");
     Ok(Observed{target:canonical_target(raw),record_type:typ.into(),request_id:trace,metadata:json!({"id":record["id"]})})
@@ -55,13 +58,19 @@ fn cloudflare_list(config:&Config,value:&Value,trace:String)->Result<Observed>{
     let rows=value.get("result").and_then(Value::as_array).ok_or_else(||anyhow!("Cloudflare 响应缺少 DNS 记录列表"))?;
     ensure!(value.pointer("/result_info/total_pages").and_then(Value::as_u64).is_none_or(|n|n<=1)&&
             value.pointer("/result_info/total_count").and_then(Value::as_u64).is_none_or(|n|n<=rows.len() as u64),"Cloudflare DNS 记录超过单页，拒绝修改");
+    let plain=config.provider==Provider::CloudflareDns;
+    let selected=config.dns_type();
     let mut matching=None;
     for record in rows {
         if !record["name"].as_str().is_some_and(|name|canonical_target(name)==config.domain){continue;}
         match record["type"].as_str() {
             Some("LB")=>bail!("Cloudflare 负载均衡记录优先于同名 DNS 记录，拒绝修改"),
-            Some("A"|"AAAA"|"CNAME")=>{
-                ensure!(matching.is_none(),"Cloudflare 仅支持同一域名具有一条普通代理源站记录的配置");
+            Some(typ @ ("A"|"AAAA"|"CNAME"))=>{
+                if plain&&Some(typ)!=selected{
+                    ensure!(typ!="CNAME"&&selected!=Some("CNAME"),"同名 DNS 记录与所选 CNAME 或地址记录冲突");
+                    continue;
+                }
+                ensure!(matching.is_none(),"Cloudflare 同名同类型 DNS 记录不唯一，拒绝修改");
                 matching=Some(record);
             }
             _=>{}
@@ -147,6 +156,10 @@ fn huawei_payload(config:&Config,target:&str,old:&Observed)->Result<Value>{
     let mut source=old.metadata.clone();
     source["origin_type"]=json!(if target.parse::<IpAddr>().is_ok(){"ipaddr"}else{"domain"});
     source["origin_addr"]=json!(target);
+    if let Some(o)=config.by_target(target){
+        if let Some(port)=o.upstream_ports.http_port{source["http_port"]=json!(port);}
+        if let Some(port)=o.upstream_ports.https_port{source["https_port"]=json!(port);}
+    }
     if !config.origin_host.is_empty(){source["host_name"]=json!(config.origin_host);}
     Ok(json!({"configs":{"sources":[source]}}))
 }
@@ -199,7 +212,10 @@ fn bunny_origin(config:&Config,value:&Value,trace:String)->Result<Observed>{
     let u=bunny_managed_origin(value)?;
     Ok(Observed{target:canonical_target(&url_host(&u)?),record_type:"http-origin".into(),request_id:trace,metadata:json!({"OriginUrl":value["OriginUrl"]})})
 }
-fn bunny_payload(target:&str,old:&Observed)->Result<Value>{
+pub(super) fn bunny_observed_port(old:&Observed)->Result<u16>{
+    bunny_origin_url(old.metadata["OriginUrl"].as_str().unwrap_or(""))?.port_or_known_default().ok_or_else(||anyhow!("bunny.net 回源端口无效"))
+}
+fn bunny_payload(target:&str,old:&Observed,port:Option<u16>)->Result<Value>{
     ensure!(valid_target(target),"bunny.net 目标源站无效");
     let raw=old.metadata.get("OriginUrl").and_then(Value::as_str).ok_or_else(||anyhow!("缺少 bunny.net 源站 URL"))?;
     // Preserve an explicit default port, an empty path and the exact path encoding.
@@ -208,7 +224,7 @@ fn bunny_payload(target:&str,old:&Observed)->Result<Value>{
         .map_err(|_|anyhow!("bunny.net 源站 URL 的主机或端口无效"))?;
     ensure!(!authority.as_str().contains('@'),"bunny.net 源站 URL 不得包含凭据");
     let host=if target.parse::<IpAddr>().is_ok_and(|ip|ip.is_ipv6()){format!("[{target}]")}else{target.to_owned()};
-    let next=format!("{scheme}://{host}{}",&rest[authority.host().len()..]);
+    let next=if let Some(port)=port{format!("{scheme}://{host}:{port}{}",&rest[authority.as_str().len()..])}else{format!("{scheme}://{host}{}",&rest[authority.host().len()..])};
     let parsed=bunny_origin_url(&next)?;
     ensure!(canonical_target(&url_host(&parsed)?)==canonical_target(target),"bunny.net 目标源站与 URL 中的主机不符");
     Ok(json!({"OriginUrl":next}))
@@ -220,11 +236,13 @@ async fn bunny_read(client:&Client,config:&Config,creds:&Credentials)->Result<Ob
     bunny_origin(config,&json_response(r,"bunny.net").await?,trace)
 }
 async fn bunny_write(client:&Client,config:&Config,creds:&Credentials,target:&str,old:&Observed)->Result<String>{
-    let r=client.post(bunny_url(config)).header("AccessKey",&creds.secret_key).json(&bunny_payload(target,old)?).send().await.map_err(transport_error)?;
+    let port=config.by_target(target).and_then(|o|o.upstream_ports.port);
+    let r=client.post(bunny_url(config)).header("AccessKey",&creds.secret_key).json(&bunny_payload(target,old,port)?).send().await.map_err(transport_error)?;
     let trace=header_value(&r,"x-request-id");
     let v=json_response(r,"bunny.net").await?;
     let actual=bunny_origin(config,&v,trace.clone())?;
     ensure!(actual.target==canonical_target(target),"bunny.net 返回的源站与请求不符");
+    if let Some(port)=port{ensure!(bunny_observed_port(&actual)?==port,"bunny.net 返回的源站端口与请求不符");}
     Ok(trace)
 }
 
@@ -283,12 +301,44 @@ fn xml_origin(config:&Config,xml:&str)->Result<(String,Range<usize>)>{
     ensure!(valid_target(raw)&&raw.parse::<IpAddr>().is_err()&&xml.get(range.clone())==Some(raw),"CloudFront 源站域名格式无效");
     Ok((canonical_target(raw),range))
 }
+fn cloudfront_port_fields(xml:&str,ports:&crate::model::UpstreamPorts)->Result<Vec<(Range<usize>,u16,u16)>>{
+    let doc=Document::parse(xml).map_err(|_|anyhow!("CloudFront 返回无效的 XML 配置"))?;
+    let custom=xml_child(doc.root_element(),"Origins").and_then(|n|xml_child(n,"Items")).and_then(|n|xml_child(n,"Origin")).and_then(|n|xml_child(n,"CustomOriginConfig")).ok_or_else(||anyhow!("CloudFront 缺少自定义源站设置"))?;
+    let policy=xml_child(custom,"OriginProtocolPolicy").and_then(|n|n.text()).unwrap_or("");
+    ensure!(matches!(policy,"http-only"|"https-only"|"match-viewer"),"CloudFront 回源协议未知");
+    let mut result=Vec::new();
+    for (key,port,compatible) in [("HTTPPort",ports.http_port,policy!="https-only"),("HTTPSPort",ports.https_port,policy!="http-only")]{
+        if let Some(port)=port{
+            ensure!(compatible,"CloudFront 回源端口与当前协议不兼容");
+            let node=xml_child(custom,key).and_then(|n|n.first_child()).filter(|n|n.is_text()&&n.next_sibling().is_none()).ok_or_else(||anyhow!("CloudFront 缺少 {key}"))?;
+            let text=node.text().unwrap_or("");
+            let actual=text.parse::<u16>().map_err(|_|anyhow!("CloudFront {key} 无效"))?;
+            ensure!(xml.get(node.range())==Some(text),"CloudFront 回源端口 XML 格式无效");
+            result.push((node.range(),actual,port));
+        }
+    }
+    Ok(result)
+}
+pub(super) fn cloudfront_observed_ports(old:&Observed,ports:&crate::model::UpstreamPorts)->Result<(Option<u16>,Option<u16>)>{
+    let xml=old.metadata["xml"].as_str().ok_or_else(||anyhow!("CloudFront 缺少原始配置"))?;
+    let mut values=cloudfront_port_fields(xml,ports)?.into_iter().map(|(_,actual,_)|actual);
+    let http=if ports.http_port.is_some(){values.next()}else{None};
+    let https=if ports.https_port.is_some(){values.next()}else{None};
+    Ok((http,https))
+}
 fn cloudfront_payload(config:&Config,target:&str,old:&Observed)->Result<String>{
     ensure!(valid_target(target)&&target.parse::<IpAddr>().is_err(),"CloudFront 自定义源站必须使用域名");
     let xml=old.metadata.get("xml").and_then(Value::as_str).ok_or_else(||anyhow!("CloudFront 缺少原始配置"))?;
     let (actual,range)=xml_origin(config,xml)?;
     ensure!(actual==old.target,"CloudFront 原始源站与读取结果不符");
-    let mut output=xml.to_owned();output.replace_range(range,target);Ok(output)
+    let mut edits=vec![(range,target.to_owned())];
+    if let Some(o)=config.by_target(target){
+        if !o.upstream_ports.is_empty(){
+            for (range,_,port) in cloudfront_port_fields(xml,&o.upstream_ports)?{edits.push((range,port.to_string()));}
+        }
+    }
+    edits.sort_by_key(|(range,_)|std::cmp::Reverse(range.start));
+    let mut output=xml.to_owned();for (range,value) in edits{output.replace_range(range,&value);}Ok(output)
 }
 async fn cloudfront_read(client:&Client,config:&Config,creds:&Credentials)->Result<Observed>{
     let r=aws_request(client,config,creds,Method::GET,String::new(),None).await?;
@@ -345,6 +395,21 @@ mod tests{
         assert!(cloudflare_record(&c,&row,String::new()).is_err());
         row["private_routing"]=json!(false);row["meta"]=json!({"shadowed_by":["example"]});
         assert!(cloudflare_record(&c,&row,String::new()).is_err());
+    }
+    #[test]
+    fn dns_only_selects_a_and_aaaa_independently(){
+        let mut c=crate::tests::config();c.provider=Provider::CloudflareDns;c.zone_id="a".repeat(32);c.record_id="b".repeat(32);c.dns_record_type="A".into();
+        let a=json!({"id":"b".repeat(32),"name":c.domain,"type":"A","content":"192.0.2.1","proxied":false});
+        let aaaa=json!({"id":"c".repeat(32),"name":c.domain,"type":"AAAA","content":"2001:db8::1","proxied":false});
+        let rows=json!({"success":true,"result":[a.clone(),aaaa.clone()]});
+        assert_eq!(cloudflare_list(&c,&rows,String::new()).unwrap().record_type,"A");
+        let dup=json!({"success":true,"result":[a.clone(),a.clone(),aaaa.clone()]});
+        assert!(cloudflare_list(&c,&dup,String::new()).is_err());
+        c.record_id="c".repeat(32);c.dns_record_type="AAAA".into();
+        for (i,o) in c.origins.iter_mut().enumerate(){o.target=format!("2001:db8::{}",i+1);}
+        assert_eq!(cloudflare_list(&c,&rows,String::new()).unwrap().target,"2001:db8::1");
+        let conflict=json!({"success":true,"result":[a,aaaa,{"name":c.domain,"type":"CNAME","content":"other.example.net"}]});
+        assert!(cloudflare_list(&c,&conflict,String::new()).is_err());
     }
     #[test]
     fn cloudflare_single_proxied_record(){
@@ -410,8 +475,8 @@ mod tests{
         let mut c=crate::tests::config();c.record_id="42".into();
         let mut v=json!({"Id":42,"OriginType":0,"Enabled":true,"Suspended":false,"Hostnames":[{"Value":c.domain}],"OriginUrl":"https://192.0.2.1:8443/prefix/","StorageZoneId":0,"LoadBalancerId":0,"EdgeRules":[]});
         let o=bunny_origin(&c,&v,String::new()).unwrap();
-        assert_eq!(bunny_payload("192.0.2.2",&o).unwrap()["OriginUrl"],"https://192.0.2.2:8443/prefix/");
-        assert_eq!(bunny_payload("2001:db8::1",&o).unwrap()["OriginUrl"],"https://[2001:db8::1]:8443/prefix/");
+        assert_eq!(bunny_payload("192.0.2.2",&o,None).unwrap()["OriginUrl"],"https://192.0.2.2:8443/prefix/");
+        assert_eq!(bunny_payload("2001:db8::1",&o,None).unwrap()["OriginUrl"],"https://[2001:db8::1]:8443/prefix/");
         for kind in [1,2,3,4,5,6,8,99]{
             v["OriginType"]=json!(kind);
             assert!(bunny_origin(&c,&v,String::new()).is_err());
@@ -449,8 +514,8 @@ mod tests{
             ("https://origin.example.org:8443//a%2Fb","https://backup.example.net:8443//a%2Fb"),
         ] {
             let old=Observed{target:url_host(&bunny_origin_url(raw).unwrap()).unwrap(),record_type:"http-origin".into(),request_id:String::new(),metadata:json!({"OriginUrl":raw})};
-            assert_eq!(bunny_payload("backup.example.net",&old).unwrap(),json!({"OriginUrl":expected}));
-            assert!(bunny_payload("127.1",&old).is_err());
+            assert_eq!(bunny_payload("backup.example.net",&old,None).unwrap(),json!({"OriginUrl":expected}));
+            assert!(bunny_payload("127.1",&old,None).is_err());
         }
     }
     const CF_XML:&str=r#"<?xml version="1.0" encoding="UTF-8"?><DistributionConfig xmlns="http://cloudfront.amazonaws.com/doc/2020-05-31/"><CallerReference>original</CallerReference><Aliases><Quantity>1</Quantity><Items><CNAME>www.example.com</CNAME></Items></Aliases><Origins><Quantity>1</Quantity><Items><Origin><Id>backend</Id><DomainName>origin.example.net</DomainName><OriginPath>/content</OriginPath><CustomOriginConfig><HTTPPort>80</HTTPPort><HTTPSPort>443</HTTPSPort></CustomOriginConfig></Origin></Items></Origins><OriginGroups><Quantity>0</Quantity></OriginGroups><DefaultCacheBehavior><TargetOriginId>backend</TargetOriginId></DefaultCacheBehavior><Comment>origin.example.net</Comment><Enabled>true</Enabled></DistributionConfig>"#;
@@ -464,6 +529,32 @@ mod tests{
         assert!(cloudfront_payload(&c,"192.0.2.1",&o).is_err());
         assert!(xml_origin(&c,&CF_XML.replace("<CNAME>www.example.com</CNAME>","<CNAME>other.example.com</CNAME>")).is_err());
         assert!(xml_origin(&c,&CF_XML.replace("<OriginGroups><Quantity>0","<OriginGroups><Quantity>1")).is_err());
+    }
+    #[test]
+    fn custom_ports_preserve_provider_configuration(){
+        let mut c=crate::tests::config();c.provider=Provider::HuaweiCdn;
+        c.origins[0].upstream_ports.http_port=Some(80);c.origins[0].upstream_ports.https_port=Some(443);
+        c.origins[1].upstream_ports.http_port=Some(8080);c.origins[1].upstream_ports.https_port=Some(8443);
+        let value=json!({"configs":{"sources":[{"origin_addr":"192.0.2.1","origin_type":"ipaddr","priority":70,"weight":10,"host_name":"backend.example.com"}]}});
+        let o=huawei_origin(&c,&value,String::new()).unwrap();
+        assert!(super::super::check_observed_ports(&c,&o).is_ok());
+        let p=huawei_payload(&c,"192.0.2.2",&o).unwrap();
+        assert_eq!(p["configs"]["sources"][0]["http_port"],8080);assert_eq!(p["configs"]["sources"][0]["https_port"],8443);
+        assert_eq!(p["configs"]["sources"][0]["weight"],10);
+        let raw="https://origin.example.net:443/a%2Fb";
+        let old=Observed{target:"origin.example.net".into(),record_type:"http-origin".into(),request_id:String::new(),metadata:json!({"OriginUrl":raw})};
+        assert_eq!(bunny_observed_port(&old).unwrap(),443);
+        assert_eq!(bunny_payload("2001:db8::2",&old,Some(8443)).unwrap()["OriginUrl"],"https://[2001:db8::2]:8443/a%2Fb");
+        c.provider=Provider::Cloudfront;c.origins[0].target="origin.example.net".into();c.origins[1].target="backup.example.net".into();
+        let xml=CF_XML.replace("</CustomOriginConfig>","<OriginProtocolPolicy>match-viewer</OriginProtocolPolicy></CustomOriginConfig>");
+        let o=Observed{target:"origin.example.net".into(),record_type:"custom".into(),request_id:String::new(),metadata:json!({"xml":xml,"etag":"E123"})};
+        assert!(super::super::check_observed_ports(&c,&o).is_ok());
+        let changed=cloudfront_payload(&c,"backup.example.net",&o).unwrap();
+        assert_eq!(changed,xml.replace("<DomainName>origin.example.net</DomainName>","<DomainName>backup.example.net</DomainName>").replace("<HTTPPort>80</HTTPPort>","<HTTPPort>8080</HTTPPort>").replace("<HTTPSPort>443</HTTPSPort>","<HTTPSPort>8443</HTTPSPort>"));
+        let wrong=Observed{target:"backup.example.net".into(),metadata:json!({"xml":xml}),..o.clone()};
+        assert!(super::super::check_observed_ports(&c,&wrong).is_err());
+        let right=Observed{target:"backup.example.net".into(),metadata:json!({"xml":changed}),..o};
+        assert!(super::super::check_observed_ports(&c,&right).is_ok());
     }
     #[test]
     fn cloudfront_reads_rest_request_ids() {
