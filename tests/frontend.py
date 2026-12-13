@@ -153,6 +153,6 @@ def main():
             if width in (390,320):capture_modal(page,f'editor-conditions-{width}.png',page.locator('#modal').evaluate('el=>el.scrollTop'))
         page.set_viewport_size({'width':1440,'height':1000})
         form.get_by_role('button',name='保存配置').click();expect(page.locator('#modal')).not_to_be_visible();assert saved[-1]['origin_mode']=='group_switch';assert saved[-1]['origins'][0]['min_healthy']==2;assert saved[-1]['origins'][0]['members'][0]['health_url']=='https://group.example.com/health'
-        page.get_by_role('button',name='退出',exact=True).click();expect(page.get_by_role('heading',name='管理员登录')).to_be_visible();capture_page(page,'login-desktop.png');page.set_viewport_size({'width':390,'height':844});capture_page(page,'login-mobile.png');assert not errors,errors;browser.close()
+        page.get_by_role('button',name='退出',exact=True).click();expect(page.get_by_role('heading',name='管理员登录')).to_be_visible();assert not page.locator('#toast').evaluate("el=>el.classList.contains('visible')");assert page.evaluate("document.body.getBoundingClientRect().height>=innerHeight");capture_page(page,'login-desktop.png');page.set_viewport_size({'width':390,'height':844});capture_page(page,'login-mobile.png');assert not errors,errors;browser.close()
     server.shutdown();print('Chromium UI: initialization, eight providers, cloud resource discovery, native group editing, SMTP settings, two website groups, clone, filter, AND conditions, pause/resume, independent check, CSV export, charts and mobile layout passed')
 if __name__=='__main__':main()

@@ -10,7 +10,8 @@
 
 .discover-panel{border-color:#3b596a;background:#0e202d}.discover-panel .row>div{flex:1;min-width:0}.group-editor{border-color:#36566b}.group-editor>.origin-editor{background:var(--bg);margin-left:12px}.notification-settings{margin-top:16px}.notification-types{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:9px;margin-top:12px}.notification-types .checkline{padding:9px;border:1px solid var(--border);border-radius:8px}.mail-stats{grid-template-columns:repeat(3,minmax(0,1fr))}.mail-stats .number{font-size:18px}.mail-stats .stat{padding:12px}.notification-settings textarea{font:inherit;resize:vertical;min-height:80px;width:100%;padding:10px 11px;border:1px solid var(--border);border-radius:8px;background:#0c1521;color:var(--text)}.notification-settings textarea:focus{outline:1px solid var(--accent)}@media(max-width:560px){.mail-stats{grid-template-columns:1fr}.group-editor>.origin-editor{margin-left:0}.notification-types{grid-template-columns:1fr 1fr}.notification-types .checkline{padding:8px;font-size:11px;align-items:flex-start}.discover-panel .row{align-items:flex-start}.discover-panel button{max-width:100%;white-space:normal}}
 
-/* Keep form controls aligned and condition types readable at narrow widths. */
+/* Keep the page background continuous and form controls aligned. */
+body{min-height:100vh;display:flow-root;background-repeat:no-repeat}
 .fields>label:not(.checkline){grid-template-rows:1fr auto}
 input:not([type=checkbox]),select{min-height:42px}
 .checkline input[type=checkbox]{flex:0 0 16px;margin:0}
