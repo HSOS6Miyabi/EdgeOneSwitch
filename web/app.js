@@ -112,7 +112,7 @@ function providerFields(c){
     const host=()=>key('回源 Host（可选）','origin_host',c.origin_host);
     switch(c.provider){
         case 'edgeone':return key('ZoneId','zone_id',c.zone_id,'required placeholder="zone-…"')+(['direct','local_group'].includes(c.origin_mode||'direct')?host():'');
-        case 'esa':return key('RecordId','record_id',c.record_id,'required inputmode="numeric"')+select('ESA 区域','region',{'cn-hangzhou':'中国内地','ap-southeast-1':'国际站'},c.region)+key('SiteId（可选，用于资源发现）','zone_id',c.zone_id,'inputmode="numeric"');
+        case 'esa':return key('RecordId','record_id',c.record_id,'required inputmode="numeric"')+select('ESA 区域','region',{'cn-hangzhou':'中国内地','ap-southeast-1':'国际站'},c.region)+key('SiteId（可选，用于资源发现及站点校验）','zone_id',c.zone_id,'inputmode="numeric"');
         case 'tencent_cdn':return host();
         case 'cloudflare':return key('Cloudflare Zone ID','zone_id',c.zone_id,'required pattern="[0-9A-Fa-f]{32}" placeholder="32 位十六进制"');
         case 'cloudfront':return key('Distribution ID','zone_id',c.zone_id,'required placeholder="E…"');

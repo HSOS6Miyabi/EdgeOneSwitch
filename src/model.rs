@@ -238,6 +238,10 @@ impl Config {
             Provider::Esa => {
                 let record=self.record_id.parse::<i64>().ok().filter(|n|*n>0).ok_or_else(||anyhow::anyhow!("请输入 ESA RecordId（正整数）"))?;
                 self.record_id=record.to_string();
+                if !self.zone_id.is_empty(){
+                    let site=self.zone_id.parse::<i64>().ok().filter(|n|*n>0).ok_or_else(||anyhow::anyhow!("ESA SiteId 必须为正整数"))?;
+                    self.zone_id=site.to_string();
+                }
                 ensure!(matches!(self.region.as_str(), "cn-hangzhou" | "ap-southeast-1"), "ESA 区域无效");
             }
             Provider::TencentCdn | Provider::AlibabaCdn => {}

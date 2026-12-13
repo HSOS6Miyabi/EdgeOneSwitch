@@ -55,6 +55,17 @@ impl Prober {
         }
         rows
     }
+    pub async fn check_site(&self,cfg:&Config)->Vec<(Origin,Sample)>{
+        let public_check=async {
+            if cfg.public_url.is_empty(){return None;}
+            let public=Origin{id:"@public".into(),name:"公网网站".into(),target:if cfg.public_target.is_empty(){cfg.domain.clone()}else{cfg.public_target.clone()},health_url:cfg.public_url.clone(),members:vec![],min_healthy:1,priority:None,connect_mode:if cfg.public_target.is_empty(){ConnectionMode::Independent}else{ConnectionMode::Direct},connect_ip:String::new(),host_header:String::new(),status_min:200,status_max:399,body_contains:String::new(),failure_conditions:vec![Condition{kind:ConditionKind::Unavailable,name:String::new(),value:String::new(),min:0,max:0,milliseconds:0}]};
+            let sample=self.check(&public,cfg.timeout).await;
+            Some((public,sample))
+        };
+        let (public,mut rows)=tokio::join!(public_check,self.check_candidates(cfg));
+        if let Some(row)=public{rows.push(row);}
+        rows
+    }
     pub async fn check(&self, o: &Origin, timeout: u64) -> Sample {
         let _permit = match self.permits.acquire().await { Ok(p)=>p, Err(_)=>return Sample {ts:now(),detail:"监视服务正在停止".into(),..Default::default()} };
         let started = Instant::now();
@@ -198,11 +209,7 @@ async fn cycle(app:Arc<App>,db:Db,site_id:String,kind:CycleKind)->Result<()> {
     if !check_health&&rt.pending.is_none(){return Ok(())}
     let creds=if secret.is_empty(){Credentials::default()}else{app.vault.decode_credentials(&site_id,&secret)?};
     if check_health {
-        let mut rows=app.prober.check_candidates(cfg).await;
-        if !cfg.public_url.is_empty(){
-            let public=Origin{id:"@public".into(),name:"公网网站".into(),target:if cfg.public_target.is_empty(){cfg.domain.clone()}else{cfg.public_target.clone()},health_url:cfg.public_url.clone(),members:vec![],min_healthy:1,priority:None,connect_mode:if cfg.public_target.is_empty(){ConnectionMode::Independent}else{ConnectionMode::Direct},connect_ip:String::new(),host_header:String::new(),status_min:200,status_max:399,body_contains:String::new(),failure_conditions:vec![Condition{kind:ConditionKind::Unavailable,name:String::new(),value:String::new(),min:0,max:0,milliseconds:0}]};
-            let sample=app.prober.check(&public,cfg.timeout).await;rows.push((public,sample));
-        }
+        let rows=app.prober.check_site(cfg).await;
         for (o,sample) in &rows {
             if o.id=="@public" {
                 if rt.public.as_ref().is_some_and(|prev|prev.ok!=sample.ok)||(rt.public.is_none()&&!sample.ok){events.push(Event::new(&site_id,if sample.ok{"public_up"}else{"public_down"},format!("公网网站：{}",sample.detail)));}
@@ -297,6 +304,27 @@ pub async fn run(app:Arc<App>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn public_and_origin_checks_run_concurrently(){
+        let barrier=std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let router=axum::Router::new().route("/",axum::routing::get({
+            let barrier=barrier.clone();
+            move||{let barrier=barrier.clone();async move{barrier.wait().await;"ok"}}
+        }));
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr=listener.local_addr().unwrap();
+        let task=tokio::spawn(async move{axum::serve(listener,router).await.unwrap()});
+        let mut cfg=crate::tests::config();
+        cfg.origins.truncate(1);
+        cfg.origins[0].target=addr.ip().to_string();
+        cfg.origins[0].health_url=format!("http://{addr}/");
+        cfg.public_url=format!("http://{addr}/");
+        let rows=Prober::new().unwrap().check_site(&cfg).await;
+        assert_eq!(rows.len(),2);
+        assert_eq!(rows[1].0.id,"@public");
+        assert!(rows.iter().all(|(_,sample)|sample.ok));
+        task.abort();
+    }
     #[tokio::test]
     async fn body_limit_distinguishes_complete_and_truncated_responses(){
         let router=axum::Router::new()

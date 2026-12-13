@@ -58,6 +58,7 @@ def run(binary, kind, db_url=''):
                 instances={sid:p}
                 for provider in ('esa','tencent_cdn','alibaba_cdn','cloudflare','cloudfront','huawei_cdn','bunny'):
                     clone=copy.deepcopy(cfg);clone.update(name=provider,provider=provider,record_id='4321',public_url=f'http://www.example.invalid:{public_edge.server_port}/health',public_target='127.0.0.4')
+                    if provider=='esa':clone.update(zone_id='12')
                     if provider=='alibaba_cdn':clone.update(website='API',domain='api.example.com')
                     if provider=='cloudflare':clone.update(zone_id='a'*32,secret_key='integration-test-token')
                     if provider=='bunny':clone.update(record_id='42',secret_key='integration-test-token')

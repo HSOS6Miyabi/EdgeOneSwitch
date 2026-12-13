@@ -2,6 +2,38 @@
 
 适用于腾讯云 EdgeOne、腾讯云 CDN、阿里云 ESA、阿里云 CDN、Cloudflare、AWS CloudFront、华为云 CDN 和 bunny.net 的多网站源站可用性监视及自动容灾服务。按源站或源站组优先级实施主备调度，持续检查所有源站，并在高优先级源站恢复后自动回切。
 
+## 界面预览
+
+OriginPilot 提供站点分组、实时源站状态、可用性时间轴、响应时间趋势、故障条件配置及自适应移动端界面。以下为 Chromium 浏览器中实际渲染的示例界面。
+
+| 源站运行总览 | 监控报告 |
+| --- | --- |
+| [![源站运行总览](docs/screenshots/overview-desktop.png)](docs/screenshots/overview-desktop.png) | [![监控报告](docs/screenshots/report-desktop.png)](docs/screenshots/report-desktop.png) |
+
+<details>
+<summary>源站配置与系统设置</summary>
+
+| 云平台与站点配置 | 原生源站组及切换条件 |
+| --- | --- |
+| [![站点配置](docs/screenshots/editor-esa.png)](docs/screenshots/editor-esa.png) | [![源站组及切换条件](docs/screenshots/live-group-editor.png)](docs/screenshots/live-group-editor.png) |
+
+| 历史数据保留设置 | SMTP 邮件通知 |
+| --- | --- |
+| [![数据保留设置](docs/screenshots/settings-retention.png)](docs/screenshots/settings-retention.png) | [![SMTP 邮件通知](docs/screenshots/smtp-settings.png)](docs/screenshots/smtp-settings.png) |
+
+</details>
+
+<details>
+<summary>移动端界面</summary>
+
+| 源站运行总览 | 监控报告 | 切换条件编辑 |
+| --- | --- | --- |
+| [![移动端总览](docs/screenshots/overview-mobile.png)](docs/screenshots/overview-mobile.png) | [![移动端监控报告](docs/screenshots/report-mobile.png)](docs/screenshots/report-mobile.png) | [![移动端切换条件](docs/screenshots/editor-conditions-390.png)](docs/screenshots/editor-conditions-390.png) |
+
+</details>
+
+[查看全部 27 张界面截图](docs/screenshots/README.md)，包括初始化、登录、八种云平台配置、云资源发现、源站组监控、独立检查及邮件通知。
+
 ## 完整使用文档
 
 | 文档 | 内容 |

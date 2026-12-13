@@ -64,15 +64,26 @@ async fn migrates_existing_sqlite() {
     let url=format!("sqlite://{}/database.sqlite?mode=rwc",dir.display());
     let db=Db::connect("sqlite",&url).await.unwrap();
     let version:i64=sqlx::query_scalar("SELECT version FROM op_schema_version WHERE id=1").fetch_one(&db.pool).await.unwrap();
-    assert_eq!(version,3);
+    assert_eq!(version,5);
     sqlx::query("DROP INDEX op_checks_site_time").execute(&db.pool).await.unwrap();
+    sqlx::query("DROP INDEX op_checks_public_metrics").execute(&db.pool).await.unwrap();
     sqlx::query("DROP TABLE op_schema_version").execute(&db.pool).await.unwrap();
     db.set_retention(42).await.unwrap();
     db.pool.close().await;
     let db=Db::connect("sqlite",&url).await.unwrap();
     assert_eq!(db.retention().await.unwrap(),42);
+    let public_index:i64=sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='op_checks_public_metrics'").fetch_one(&db.pool).await.unwrap();
+    assert_eq!(public_index,1);
     let version:i64=sqlx::query_scalar("SELECT version FROM op_schema_version WHERE id=1").fetch_one(&db.pool).await.unwrap();
-    assert_eq!(version,3);
+    assert_eq!(version,5);
+    sqlx::query("DROP INDEX op_checks_public_metrics").execute(&db.pool).await.unwrap();
+    sqlx::query("CREATE INDEX op_checks_public_time ON op_checks(ts,site_id) WHERE origin_id='@public'").execute(&db.pool).await.unwrap();
+    sqlx::query("UPDATE op_schema_version SET version=4 WHERE id=1").execute(&db.pool).await.unwrap();
+    db.pool.close().await;
+    let db=Db::connect("sqlite",&url).await.unwrap();
+    let indexes:Vec<String>=sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type='index' AND name IN ('op_checks_public_time','op_checks_public_metrics')").fetch_all(&db.pool).await.unwrap();
+    assert_eq!(indexes,vec!["op_checks_public_metrics".to_owned()]);
+    assert_eq!(db.retention().await.unwrap(),42);
     db.pool.close().await;
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -84,6 +95,7 @@ fn multiple_websites_and_providers_have_distinct_resources(){
     let mut keys=std::collections::HashSet::new();
     for provider in [Provider::Edgeone,Provider::Esa,Provider::TencentCdn,Provider::AlibabaCdn]{
         c.provider=provider;c.record_id="42".into();c.website="Production".into();
+        if provider==Provider::Esa{c.zone_id="12".into();}
         assert!(c.validate(&Credentials::default()).is_ok());
         assert!(keys.insert(c.resource_key()));
     }
@@ -140,7 +152,7 @@ fn group_threshold_respects_protected_members(){
 fn local_groups_validate_and_resolve_actual_members_for_every_provider(){
     for provider in [Provider::Edgeone,Provider::TencentCdn,Provider::AlibabaCdn,Provider::Esa,Provider::Cloudflare,Provider::Cloudfront,Provider::HuaweiCdn,Provider::Bunny]{
         let mut c=config();c.provider=provider;c.origin_mode=OriginMode::LocalGroup;c.record_id="42".into();
-        match provider{Provider::Cloudflare=>c.zone_id="a".repeat(32),Provider::Cloudfront=>c.zone_id="E123ABC".into(),Provider::HuaweiCdn=>c.zone_id="0".into(),_=>{}}
+        match provider{Provider::Esa=>c.zone_id="12".into(),Provider::Cloudflare=>c.zone_id="a".repeat(32),Provider::Cloudfront=>c.zone_id="E123ABC".into(),Provider::HuaweiCdn=>c.zone_id="0".into(),_=>{}}
         let members=std::mem::take(&mut c.origins);
         c.origins=members.into_iter().enumerate().map(|(i,mut m)|{
             m.health_url="https://www.example.com/health".into();
