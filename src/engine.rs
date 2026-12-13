@@ -76,11 +76,16 @@ impl Prober {
         let peer = response.remote_addr().map(|a|a.to_string()).unwrap_or_default();
         let headers=response.headers().clone();
         let need_body=!o.body_contains.is_empty() || o.failure_conditions.iter().any(|c|matches!(c.kind,ConditionKind::BodyContains|ConditionKind::BodyNotContains));
+        const BODY_LIMIT:usize=64*1024;
         let mut bytes=Vec::new(); let mut complete=false; let mut error=false;
-        if need_body || response.content_length().is_some_and(|n|n<=65536) {
-            while bytes.len()<65536 {
+        if need_body || response.content_length().is_some_and(|n|n<=BODY_LIMIT as u64) {
+            loop {
                 match response.chunk().await {
-                    Ok(Some(chunk))=>{let len=chunk.len().min(65536-bytes.len());bytes.extend_from_slice(&chunk[..len]);},
+                    Ok(Some(chunk))=>{
+                        let len=chunk.len().min(BODY_LIMIT-bytes.len());
+                        bytes.extend_from_slice(&chunk[..len]);
+                        if len<chunk.len(){break;}
+                    },
                     Ok(None)=>{complete=true;break}, Err(_)=>{error=true;break}
                 }
             }
@@ -150,13 +155,21 @@ fn cloud_error_key(message:&str)->&str{
     // Request IDs change on each failed call; compare the diagnostic part.
     message.split("RequestId:").next().unwrap_or(message).trim()
 }
+fn record_cloud_failure(site:&str,cfg:&Config,rt:&mut Runtime,events:&mut Vec<Event>,message:String,t:i64) {
+    if cloud_error_key(&rt.cloud_error)!=cloud_error_key(&message) {events.push(Event::new(site,"cloud_error",message.clone()));}
+    rt.cloud_error=message;
+    if rt.pending.as_ref().is_some_and(|p|t.saturating_sub(p.since)>=cfg.confirm_seconds as i64) {
+        if let Some(pending)=rt.pending.take(){
+            events.push(Event::new(site,"switch_timeout","确认期限内无法读取云端配置；成功读取前暂停自动切换").transition(&pending.from,&pending.to,&pending.request_id));
+        }
+    }
+}
 async fn sync_cloud(app:&App,site:&str,cfg:&Config,rt:&mut Runtime,creds:&Credentials,events:&mut Vec<Event>)->Option<providers::Observed> {
     rt.last_cloud_attempt=now();
     match verify(app,cfg,creds).await {
         Ok(obs)=>{apply_observation(site,cfg,rt,&obs,events);Some(obs)},
         Err(e)=>{
-            let message=e.to_string(); if cloud_error_key(&rt.cloud_error)!=cloud_error_key(&message) {events.push(Event::new(site,"cloud_error",message.clone()));}
-            rt.cloud_error=message;None
+            record_cloud_failure(site,cfg,rt,events,e.to_string(),now());None
         }
     }
 }
@@ -254,6 +267,44 @@ pub async fn run(app:Arc<App>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn body_limit_distinguishes_complete_and_truncated_responses(){
+        let router=axum::Router::new()
+            .route("/complete",axum::routing::get(||async{(axum::http::StatusCode::SERVICE_UNAVAILABLE,"a".repeat(64*1024))}))
+            .route("/truncated",axum::routing::get(||async{(axum::http::StatusCode::SERVICE_UNAVAILABLE,"a".repeat(64*1024+1))}));
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr=listener.local_addr().unwrap();
+        let task=tokio::spawn(async move{axum::serve(listener,router).await.unwrap()});
+        let mut o=crate::tests::config().origins[0].clone();
+        o.target=addr.ip().to_string();
+        o.health_url=format!("http://{addr}/complete");
+        o.failure_conditions=vec![Condition{kind:ConditionKind::BodyNotContains,name:String::new(),value:"not-present".into(),min:0,max:0,milliseconds:0}];
+        let p=Prober::new().unwrap();
+        let complete=p.check(&o,5).await;
+        assert!(!complete.ok&&complete.eligible);
+        o.health_url=format!("http://{addr}/truncated");
+        let truncated=p.check(&o,5).await;
+        assert!(!truncated.ok&&!truncated.eligible);
+        task.abort();
+    }
+    #[test]
+    fn unreadable_cloud_configuration_expires_pending_confirmation(){
+        let cfg=crate::tests::config();
+        let mut rt=Runtime{pending:Some(Pending{from:"primary".into(),to:"backup".into(),since:100,request_id:"request".into()}),..Default::default()};
+        let mut events=Vec::new();
+        let deadline=100+cfg.confirm_seconds as i64;
+        record_cloud_failure("site",&cfg,&mut rt,&mut events,"API unavailable".into(),deadline-1);
+        assert!(rt.pending.is_some());
+        assert_eq!(events.len(),1);
+        record_cloud_failure("site",&cfg,&mut rt,&mut events,"API unavailable".into(),deadline);
+        assert!(rt.pending.is_none());
+        assert_eq!(rt.cloud_error,"API unavailable");
+        assert_eq!(events.len(),2);
+        assert_eq!(events[1].kind,"switch_timeout");
+        assert_eq!(events[1].request_id,"request");
+        record_cloud_failure("site",&cfg,&mut rt,&mut events,"API unavailable".into(),deadline+1);
+        assert_eq!(events.len(),2);
+    }
     #[test]fn request_ids_do_not_create_duplicate_cloud_alerts(){
         assert_eq!(cloud_error_key("腾讯云 API 错误：Unauthorized（RequestId: first）"),cloud_error_key("腾讯云 API 错误：Unauthorized（RequestId: second）"));
         assert_ne!(cloud_error_key("腾讯云 API 错误：Unauthorized（RequestId: first）"),cloud_error_key("腾讯云 API 错误：LimitExceeded（RequestId: first）"));

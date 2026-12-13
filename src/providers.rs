@@ -133,7 +133,8 @@ fn tencent_cdn_target(raw:&str)->Result<(String,String)> {
     let (host,suffix)=raw.split_once(':').ok_or_else(||anyhow!("腾讯云 CDN 源站地址格式不受支持"))?;
     ensure!(crate::model::valid_target(host)&&!host.contains(':'),"腾讯云 CDN 源站地址格式不受支持");
     let parts:Vec<_>=suffix.split(':').collect();
-    ensure!((1..=2).contains(&parts.len())&&parts[0].parse::<u16>().is_ok_and(|n|n>0)&&parts.get(1).is_none_or(|s|s.parse::<u8>().is_ok_and(|n|(1..=100).contains(&n))),"腾讯云 CDN 回源端口或权重无效");
+    let valid_port=parts[0].parse::<u16>().is_ok_and(|n|n>0)||(parts.len()==2&&parts[0].is_empty());
+    ensure!((1..=2).contains(&parts.len())&&valid_port&&parts.get(1).is_none_or(|s|s.parse::<u8>().is_ok_and(|n|(1..=100).contains(&n))),"腾讯云 CDN 回源端口或权重无效");
     Ok((canonical_target(host),format!(":{suffix}")))
 }
 fn validate_tencent_cdn(config:&Config,value:&Value)->Result<Observed>{
@@ -150,7 +151,10 @@ fn validate_tencent_cdn(config:&Config,value:&Value)->Result<Observed>{
     ensure!(a.len()==1,"腾讯云 CDN 必须使用单个当前源站");
     let raw=a[0].as_str().ok_or_else(||anyhow!("腾讯云 CDN 源站格式无效"))?;
     let (target,_)=tencent_cdn_target(raw)?;
-    Ok(Observed{target,record_type:typ.into(),request_id:request_id(value)?,metadata:origin.clone()})
+    ensure!((typ=="ip"&&target.parse::<std::net::Ipv4Addr>().is_ok())||(typ=="domain"&&target.parse::<std::net::IpAddr>().is_err()),"腾讯云 CDN 源站类型与地址不符");
+    let observed=Observed{target,record_type:typ.into(),request_id:request_id(value)?,metadata:origin.clone()};
+    for candidate in &config.origins {tencent_cdn_payload(config,&candidate.target,&observed)?;}
+    Ok(observed)
 }
 fn tencent_cdn_payload(config:&Config,target:&str,observed:&Observed)->Result<Value>{
     let raw=observed.metadata.pointer("/Origins/0").and_then(Value::as_str).ok_or_else(||anyhow!("缺少原始腾讯云 CDN 源站"))?;
@@ -176,7 +180,9 @@ fn validate_alibaba_cdn(config:&Config,value:&Value)->Result<Observed>{
     ensure!(src.get("Enabled").and_then(Value::as_str).is_none_or(|v|v=="online"),"阿里云 CDN 源站未启用");
     let raw=src.get("Content").and_then(Value::as_str).ok_or_else(||anyhow!("阿里云 CDN 缺少源站地址"))?;
     ensure!(crate::model::valid_target(raw),"阿里云 CDN 源站格式无效");
-    Ok(Observed{target:canonical_target(raw),record_type:typ.into(),request_id:request_id(value)?,metadata:src.clone()})
+    let observed=Observed{target:canonical_target(raw),record_type:typ.into(),request_id:request_id(value)?,metadata:src.clone()};
+    for candidate in &config.origins {alibaba_cdn_sources(&candidate.target,&observed)?;}
+    Ok(observed)
 }
 fn alibaba_cdn_sources(target:&str,observed:&Observed)->Result<Value>{
     let port=observed.metadata.get("Port").and_then(Value::as_u64).filter(|n|(1..=65535).contains(n)).ok_or_else(||anyhow!("阿里云 CDN 回源端口无效"))?;
@@ -276,6 +282,19 @@ mod tests {
     #[test]
     fn query_encoding() {
         assert_eq!(encoded_query(&BTreeMap::from([("Data".into(),"{\"Value\":\"a b.example\"}".into()),("RecordId".into(),"42".into())])),"Data=%7B%22Value%22%3A%22a%20b.example%22%7D&RecordId=42");
+    }
+    #[test]
+    fn tencent_cdn_preserves_weight_without_explicit_port(){
+        let mut c=crate::tests::config();c.provider=Provider::TencentCdn;
+        let v=json!({"RequestId":"req","Domains":[{"Domain":c.domain,"Origin":{"Origins":["192.0.2.1::20"],"OriginType":"ip"}}]});
+        let o=validate_tencent_cdn(&c,&v).unwrap();
+        let p=tencent_cdn_payload(&c,"192.0.2.2",&o).unwrap();
+        assert_eq!(p["Origin"]["Origins"][0],"192.0.2.2::20");
+        assert!(tencent_cdn_target("192.0.2.1:").is_err());
+        assert!(tencent_cdn_target("192.0.2.1::0").is_err());
+        assert!(tencent_cdn_target("192.0.2.1::101").is_err());
+        c.origins[1].target="backup.example.net".into();
+        assert!(validate_tencent_cdn(&c,&v).is_err());
     }
     #[test]
     fn classic_cdn_preserves_settings(){
