@@ -102,7 +102,12 @@ pub async fn discover(client:&Client,i:&DiscoverInput,c:&Credentials)->Result<Va
             let items=if kind=="scopes"{a.iter().map(|z|scope_item(&number_id(z,"SiteId"),field(z,"SiteName"))).collect()}else if i.provider==Provider::AlibabaCdn{
                 a.iter().filter_map(|z|domain_item(field(z,"DomainName"),"","",field(z,"Cname"),field(z,"DomainStatus"),"","")).collect()
             }else{
-                a.iter().filter(|z|z["Proxied"]==true&&matches!(field(z,"RecordType"),"A"|"AAAA"|"A/AAAA"|"CNAME")).filter_map(|z|domain_item(field(z,"RecordName"),&i.scope,&number_id(z,"RecordId"),field(z,"RecordCname"),"proxied",field(z,"RecordSourceType"),z.pointer("/Data/Value").or_else(||z.pointer("/Data/value")).and_then(Value::as_str).unwrap_or(""))).collect()
+                a.iter().filter_map(|z|{
+                    let (_,target)=esa_managed_target(z).ok()?;
+                    let id=number_id(z,"RecordId");
+                    if !id.parse::<i64>().is_ok_and(|n|n>0){return None;}
+                    domain_item(field(z,"RecordName"),&i.scope,&id,field(z,"RecordCname"),"proxied",field(z,"RecordSourceType"),target)
+                }).collect()
             };
             Ok(result(kind,items,numbered_page(&v,"TotalCount",offset,a.len(),size),groups,None))
         },
@@ -124,7 +129,9 @@ pub async fn discover(client:&Client,i:&DiscoverInput,c:&Credentials)->Result<Va
             let v=json_get(client.get("https://api.bunny.net/pullzone").header("AccessKey",&c.secret_key).query(&[("page",pnum),("perPage",PAGE)])).await?;
             let a=array(&v,"/Items")?;let mut items=Vec::new();
             for z in a{
-                let id=number_id(z,"Id");let origin=url::Url::parse(field(z,"OriginUrl")).ok().and_then(|u|crate::model::url_host(&u).ok()).unwrap_or_default();
+                let id=number_id(z,"Id");
+                if !id.parse::<i64>().is_ok_and(|n|n>0){continue;}
+                let Ok(origin)=extended::bunny_managed_origin(z).and_then(|u|crate::model::url_host(&u)) else{continue};
                 if let Some(h)=z["Hostnames"].as_array(){for host in h{if let Some(x)=domain_item(field(host,"Value"),"",&id,field(z,"CnameDomain"),if z["Enabled"]==false||z["Suspended"]==true{"disabled"}else{"active"},"", &origin){items.push(x);}}}
             }
             Ok(result("domains",items,if v["HasMoreItems"]==true{Some((offset+PAGE).to_string())}else{None},groups,None))

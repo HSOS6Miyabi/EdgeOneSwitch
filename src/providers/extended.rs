@@ -93,15 +93,24 @@ fn huawei_origin(config:&Config,value:&Value,trace:String)->Result<Observed>{
     ensure!(matches!(typ,"ipaddr"|"domain")&&valid_target(raw),"华为云 CDN 源站类型不受支持");
     ensure!(if typ=="ipaddr"{raw.parse::<IpAddr>().is_ok_and(|ip|ip.is_ipv4())}else{raw.parse::<IpAddr>().is_err()},"华为云 CDN 源站地址类型不符");
     ensure!(config.origins.iter().all(|o|!o.target.parse::<IpAddr>().is_ok_and(|ip|ip.is_ipv6())),"华为云 CDN IPv6 源站暂不支持");
-    Ok(Observed{target:canonical_target(raw),record_type:typ.into(),request_id:trace,metadata:source.clone()})
+    let observed=Observed{target:canonical_target(raw),record_type:typ.into(),request_id:trace,metadata:source.clone()};
+    for candidate in &config.origins {huawei_payload(config,&candidate.target,&observed)?;}
+    Ok(observed)
 }
 fn huawei_payload(config:&Config,target:&str,old:&Observed)->Result<Value>{
     ensure!(valid_target(target)&&!target.parse::<IpAddr>().is_ok_and(|ip|ip.is_ipv6()),"华为云 CDN 目标源站无效");
     let priority=old.metadata.get("priority").and_then(Value::as_u64).filter(|n|(1..=1000).contains(n)).ok_or_else(||anyhow!("华为云 CDN 原源站优先级无效"))?;
     let typ=if target.parse::<IpAddr>().is_ok(){"ipaddr"}else{"domain"};
     let mut source=json!({"origin_type":typ,"origin_addr":target,"priority":priority});
-    for field in ["weight","http_port","https_port","host_name"] {
-        if let Some(v)=old.metadata.get(field).filter(|v|!v.is_null()){source[field]=v.clone();}
+    for (field,max) in [("weight",100),("http_port",65535),("https_port",65535)] {
+        if let Some(v)=old.metadata.get(field).filter(|v|!v.is_null()){
+            ensure!(v.as_u64().is_some_and(|n|(1..=max).contains(&n)),"华为云 CDN 源站 {field} 参数无效");
+            source[field]=v.clone();
+        }
+    }
+    if let Some(v)=old.metadata.get("host_name").filter(|v|!v.is_null()){
+        ensure!(v.is_string(),"华为云 CDN 回源 Host 格式无效");
+        source["host_name"]=v.clone();
     }
     if !config.origin_host.is_empty(){source["host_name"]=json!(config.origin_host);}
     Ok(json!({"configs":{"sources":[source]}}))
@@ -128,10 +137,8 @@ fn bunny_origin_url(raw:&str)->Result<Url>{
 fn bunny_special(value:Option<&Value>)->bool{
     value.is_some_and(|v|match v{Value::Null=>false,Value::Number(n)=>n.as_i64().is_none_or(|n|n>0),Value::String(s)=>!s.is_empty()&&s!="0"&&s!="00000000-0000-0000-0000-000000000000",_=>true})
 }
-fn bunny_origin(config:&Config,value:&Value,trace:String)->Result<Observed>{
-    ensure!(value.get("Id").and_then(Value::as_u64).is_some_and(|n|n.to_string()==config.record_id),"bunny.net Pull Zone ID 不符");
-    ensure!(value.get("Enabled").and_then(Value::as_bool)==Some(true)&&value.get("Suspended").and_then(Value::as_bool)!=Some(true),"bunny.net Pull Zone 未启用");
-    ensure!(value.get("Hostnames").and_then(Value::as_array).is_some_and(|rows|rows.iter().any(|v|v.get("Value").and_then(Value::as_str).is_some_and(|s|canonical_target(s)==config.domain))),"bunny.net Pull Zone 不包含指定加速域名");
+pub(super) fn bunny_managed_origin(value:&Value)->Result<Url>{
+    ensure!(value.get("OriginType").and_then(Value::as_u64)==Some(0),"bunny.net 仅支持普通 URL 源站（OriginType=0）");
     for field in ["StorageZoneId","EdgeScriptId","MiddlewareScriptId","MagicContainersAppId","MagicContainersEndpointId","LoadBalancerId"] {
         ensure!(!bunny_special(value.get(field)),"bunny.net 使用了特殊源站或脚本，拒绝修改");
     }
@@ -142,9 +149,14 @@ fn bunny_origin(config:&Config,value:&Value,trace:String)->Result<Observed>{
             ensure!(!changes_origin(rule)&&!rule.get("ExtraActions").and_then(Value::as_array).is_some_and(|v|v.iter().any(changes_origin)),"bunny.net 存在修改回源的边缘规则，拒绝修改");
         }
     }
-    let raw=value.get("OriginUrl").and_then(Value::as_str).unwrap_or("");
-    let u=bunny_origin_url(raw)?;
-    Ok(Observed{target:canonical_target(&url_host(&u)?),record_type:"http-origin".into(),request_id:trace,metadata:json!({"OriginUrl":raw})})
+    bunny_origin_url(value.get("OriginUrl").and_then(Value::as_str).unwrap_or(""))
+}
+fn bunny_origin(config:&Config,value:&Value,trace:String)->Result<Observed>{
+    ensure!(value.get("Id").and_then(Value::as_u64).is_some_and(|n|n.to_string()==config.record_id),"bunny.net Pull Zone ID 不符");
+    ensure!(value.get("Enabled").and_then(Value::as_bool)==Some(true)&&value.get("Suspended").and_then(Value::as_bool)!=Some(true),"bunny.net Pull Zone 未启用");
+    ensure!(value.get("Hostnames").and_then(Value::as_array).is_some_and(|rows|rows.iter().any(|v|v.get("Value").and_then(Value::as_str).is_some_and(|s|canonical_target(s)==config.domain))),"bunny.net Pull Zone 不包含指定加速域名");
+    let u=bunny_managed_origin(value)?;
+    Ok(Observed{target:canonical_target(&url_host(&u)?),record_type:"http-origin".into(),request_id:trace,metadata:json!({"OriginUrl":value["OriginUrl"]})})
 }
 fn bunny_payload(target:&str,old:&Observed)->Result<Value>{
     ensure!(valid_target(target),"bunny.net 目标源站无效");
@@ -286,15 +298,28 @@ mod tests{
         assert_eq!(p["configs"]["sources"][0]["https_port"],8443);
         assert_eq!(p["configs"]["sources"][0]["host_name"],"backend.example.com");
         assert!(p["configs"].get("cache_rules").is_none());
+        for (field,invalid) in [("weight",101),("http_port",0),("https_port",65536),("priority",0)]{
+            let mut invalid_config=v.clone();
+            invalid_config["configs"]["sources"][0][field]=json!(invalid);
+            assert!(huawei_origin(&c,&invalid_config,String::new()).is_err());
+        }
         v["configs"]["flexible_origin"]=json!([{"priority":1}]);assert!(huawei_origin(&c,&v,String::new()).is_err());
     }
     #[test]
     fn bunny_preserves_url_and_rejects_overrides(){
         let mut c=crate::tests::config();c.record_id="42".into();
-        let mut v=json!({"Id":42,"Enabled":true,"Suspended":false,"Hostnames":[{"Value":c.domain}],"OriginUrl":"https://192.0.2.1:8443/prefix/","StorageZoneId":0,"LoadBalancerId":0,"EdgeRules":[]});
+        let mut v=json!({"Id":42,"OriginType":0,"Enabled":true,"Suspended":false,"Hostnames":[{"Value":c.domain}],"OriginUrl":"https://192.0.2.1:8443/prefix/","StorageZoneId":0,"LoadBalancerId":0,"EdgeRules":[]});
         let o=bunny_origin(&c,&v,String::new()).unwrap();
         assert_eq!(bunny_payload("192.0.2.2",&o).unwrap()["OriginUrl"],"https://192.0.2.2:8443/prefix/");
         assert_eq!(bunny_payload("2001:db8::1",&o).unwrap()["OriginUrl"],"https://[2001:db8::1]:8443/prefix/");
+        for kind in [1,2,3,4,5,6,8,99]{
+            v["OriginType"]=json!(kind);
+            assert!(bunny_origin(&c,&v,String::new()).is_err());
+            assert!(bunny_managed_origin(&v).is_err());
+        }
+        v.as_object_mut().unwrap().remove("OriginType");
+        assert!(bunny_origin(&c,&v,String::new()).is_err());
+        v["OriginType"]=json!(0);
         v["EdgeRules"]=json!([{"Enabled":true,"ActionType":2}]);assert!(bunny_origin(&c,&v,String::new()).is_err());
     }
     const CF_XML:&str=r#"<?xml version="1.0" encoding="UTF-8"?><DistributionConfig xmlns="http://cloudfront.amazonaws.com/doc/2020-05-31/"><CallerReference>original</CallerReference><Aliases><Quantity>1</Quantity><Items><CNAME>www.example.com</CNAME></Items></Aliases><Origins><Quantity>1</Quantity><Items><Origin><Id>backend</Id><DomainName>origin.example.net</DomainName><OriginPath>/content</OriginPath><CustomOriginConfig><HTTPPort>80</HTTPPort><HTTPSPort>443</HTTPSPort></CustomOriginConfig></Origin></Items></Origins><OriginGroups><Quantity>0</Quantity></OriginGroups><DefaultCacheBehavior><TargetOriginId>backend</TargetOriginId></DefaultCacheBehavior><Comment>origin.example.net</Comment><Enabled>true</Enabled></DistributionConfig>"#;
