@@ -36,6 +36,10 @@ fn page(v:&Value,key:&str,offset:u64,len:usize)->Option<String>{
     let more=v.get(key).and_then(Value::as_u64).map_or(len as u64==PAGE,|n|offset+(len as u64)<n);
     if more&&len>0{Some((offset+len as u64).to_string())}else{None}
 }
+fn numbered_page(v:&Value,key:&str,offset:u64,len:usize,size:u64)->Option<String>{
+    let more=v.get(key).and_then(Value::as_u64).map_or(len as u64==size,|n|offset+size<n);
+    if more{Some((offset+size).to_string())}else{None}
+}
 fn scope_item(id:&str,name:&str)->Value{json!({"id":id,"name":name})}
 fn domain_item(domain:&str,zone:&str,record:&str,cname:&str,status:&str,origin_type:&str,origin:&str)->Option<Value>{
     if !crate::model::valid_target(domain)||domain.parse::<std::net::IpAddr>().is_ok(){return None;}
@@ -100,7 +104,7 @@ pub async fn discover(client:&Client,i:&DiscoverInput,c:&Credentials)->Result<Va
             }else{
                 a.iter().filter(|z|z["Proxied"]==true&&matches!(field(z,"RecordType"),"A"|"AAAA"|"A/AAAA"|"CNAME")).filter_map(|z|domain_item(field(z,"RecordName"),&i.scope,&number_id(z,"RecordId"),field(z,"RecordCname"),"proxied",field(z,"RecordSourceType"),z.pointer("/Data/Value").or_else(||z.pointer("/Data/value")).and_then(Value::as_str).unwrap_or(""))).collect()
             };
-            Ok(result(kind,items,page(&v,"TotalCount",offset,a.len()),groups,None))
+            Ok(result(kind,items,numbered_page(&v,"TotalCount",offset,a.len(),size),groups,None))
         },
         Provider::Cloudflare=>{
             let base=if i.scope.is_empty(){"https://api.cloudflare.com/client/v4/zones".to_owned()}else{
@@ -131,7 +135,7 @@ pub async fn discover(client:&Client,i:&DiscoverInput,c:&Credentials)->Result<Va
             let query=encoded_query(&params);let date=Utc::now().format("%Y%m%dT%H%M%SZ").to_string();let auth=extended::huawei_signature("GET",path,&query,"",c,&date);
             let v=json_get(client.get(format!("https://{host}{path}?{query}")).header("host",host).header("content-type","application/json").header("x-sdk-date",date).header("authorization",auth)).await?;
             let a=array(&v,"/domains")?;
-            Ok(result("domains",a.iter().filter_map(|z|domain_item(field(z,"domain_name"),&i.scope,"",field(z,"cname"),field(z,"domain_status"),"","")).collect(),page(&v,"total",offset,a.len()),groups,None))
+            Ok(result("domains",a.iter().filter_map(|z|domain_item(field(z,"domain_name"),&i.scope,"",field(z,"cname"),field(z,"domain_status"),"","")).collect(),numbered_page(&v,"total",offset,a.len(),size),groups,None))
         },
         Provider::Cloudfront=>{
             ensure!(cursor.is_empty()||valid_scope(cursor),"CloudFront 分页标识无效");
@@ -169,6 +173,8 @@ mod tests{
     #[test]fn pagination_and_sanitized_domain(){
         assert_eq!(page(&json!({"TotalCount":105}),"TotalCount",0,100),Some("100".into()));
         assert_eq!(page(&json!({"TotalCount":105}),"TotalCount",100,5),None);
+        assert_eq!(numbered_page(&json!({"TotalCount":105}),"TotalCount",0,98,100),Some("100".into()));
+        assert_eq!(numbered_page(&json!({"TotalCount":105}),"TotalCount",100,5,100),None);
         assert!(domain_item("https://example.com/","","","","","","").is_none());
         let d=domain_item("www.example.com","zone-1","","edge.example.net","online","IP_DOMAIN","192.0.2.1").unwrap();
         assert_eq!(d["domain"],"www.example.com");

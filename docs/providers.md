@@ -49,7 +49,7 @@ OriginPilot 管理云端已经存在的加速实例。请先在供应商控制�
 
 API 地址为 cdn.tencentcloudapi.com，版本为 2018-06-06。普通单 IPv4 或域名源站受支持。适配器拒绝检测到的备用源站、分路径源站及分地区源站配置，修改时保留原有 Origin 对象中的回源协议、Host 和端口等字段。
 
-候选源站地址不填写端口和权重，控制器从现有源站读取这些属性。若已有 IP 权重配置而计划切换到域名，先调整为兼容的普通源站配置。当前不支持此平台的 IPv6 回源。
+候选源站地址不填写端口和权重，控制器从现有源站读取这些属性，包括省略端口的 `IP::权重` 格式。读取云端配置时会检查所有候选源站与现有回源属性的兼容性。若已有 IP 权重配置而计划切换到域名，先调整为兼容的普通源站配置。当前不支持此平台的 IPv6 回源。
 
 官方文档：[DescribeDomainsConfig](https://cloud.tencent.com/document/api/228/41117)、[UpdateDomainConfig](https://cloud.tencent.com/document/api/228/41116)。
 
