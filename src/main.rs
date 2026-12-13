@@ -146,7 +146,7 @@ async fn enable(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>,Json(
 async fn probe_now(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>)->Api{
     let (user,_account)=authorize(&a,&h).await?;csrf(&h)?;
     let d=a.database().await?;let (s,_)=owned_site(&d,&id,&user).await?;
-    let _guard=if user=="admin"{None}else{Some(a.manual_probe_permits.try_acquire().map_err(|_|ApiError(StatusCode::TOO_MANY_REQUESTS,"检查请求过多，请稍后重试".into()))?)};
+    let _guard=if user=="admin"&&s.config.mode!=Mode::Ddns{None}else{Some(a.manual_probe_permits.try_acquire().map_err(|_|ApiError(StatusCode::TOO_MANY_REQUESTS,"检查请求过多，请稍后重试".into()))?)};
     if s.config.mode==Mode::Ddns{
         ensure!(user=="admin","DDNS 仅供管理员使用");
         features::require_config(&s.config)?;

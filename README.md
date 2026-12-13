@@ -207,3 +207,46 @@ python3 tests/integration.py target/release/originpilot
 设置 `TEST_POSTGRES_URL` 可同时运行 PostgreSQL 数据库及服务集成测试。`tests/frontend.py` 使用 Python Playwright 和 Chromium 执行界面测试，`CHROMIUM_PATH` 可指定浏览器路径。
 
 GitHub Actions 在 `main` 分支提交和手动触发时构建 Linux amd64、arm64，运行测试，并上传各架构的可执行文件。独立 Chromium 任务验证八种加速服务的表单和资源发现交互，并复用构建任务生成的可执行文件，启动真实后端验证初始化、登录、源站组配置、故障切换与恢复、历史报告及 SMTP 测试邮件；同时上传桌面和移动端 WebUI 截图供检查。全部测试通过后才执行发布。发布任务下载并复用这些构建产物，生成带 SHA-256 校验文件的 GitHub Release 和 Docker Hub 多架构镜像。Pull Request 只执行构建与测试。镜像发布需要仓库 Secret `DOCKER_USERNAME` 和 `DOCKER_PASSWORD`，镜像名称为 `kenvix/originpilot`，包含 `latest`、版本及构建号、提交 SHA 三类标签。
+
+
+## DDNS 与功能开关
+
+在站点编辑器中选择“动态 DNS”，配置已有的 Cloudflare DNS、DNSPod、阿里云 DNS 或 Route 53 A/AAAA 记录。IPv4 和 IPv6 各使用一个独立管理实例，同一域名可以同时维护两种记录。DDNS 仅供管理员使用，地址变化时更新已有记录的值，保留记录类型及其他属性。
+
+地址来源：
+
+- 本地网卡：指定实际网卡名称。容器默认只能读取容器网络命名空间中的地址。
+- 内置网站：ipify（IPv4: api.ipify.org，IPv6: api6.ipify.org）、icanhazip（ipv4.icanhazip.com、ipv6.icanhazip.com）。
+- 自定义网站：支持公网 HTTP/HTTPS 标准端口；响应为纯 IP 时无需正则。JSON 响应可使用正则 `"ip"\s*:\s*"(?P<ip>[^"]+)"` 提取地址。
+
+正则优先使用名为 `ip` 的捕获组，其次是第一个捕获组，否则使用整个匹配。无地址、地址类型不匹配或出现多个不同的有效地址时，不更新 DNS。默认仅允许公网 IP，可按实例允许私有地址。网站请求不跟随重定向，响应最大为 64 KiB。手动获取 IP 不修改 DNS；自动更新使用云端读取、写入、确认和重试机制。
+
+通过环境变量 `ORIGINPILOT_DISABLE_FEATURES` 设置全局功能开关，使用英文逗号分隔，修改后重启。默认全部启用，原有实例配置不被删除。关闭运行模式或源站组功能后暂停相应任务；已经发出的云端写入仍可完成只读确认。
+
+| 功能名称 | 作用 |
+| --- | --- |
+| monitor | 仅监视运行模式 |
+| simulation | 模拟切换 |
+| automatic | 自动源站与 DNS 切换 |
+| ddns | 动态 DNS |
+| public_monitor | 公网监视 |
+| origin_groups | 源站组 |
+| manual_checks | 手动检查与获取地址 |
+| cloud_verify | 手动查询云端 |
+| discovery | 云端资源发现 |
+| reports | 历史报告与 CSV 导出 |
+| notifications | SMTP 通知 |
+| accounts | 多用户管理及普通用户登录 |
+| registration | 公开注册 |
+
+例如只运行 DDNS：
+
+```sh
+export ORIGINPILOT_DISABLE_FEATURES=monitor,simulation,automatic,public_monitor,origin_groups,accounts,registration,notifications
+```
+
+系统设置显示当前开关状态。已有通知配置可在邮件设置中选择 DDNS 更新确认与异常事件。禁用报告不影响运行状态及调度所需的数据记录。
+
+## 路由器发行包
+
+CI 构建 x86-64、AArch64、ARMv7 hard-float 静态 musl 可执行文件，并在 Linux 或 QEMU 中运行服务测试。合并后，发行流程生成对应的 `originpilot-router-*.tar.gz` 压缩包和 SHA256 校验值。OpenWrt 安装方法参见 [路由器部署说明](packaging/openwrt/README.md)。

@@ -3,7 +3,7 @@
 import http.cookiejar, json, os, pathlib, socket, sqlite3, subprocess, sys, tempfile, time, urllib.error, urllib.request, uuid
 
 MIGRATIONS = pathlib.Path(__file__).resolve().parents[1] / 'src' / 'migrations'
-SCHEMA_VERSION = max([1] + [int(path.name.split('_', 1)[0]) for path in MIGRATIONS.glob('[0-9]*_*.sql')])
+SCHEMA_VERSION = 7  # Includes the application-level record identity migration.
 
 def verify_schema(path):
     with sqlite3.connect(path) as db:

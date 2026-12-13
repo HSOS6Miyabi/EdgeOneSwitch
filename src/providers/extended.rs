@@ -349,6 +349,23 @@ mod tests{
         assert!(cloudflare_record(&c,&row,String::new()).is_err());
     }
     #[test]
+    fn cloudflare_ddns_dual_stack_records(){
+        let mut c=crate::tests::config();
+        c.provider=Provider::CloudflareDns;c.mode=crate::model::Mode::Ddns;
+        c.zone_id="a".repeat(32);c.record_id="b".repeat(32);
+        c.ddns=Some(crate::ddns::Settings::default());c.origins.clear();
+        let v4=json!({"id":"b".repeat(32),"name":c.domain,"type":"A","content":"8.8.8.8","proxied":false,"ttl":120});
+        let v6=json!({"id":"c".repeat(32),"name":c.domain,"type":"AAAA","content":"2606:4700::1111","proxied":false,"ttl":120});
+        let both=json!({"success":true,"result":[v4.clone(),v6.clone()]});
+        let key4=c.resource_key();
+        assert_eq!(cloudflare_list(&c,&both,String::new()).unwrap().target,"8.8.8.8");
+        c.record_id="c".repeat(32);c.ddns.as_mut().unwrap().family=crate::ddns::Family::Ipv6;
+        assert_ne!(key4,c.resource_key());
+        assert_eq!(cloudflare_list(&c,&both,String::new()).unwrap().target,"2606:4700::1111");
+        let duplicate=json!({"success":true,"result":[v4,v6.clone(),v6]});
+        assert!(cloudflare_list(&c,&duplicate,String::new()).is_err());
+    }
+    #[test]
     fn cloudflare_single_proxied_record(){
         let c=crate::tests::config();
         let record=json!({"id":"0123456789abcdef0123456789abcdef","name":c.domain,"type":"A","content":"192.0.2.1","proxied":true});
