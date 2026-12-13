@@ -33,3 +33,33 @@ dialog{scroll-padding-block:76px 72px}
 .priority-panel{min-width:0;overflow-wrap:anywhere}.priority-tier{border:1px solid var(--border,#35465c);border-radius:8px;padding:10px;display:grid;gap:8px;min-width:0}.priority-row{display:grid;grid-template-columns:auto minmax(0,1fr) minmax(80px,110px);gap:8px;align-items:center;min-width:0}.priority-row label{font-size:12px;min-width:0}.priority-row input{width:100%;min-width:0}.priority-name{overflow-wrap:anywhere}.drag-handle{cursor:grab;touch-action:manipulation}.drag-handle:active{cursor:grabbing}.priority-drop{border:1px dashed var(--border,#35465c);border-radius:6px;text-align:center;padding:7px;font-size:12px;color:var(--muted,#8da0b9);margin:6px 0;min-width:0}.priority-drop:hover,.priority-tier:hover{border-color:var(--accent,#60a5fa)}
 
 header{height:auto;min-height:68px}header .row{justify-content:flex-end;flex-wrap:wrap}header .brand{flex-shrink:0}#auth-toggle{margin-top:12px}#registration-form input[type=checkbox]{width:auto}#registration-form label{display:flex;align-items:center;gap:8px}#create-account,#change-password,#registration-form{margin:12px 0}
+
+/* Account management shares the existing dialog and form styles. */
+.account-content{display:grid;gap:14px;min-width:0}
+.account-current{margin:0;color:var(--muted);overflow-wrap:anywhere}
+.account-current strong{color:var(--text)}
+.account-stats{grid-template-columns:repeat(3,minmax(0,1fr))}
+.account-stats .number{font-size:22px}
+.account-list-panel,.account-list{display:grid;gap:10px;min-width:0}
+.account-search{max-width:250px;flex:1 1 160px}
+.account-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(112px,auto) auto;gap:12px;align-items:center;border:1px solid var(--border);border-radius:10px;padding:12px;background:#0c1521}
+.account-identity{display:grid;gap:2px;min-width:0;overflow-wrap:anywhere}
+.account-meta,.account-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap;min-width:0}
+.account-actions{justify-content:flex-end}
+.account-actions button{padding:7px 10px;font-size:13px;max-width:100%}
+#reset-account[hidden]{display:none}
+#account-action-error{margin:0}
+#account-action-error:empty{display:none}
+@media(max-width:700px){
+  .account-row{grid-template-columns:minmax(0,1fr) auto;gap:8px;padding:10px}
+  .account-meta{justify-content:flex-end}
+  .account-actions{grid-column:1/-1;justify-content:flex-start}
+  .account-stats .stat{padding:10px}
+  .account-stats .number{font-size:19px}
+}
+@media(max-width:360px){
+  .account-stats{grid-template-columns:1fr}
+  .account-row{grid-template-columns:minmax(0,1fr)}
+  .account-meta{justify-content:flex-start}
+  .account-actions button{font-size:12px;padding:7px 8px}
+}

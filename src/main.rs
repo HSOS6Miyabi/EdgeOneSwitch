@@ -4,7 +4,7 @@ mod model;
 mod providers;
 mod notifications;
 mod accounts;
-use accounts::{auth,cookie,require_admin};
+use accounts::{auth,authorize,cookie,require_admin};
 use anyhow::{anyhow,Context,Result};
 macro_rules! ensure { ($cond:expr,$msg:literal) => { if !$cond { return Err(anyhow!($msg).into()); } }; }
 use argon2::{password_hash::{PasswordHasher,SaltString},Argon2};
@@ -27,11 +27,19 @@ pub struct App {
     setup_token:Mutex<String>, setup_lock:Mutex<()>, password:RwLock<String>,
     sessions:Mutex<HashMap<String,(String,i64)>>, login_attempts:Mutex<HashMap<String,(i64,u32)>>,
     registration_attempts:Mutex<(i64,u32)>, account_lock:Mutex<()>, password_permits:Arc<Semaphore>, site_creation_lock:Mutex<()>, manual_probe_permits:Semaphore,
-    locks:Mutex<HashMap<String,std::sync::Weak<Mutex<()>>>>, prober:engine::Prober,
+    locks:Mutex<HashMap<String,std::sync::Weak<Mutex<()>>>>, account_gates:Mutex<HashMap<String,std::sync::Weak<RwLock<()>>>>, prober:engine::Prober,
     cloud_client:reqwest::Client, cloud_permits:Semaphore,
     notification_lock:Mutex<()>,
 }
 impl App {
+    async fn account_gate(&self,user:&str)->Arc<RwLock<()>>{
+        let mut gates=self.account_gates.lock().await;
+        if let Some(gate)=gates.get(user).and_then(std::sync::Weak::upgrade){return gate;}
+        gates.retain(|_,gate|gate.strong_count()>0);
+        let gate=Arc::new(RwLock::new(()));
+        gates.insert(user.to_owned(),Arc::downgrade(&gate));
+        gate
+    }
     async fn site_lock(&self,id:&str)->Arc<Mutex<()>> {
         let mut locks=self.locks.lock().await;
         if let Some(lock)=locks.get(id).and_then(std::sync::Weak::upgrade){return lock;}
@@ -84,7 +92,7 @@ async fn setup(State(a):State<Arc<App>>,h:HeaderMap,Json(i):Json<Setup>)->Result
 }
 async fn logout(State(a):State<Arc<App>>,h:HeaderMap)->Result<Response,ApiError>{csrf(&h)?;if let Some(id)=session_id(&h){a.sessions.lock().await.remove(id);}let mut r=Json(json!({"ok":true})).into_response();r.headers_mut().insert("set-cookie",accounts::session_cookie("",0));Ok(r)}
 async fn overview(State(a):State<Arc<App>>,h:HeaderMap)->Api {
-    let user=auth(&a,&h).await?;let d=a.database().await?;
+    let (user,_account)=authorize(&a,&h).await?;let d=a.database().await?;
     Ok(Json(json!({"sites":d.list_owned(&user).await?,"metrics":d.metrics_owned(&user).await?,"events":d.events_owned(&user,now()-86400,50).await?,"database":d.kind,"environment_database":a.env_db.is_some(),"retention_days":d.retention().await?,"username":user,"is_admin":user=="admin"})))
 }
 fn site_not_found()->ApiError {ApiError(StatusCode::NOT_FOUND,"站点不存在".into())}
@@ -115,11 +123,11 @@ fn credentials(i:&SiteInput,old:Option<Credentials>)->Result<Credentials>{
     let c=Credentials{access_id:if i.config.provider.token_auth(){String::new()}else{i.access_id.trim().into()},secret_key:i.secret_key.clone()};
     c.validate_for(i.config.provider)?;Ok(c)
 }
-async fn save_new(State(a):State<Arc<App>>,h:HeaderMap,Json(mut i):Json<SiteInput>)->Api{let user=auth(&a,&h).await?;csrf(&h)?;let d=a.database().await?;let c=credentials(&i,None)?;i.config.validate(&c)?;validate_user_config(&user,&i.config)?;if i.config.mode==Mode::Automatic {let obs=engine::verify(&a,&i.config,&c).await?;ensure!(i.config.by_target(&obs.target).is_some(),"云端当前源站不在优先级列表内");}let id=id();let secret=if c.secret_key.is_empty(){String::new()}else{a.vault.encode_credentials(&id,&c)?};let s=Site{id:id.clone(),config:i.config,runtime:Runtime::default(),has_credentials:!secret.is_empty()};let _guard=a.site_creation_lock.lock().await;ensure!(user=="admin"||d.count_owned(&user).await?<16,"普通用户最多创建 16 个站点");d.create_owned(&s,&secret,&user).await?;Ok(Json(json!({"id":id})))}
-async fn save_existing(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>,Json(mut i):Json<SiteInput>)->Api{let user=auth(&a,&h).await?;csrf(&h)?;let d=a.database().await?;if d.owner(&id).await?.as_deref()!=Some(user.as_str()){return Err(site_not_found());}let lock=a.site_lock(&id).await;let _g=lock.lock().await;let (s,secret)=owned_site(&d,&id,&user).await?;ensure!(s.runtime.pending.is_none(),"正在确认云端切换，请稍后修改");let old=if secret.is_empty()||s.config.provider!=i.config.provider{None}else{Some(a.vault.decode_credentials(&id,&secret)?)};let c=credentials(&i,old)?;i.config.validate(&c)?;validate_user_config(&user,&i.config)?;if i.config.mode==Mode::Automatic{let obs=engine::verify(&a,&i.config,&c).await?;ensure!(i.config.by_target(&obs.target).is_some(),"云端当前源站不在优先级列表内");}let secret=if c.secret_key.is_empty(){String::new()}else{a.vault.encode_credentials(&id,&c)?};d.update(&Site{id:id.clone(),config:i.config,runtime:Runtime{last_switch:s.runtime.last_switch,..Runtime::default()},has_credentials:!secret.is_empty()},&secret).await?;Ok(Json(json!({"id":id})))}
+async fn save_new(State(a):State<Arc<App>>,h:HeaderMap,Json(mut i):Json<SiteInput>)->Api{let (user,_account)=authorize(&a,&h).await?;csrf(&h)?;let d=a.database().await?;let c=credentials(&i,None)?;i.config.validate(&c)?;validate_user_config(&user,&i.config)?;if i.config.mode==Mode::Automatic {let obs=engine::verify(&a,&i.config,&c).await?;ensure!(i.config.by_target(&obs.target).is_some(),"云端当前源站不在优先级列表内");}let id=id();let secret=if c.secret_key.is_empty(){String::new()}else{a.vault.encode_credentials(&id,&c)?};let s=Site{id:id.clone(),config:i.config,runtime:Runtime::default(),has_credentials:!secret.is_empty()};let _guard=a.site_creation_lock.lock().await;ensure!(user=="admin"||d.count_owned(&user).await?<16,"普通用户最多创建 16 个站点");d.create_owned(&s,&secret,&user).await?;Ok(Json(json!({"id":id})))}
+async fn save_existing(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>,Json(mut i):Json<SiteInput>)->Api{let (user,_account)=authorize(&a,&h).await?;csrf(&h)?;let d=a.database().await?;if d.owner(&id).await?.as_deref()!=Some(user.as_str()){return Err(site_not_found());}let lock=a.site_lock(&id).await;let _g=lock.lock().await;let (s,secret)=owned_site(&d,&id,&user).await?;ensure!(s.runtime.pending.is_none(),"正在确认云端切换，请稍后修改");let old=if secret.is_empty()||s.config.provider!=i.config.provider{None}else{Some(a.vault.decode_credentials(&id,&secret)?)};let c=credentials(&i,old)?;i.config.validate(&c)?;validate_user_config(&user,&i.config)?;if i.config.mode==Mode::Automatic{let obs=engine::verify(&a,&i.config,&c).await?;ensure!(i.config.by_target(&obs.target).is_some(),"云端当前源站不在优先级列表内");}let secret=if c.secret_key.is_empty(){String::new()}else{a.vault.encode_credentials(&id,&c)?};d.update(&Site{id:id.clone(),config:i.config,runtime:Runtime{last_switch:s.runtime.last_switch,..Runtime::default()},has_credentials:!secret.is_empty()},&secret).await?;Ok(Json(json!({"id":id})))}
 #[derive(Deserialize)]struct Enable{enabled:bool}
 async fn enable(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>,Json(i):Json<Enable>)->Api{
-    let user=auth(&a,&h).await?;csrf(&h)?;
+    let (user,_account)=authorize(&a,&h).await?;csrf(&h)?;
     let d=a.database().await?;if d.owner(&id).await?.as_deref()!=Some(user.as_str()){return Err(site_not_found());}
     let lock=a.site_lock(&id).await;let _g=lock.lock().await;
     let (mut s,secret)=owned_site(&d,&id,&user).await?;
@@ -131,7 +139,7 @@ async fn enable(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>,Json(
     Ok(Json(json!({"enabled":s.config.enabled})))
 }
 async fn probe_now(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>)->Api{
-    let user=auth(&a,&h).await?;csrf(&h)?;
+    let (user,_account)=authorize(&a,&h).await?;csrf(&h)?;
     let d=a.database().await?;let (s,_)=owned_site(&d,&id,&user).await?;
     let _guard=if user=="admin"{None}else{Some(a.manual_probe_permits.try_acquire().map_err(|_|ApiError(StatusCode::TOO_MANY_REQUESTS,"检查请求过多，请稍后重试".into()))?)};
     let prober=a.prober.for_owner(&user);
@@ -140,7 +148,7 @@ async fn probe_now(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>)->
     Ok(Json(json!({"origins":rows})))
 }
 async fn discover(State(a):State<Arc<App>>,h:HeaderMap,Json(i):Json<providers::DiscoverInput>)->Api {
-    let user=auth(&a,&h).await?;csrf(&h)?;
+    let (user,_account)=authorize(&a,&h).await?;csrf(&h)?;
     let c=if i.access_id.is_empty()&&i.secret_key.is_empty()&&!i.site_id.is_empty(){
         let d=a.database().await?;let (s,secret)=owned_site(&d,&i.site_id,&user).await?;
         ensure!(s.config.provider==i.provider&&!secret.is_empty(),"请填写对应平台的访问凭据");
@@ -149,10 +157,10 @@ async fn discover(State(a):State<Arc<App>>,h:HeaderMap,Json(i):Json<providers::D
     let _permit=a.cloud_permits.acquire().await.map_err(|_|anyhow!("服务正在停止"))?;
     Ok(Json(providers::discover(&a.cloud_client,&i,&c).await?))
 }
-async fn remove(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>)->Api{let user=auth(&a,&h).await?;csrf(&h)?;let d=a.database().await?;if d.owner(&id).await?.as_deref()!=Some(user.as_str()){return Err(site_not_found());}let lock=a.site_lock(&id).await;let _g=lock.lock().await;let (s,_)=owned_site(&d,&id,&user).await?;ensure!(s.runtime.pending.is_none(),"正在确认云端切换，请稍后删除");d.delete(&id).await?;Ok(Json(json!({"ok":true})))}
-async fn verify(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>)->Api{let user=auth(&a,&h).await?;csrf(&h)?;let d=a.database().await?;let (s,secret)=owned_site(&d,&id,&user).await?;ensure!(!secret.is_empty(),"尚未配置云平台凭据");let c=a.vault.decode_credentials(&id,&secret)?;let obs=engine::verify(&a,&s.config,&c).await?;Ok(Json(json!({"target":obs.target,"request_id":obs.request_id,"managed":s.config.by_target(&obs.target).is_some()})))}
+async fn remove(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>)->Api{let (user,_account)=authorize(&a,&h).await?;csrf(&h)?;let d=a.database().await?;if d.owner(&id).await?.as_deref()!=Some(user.as_str()){return Err(site_not_found());}let lock=a.site_lock(&id).await;let _g=lock.lock().await;let (s,_)=owned_site(&d,&id,&user).await?;ensure!(s.runtime.pending.is_none(),"正在确认云端切换，请稍后删除");d.delete(&id).await?;Ok(Json(json!({"ok":true})))}
+async fn verify(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>)->Api{let (user,_account)=authorize(&a,&h).await?;csrf(&h)?;let d=a.database().await?;let (s,secret)=owned_site(&d,&id,&user).await?;ensure!(!secret.is_empty(),"尚未配置云平台凭据");let c=a.vault.decode_credentials(&id,&secret)?;let obs=engine::verify(&a,&s.config,&c).await?;Ok(Json(json!({"target":obs.target,"request_id":obs.request_id,"managed":s.config.by_target(&obs.target).is_some()})))}
 #[derive(Deserialize)]struct Range{#[serde(default="default_hours")]hours:i64}fn default_hours()->i64{24}
-async fn report(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>,Query(r):Query<Range>)->Api<db::Report>{let user=auth(&a,&h).await?;ensure!((1..=2160).contains(&r.hours),"时间范围无效");let d=a.database().await?;if d.owner(&id).await?.as_deref()!=Some(user.as_str()){return Err(site_not_found());}Ok(Json(d.report(&id,r.hours).await?))}
+async fn report(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>,Query(r):Query<Range>)->Api<db::Report>{let (user,_account)=authorize(&a,&h).await?;ensure!((1..=2160).contains(&r.hours),"时间范围无效");let d=a.database().await?;if d.owner(&id).await?.as_deref()!=Some(user.as_str()){return Err(site_not_found());}Ok(Json(d.report(&id,r.hours).await?))}
 #[derive(Deserialize)]struct Retention{days:i64}
 async fn retention(State(a):State<Arc<App>>,h:HeaderMap,Json(i):Json<Retention>)->Api{require_admin(&a,&h).await?;csrf(&h)?;a.database().await?.set_retention(i.days).await?;Ok(Json(json!({"ok":true})))}
 async fn home()->Html<&'static str>{Html(include_str!("../web/index.html"))}
@@ -192,8 +200,8 @@ fn private_file(path:&std::path::Path,bytes:&[u8])->Result<()> {use std::io::Wri
             let t=fs::read_to_string(p)?;tracing::info!("首次初始化令牌：{t}");(None,String::new(),t)
         }
     };
-    let app=Arc::new(App{db:RwLock::new(database),bootstrap,vault,data,env_db,prepared_db:Mutex::new(prepared_db),setup_token:Mutex::new(setup_token),setup_lock:Mutex::new(()),password:RwLock::new(password),sessions:Mutex::new(HashMap::new()),login_attempts:Mutex::new(HashMap::new()),registration_attempts:Mutex::new((0,0)),account_lock:Mutex::new(()),password_permits:Arc::new(Semaphore::new(4)),site_creation_lock:Mutex::new(()),manual_probe_permits:Semaphore::new(2),locks:Mutex::new(HashMap::new()),prober:engine::Prober::new()?,cloud_client:engine::client_builder().timeout(Duration::from_secs(12)).build()?,cloud_permits:Semaphore::new(4),notification_lock:Mutex::new(())});
-    let router=Router::new().route("/",get(home)).route("/app.js",get(js)).route("/style.css",get(css)).route("/healthz",get(||async{"ok"})).route("/api/status",get(status)).route("/api/setup",post(setup)).route("/api/login",post(accounts::login)).route("/api/register",post(accounts::register)).route("/api/accounts",get(accounts::list).post(accounts::create)).route("/api/registration",put(accounts::set_registration)).route("/api/password",put(accounts::change_password)).route("/api/logout",post(logout)).route("/api/overview",get(overview)).route("/api/sites",post(save_new)).route("/api/sites/{id}",put(save_existing).delete(remove)).route("/api/sites/{id}/verify",post(verify)).route("/api/sites/{id}/enable",put(enable)).route("/api/sites/{id}/probe",post(probe_now)).route("/api/sites/{id}/report",get(report)).route("/api/retention",put(retention)).route("/api/discover",post(discover)).route("/api/notifications",get(notifications::get_settings).put(notifications::save_settings)).route("/api/notifications/test",post(notifications::test_mail)).layer(DefaultBodyLimit::max(128*1024)).layer(axum::middleware::from_fn(headers)).with_state(app.clone());
+    let app=Arc::new(App{db:RwLock::new(database),bootstrap,vault,data,env_db,prepared_db:Mutex::new(prepared_db),setup_token:Mutex::new(setup_token),setup_lock:Mutex::new(()),password:RwLock::new(password),sessions:Mutex::new(HashMap::new()),login_attempts:Mutex::new(HashMap::new()),registration_attempts:Mutex::new((0,0)),account_lock:Mutex::new(()),password_permits:Arc::new(Semaphore::new(4)),site_creation_lock:Mutex::new(()),manual_probe_permits:Semaphore::new(2),locks:Mutex::new(HashMap::new()),account_gates:Mutex::new(HashMap::new()),prober:engine::Prober::new()?,cloud_client:engine::client_builder().timeout(Duration::from_secs(12)).build()?,cloud_permits:Semaphore::new(4),notification_lock:Mutex::new(())});
+    let router=Router::new().route("/",get(home)).route("/app.js",get(js)).route("/style.css",get(css)).route("/healthz",get(||async{"ok"})).route("/api/status",get(status)).route("/api/setup",post(setup)).route("/api/login",post(accounts::login)).route("/api/register",post(accounts::register)).route("/api/accounts",get(accounts::list).post(accounts::create)).route("/api/accounts/{username}",put(accounts::set_enabled).delete(accounts::delete_account)).route("/api/accounts/{username}/password",put(accounts::reset_password)).route("/api/registration",put(accounts::set_registration)).route("/api/password",put(accounts::change_password)).route("/api/logout",post(logout)).route("/api/overview",get(overview)).route("/api/sites",post(save_new)).route("/api/sites/{id}",put(save_existing).delete(remove)).route("/api/sites/{id}/verify",post(verify)).route("/api/sites/{id}/enable",put(enable)).route("/api/sites/{id}/probe",post(probe_now)).route("/api/sites/{id}/report",get(report)).route("/api/retention",put(retention)).route("/api/discover",post(discover)).route("/api/notifications",get(notifications::get_settings).put(notifications::save_settings)).route("/api/notifications/test",post(notifications::test_mail)).layer(DefaultBodyLimit::max(128*1024)).layer(axum::middleware::from_fn(headers)).with_state(app.clone());
     let mail_worker=tokio::spawn(notifications::run(app.clone()));let scheduler=tokio::spawn(engine::run(app));let addr=std::env::var("ORIGINPILOT_LISTEN").unwrap_or_else(|_|"0.0.0.0:8080".into());let listener=tokio::net::TcpListener::bind(&addr).await?;tracing::info!("OriginPilot listening on {addr}");axum::serve(listener,router).with_graceful_shutdown(shutdown()).await?;scheduler.abort();mail_worker.abort();drop(lock);Ok(())
 }
 

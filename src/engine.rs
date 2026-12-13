@@ -253,10 +253,11 @@ fn assess(cfg:&Config,rt:&Runtime,t:i64)->(&'static str,Decision) {
     (status,decision)
 }
 
-async fn cycle(app:Arc<App>,db:Db,site_id:String,kind:CycleKind)->Result<()> {
+async fn cycle(app:Arc<App>,db:Db,site_id:String,owner:String,kind:CycleKind)->Result<()> {
+    let Ok(_account)=app.account_gate(&owner).await.try_read_owned() else{return Ok(())};
+    if !crate::accounts::is_active(&app,&owner).await?{return Ok(())}
     let lock=app.site_lock(&site_id).await;let _guard=lock.lock().await;
     let Some((site,secret))=db.get(&site_id).await? else{return Ok(())};
-    let owner=db.owner(&site_id).await?.ok_or_else(||anyhow!("站点缺少归属账户"))?;
     let cfg=&site.config;let mut rt=site.runtime;let mut events=Vec::new();let mut samples=Vec::new();
     let check_health=cfg.enabled&&kind==CycleKind::Health;
     if !check_health&&rt.pending.is_none(){return Ok(())}
@@ -361,12 +362,15 @@ pub async fn run(app:Arc<App>) {
         }
         if cycles.inflight.len()>=16 {continue;}
         let sites=match db.schedules().await{Ok(v)=>v,Err(e)=>{tracing::warn!(error=%e,"cannot read sites");continue;}};
+        let active=if sites.iter().any(|s|s.owner!="admin"){
+            match crate::accounts::active_users(&app).await{Ok(users)=>users,Err(e)=>{tracing::warn!(error=%e,"cannot read active accounts");HashSet::from(["admin".to_owned()])}}
+        }else{HashSet::from(["admin".to_owned()])};
         let ids:HashSet<_>=sites.iter().map(|s|s.id.as_str()).collect();
         cycles.launched.retain(|id,_|ids.contains(id.as_str()));
         // Prioritize overdue sites to prevent starvation when the concurrency limit is reached.
         let t=now();
         let mut sites:Vec<_>=sites.into_iter().filter_map(|s|{
-            if cycles.inflight.values().any(|id|id==&s.id){return None;}
+            if !active.contains(&s.owner)||cycles.inflight.values().any(|id|id==&s.id){return None;}
             let last=cycles.launched.get(&s.id).copied().unwrap_or_default();
             let (due,kind)=next_cycle(&s,t,last)?;
             Some((due,kind,s))
@@ -378,7 +382,7 @@ pub async fn run(app:Arc<App>) {
             if last.updated_at!=s.updated_at {*last=LaunchTimes{updated_at:s.updated_at,..Default::default()};}
             if kind==CycleKind::Health{last.health=t;}
             last.cloud=t;
-            let job=cycles.jobs.spawn(cycle(app.clone(),db.clone(),s.id.clone(),kind));
+            let job=cycles.jobs.spawn(cycle(app.clone(),db.clone(),s.id.clone(),s.owner.clone(),kind));
             cycles.inflight.insert(job.id(),s.id);
         }
     }
@@ -489,7 +493,7 @@ mod tests {
         assert_eq!(events.len(),2);
     }
     fn schedule()->Schedule {
-        Schedule{id:"site".into(),interval:3600,enabled:true,last_cycle:100,last_cloud_attempt:100,pending:true,updated_at:95}
+        Schedule{id:"site".into(),owner:"admin".into(),interval:3600,enabled:true,last_cycle:100,last_cloud_attempt:100,pending:true,updated_at:95}
     }
     #[test]
     fn confirmation_schedule_is_independent_of_health_interval(){

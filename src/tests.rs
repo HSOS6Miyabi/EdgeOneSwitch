@@ -17,6 +17,25 @@ async fn db_contract(kind:&str,url:&str){
     c.zone_id=format!("zone-{}",id());
     let mut s=Site{id:id(),config:c,runtime:Runtime::default(),has_credentials:false};
     db.create(&s,"").await.unwrap();
+    let mut u=Site{id:id(),config:s.config.clone(),runtime:Runtime::default(),has_credentials:false};
+    let mut v=Site{id:id(),config:s.config.clone(),runtime:Runtime::default(),has_credentials:false};
+    let account_a=format!("alice-{}",id());let account_b=format!("bob-{}",id());
+    u.config.enabled=false;v.config.enabled=false;
+    db.create_owned(&u,"",&account_a).await.unwrap();
+    db.create_owned(&v,"",&account_b).await.unwrap();
+    u.runtime.last_cycle=now();u.runtime.last_switch=now()-10;
+    db.commit(&u.id,&u.runtime,&[("@public".into(),sample(now(),true,false))],&[Event::new(&u.id,"test","owner A")]).await.unwrap();
+    assert_eq!(db.account_site_counts().await.unwrap().get(&account_a),Some(&1));
+    assert_eq!(db.schedules().await.unwrap().iter().find(|s|s.id==u.id).unwrap().owner,account_a);
+    db.reset_owned_runtime(&account_a).await.unwrap();
+    let reset=db.get(&u.id).await.unwrap().unwrap().0.runtime;
+    assert_eq!(reset.last_cycle,0);assert_eq!(reset.last_switch,u.runtime.last_switch);assert_eq!(reset.status,"paused");
+    assert_eq!(db.delete_owned(&account_a).await.unwrap(),1);
+    assert!(db.get(&u.id).await.unwrap().is_none());
+    assert!(db.report(&u.id,1).await.unwrap().buckets.is_empty());
+    assert!(db.report(&u.id,1).await.unwrap().events.is_empty());
+    assert!(db.get(&v.id).await.unwrap().is_some());assert!(db.get(&s.id).await.unwrap().is_some());
+    db.delete_owned(&account_b).await.unwrap();
     let schedule=db.schedules().await.unwrap().into_iter().find(|row|row.id==s.id).unwrap();
     assert!(schedule.enabled&&!schedule.pending);
     assert_eq!(schedule.interval,s.config.interval);
@@ -330,4 +349,25 @@ async fn owned_sites_are_isolated(){
     db.delete(&a.id).await.unwrap();
     assert_eq!(db.count_owned("alice").await.unwrap(),0);
     assert_eq!(db.count_owned("bob").await.unwrap(),1);
+}
+
+#[tokio::test]
+async fn migrates_legacy_account_schema(){
+    let dir=std::env::temp_dir().join(format!("originpilot-accounts-{}",id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path=dir.join("installation.sqlite");
+    let pool=crate::db::bootstrap(&path).await.unwrap();
+    sqlx::query("DROP TABLE accounts").execute(&pool).await.unwrap();
+    sqlx::query("CREATE TABLE accounts(username TEXT PRIMARY KEY,password_hash TEXT NOT NULL)").execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO accounts(username,password_hash) VALUES('alice','legacy-hash')").execute(&pool).await.unwrap();
+    pool.close().await;
+    let pool=crate::db::bootstrap(&path).await.unwrap();
+    let row:(String,i64)=sqlx::query_as("SELECT password_hash,enabled FROM accounts WHERE username='alice'").fetch_one(&pool).await.unwrap();
+    assert_eq!(row,("legacy-hash".into(),1));
+    sqlx::query("UPDATE accounts SET enabled=0 WHERE username='alice'").execute(&pool).await.unwrap();
+    pool.close().await;
+    let pool=crate::db::bootstrap(&path).await.unwrap();
+    let enabled:i64=sqlx::query_scalar("SELECT enabled FROM accounts WHERE username='alice'").fetch_one(&pool).await.unwrap();
+    assert_eq!(enabled,0);
+    pool.close().await;std::fs::remove_dir_all(dir).unwrap();
 }

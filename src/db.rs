@@ -29,7 +29,12 @@ pub async fn bootstrap(path: &Path) -> Result<SqlitePool> {
     let options = SqliteConnectOptions::new().filename(path).create_if_missing(true).journal_mode(SqliteJournalMode::Wal).busy_timeout(Duration::from_secs(5));
     let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await?;
     sqlx::query("CREATE TABLE IF NOT EXISTS installation (id INTEGER PRIMARY KEY CHECK(id=1), db_kind TEXT NOT NULL, db_url TEXT NOT NULL, password_hash TEXT NOT NULL)").execute(&pool).await?;
-    sqlx::query("CREATE TABLE IF NOT EXISTS accounts (username TEXT PRIMARY KEY, password_hash TEXT NOT NULL)").execute(&pool).await?;
+    sqlx::query("CREATE TABLE IF NOT EXISTS accounts (username TEXT PRIMARY KEY, password_hash TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)))").execute(&pool).await?;
+    let enabled_column:i64=sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info('accounts') WHERE name='enabled'").fetch_one(&pool).await?;
+    if enabled_column==0{
+        sqlx::query("ALTER TABLE accounts ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1))").execute(&pool).await?;
+    }
+    sqlx::query("CREATE TABLE IF NOT EXISTS retired_accounts (username TEXT PRIMARY KEY)").execute(&pool).await?;
     sqlx::query("CREATE TABLE IF NOT EXISTS account_settings (id INTEGER PRIMARY KEY CHECK(id=1), registration_enabled INTEGER NOT NULL CHECK(registration_enabled IN (0,1)))").execute(&pool).await?;
     sqlx::query("INSERT INTO account_settings(id,registration_enabled) VALUES(1,0) ON CONFLICT(id) DO NOTHING").execute(&pool).await?;
     Ok(pool)
@@ -49,6 +54,7 @@ struct ScheduleCache {
 #[derive(Clone, Debug, Default)]
 pub struct Schedule {
     pub id: String,
+    pub owner: String,
     pub enabled: bool,
     pub interval: u64,
     pub last_cycle: i64,
@@ -176,14 +182,14 @@ impl Db {
         #[serde(default)]
         struct Progress { last_cycle:i64, last_cloud_attempt:i64, pending:Option<serde::de::IgnoredAny> }
 
-        let rows=sqlx::query("SELECT id,updated_at,config,runtime FROM op_sites").fetch_all(&self.pool).await?;
+        let rows=sqlx::query("SELECT s.id,s.updated_at,s.config,s.runtime,o.username FROM op_sites s JOIN op_site_owners o ON o.site_id=s.id").fetch_all(&self.pool).await?;
         let mut sites=HashMap::with_capacity(rows.len());
         for r in rows {
             let id:String=r.try_get("id")?;
             let cfg:Timing=serde_json::from_str(r.try_get("config")?)?;
             let rt:Progress=serde_json::from_str(r.try_get("runtime")?)?;
             sites.insert(id.clone(),Schedule {
-                id, updated_at:r.try_get("updated_at")?, enabled:cfg.enabled, interval:cfg.interval,
+                id, owner:r.try_get("username")?, updated_at:r.try_get("updated_at")?, enabled:cfg.enabled, interval:cfg.interval,
                 last_cycle:rt.last_cycle, last_cloud_attempt:rt.last_cloud_attempt, pending:rt.pending.is_some(),
             });
         }
@@ -203,6 +209,39 @@ impl Db {
     }
     pub async fn count_owned(&self,username:&str)->Result<i64>{
         Ok(sqlx::query_scalar("SELECT COUNT(*) FROM op_site_owners WHERE username=$1").bind(username).fetch_one(&self.pool).await?)
+    }
+    pub async fn account_site_counts(&self)->Result<HashMap<String,i64>>{
+        let rows=sqlx::query("SELECT username,COUNT(*) AS total FROM op_site_owners GROUP BY username").fetch_all(&self.pool).await?;
+        rows.iter().map(|r|Ok((r.try_get("username")?,r.try_get("total")?))).collect()
+    }
+    pub async fn reset_owned_runtime(&self,username:&str)->Result<()>{
+        let mut tx=self.pool.begin().await?;
+        let rows=sqlx::query("SELECT s.id,s.config,s.runtime FROM op_sites s JOIN op_site_owners o ON o.site_id=s.id WHERE o.username=$1").bind(username).fetch_all(&mut *tx).await?;
+        for row in rows{
+            let id:String=row.try_get("id")?;
+            let cfg:Config=serde_json::from_str(&row.try_get::<String,_>("config")?)?;
+            let mut rt:Runtime=serde_json::from_str(&row.try_get::<String,_>("runtime")?)?;
+            rt.reset_observations();
+            if !cfg.enabled&&rt.pending.is_none(){rt.status="paused".into();}
+            sqlx::query("UPDATE op_sites SET runtime=$1,updated_at=$2 WHERE id=$3").bind(serde_json::to_string(&rt)?).bind(now()).bind(id).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        *self.schedules.lock().await=None;
+        Ok(())
+    }
+    pub async fn delete_owned(&self,username:&str)->Result<u64>{
+        let mut tx=self.pool.begin().await?;
+        for statement in [
+            "DELETE FROM op_checks WHERE site_id IN (SELECT site_id FROM op_site_owners WHERE username=$1)",
+            "DELETE FROM op_events WHERE site_id IN (SELECT site_id FROM op_site_owners WHERE username=$1)",
+        ]{
+            sqlx::query(statement).bind(username).execute(&mut *tx).await?;
+        }
+        let deleted=sqlx::query("DELETE FROM op_sites WHERE id IN (SELECT site_id FROM op_site_owners WHERE username=$1)").bind(username).execute(&mut *tx).await?.rows_affected();
+        sqlx::query("DELETE FROM op_site_owners WHERE username=$1").bind(username).execute(&mut *tx).await?;
+        tx.commit().await?;
+        *self.schedules.lock().await=None;
+        Ok(deleted)
     }
     pub async fn get_owned(&self,id:&str,username:&str)->Result<Option<(Site,String)>> {
         sqlx::query("SELECT s.id,s.config,s.secret,s.runtime FROM op_sites s JOIN op_site_owners o ON o.site_id=s.id WHERE s.id=$1 AND o.username=$2").bind(id).bind(username).fetch_optional(&self.pool).await?.as_ref().map(decode_site).transpose()

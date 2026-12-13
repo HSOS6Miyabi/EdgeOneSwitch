@@ -102,6 +102,14 @@ def run(binary, kind, db_url=''):
                 for suffix,method,body in [('/report','GET',None),('/probe','POST',{}),('/verify','POST',{}),('/enable','PUT',{'enabled':False}),('','PUT',cfg),('','DELETE',None)]:
                     alice('/api/sites/'+sid+suffix,method,body,404)
                 alice('/api/accounts',status=403)
+                alice('/api/accounts/bob','PUT',{'enabled':False},403)
+                alice('/api/accounts/bob/password','PUT',{'new_password':'unauthorized-password'},403)
+                alice('/api/accounts/bob','DELETE',status=403)
+                administrator=client()
+                administrator('/api/login','POST',{'username':'admin','password':'integration-test-password'})
+                administrator('/api/accounts/admin','PUT',{'enabled':False},403)
+                administrator('/api/accounts/admin/password','PUT',{'new_password':'unauthorized-password'},403)
+                administrator('/api/accounts/admin','DELETE',status=403)
                 alice('/api/registration','PUT',{'enabled':True},403)
                 api('/api/registration','PUT',{'enabled':True})
                 assert bob('/api/status')['registration_enabled'] is True
@@ -117,13 +125,45 @@ def run(binary, kind, db_url=''):
                 assert not bob('/api/overview')['sites']
                 assert len(api('/api/overview')['sites'])==8
                 bob('/api/sites/'+alice_id+'/report',status=404)
-                alice('/api/sites/'+alice_id,'DELETE')
-                alice('/api/password','PUT',{'current_password':'alice-test-password','new_password':'alice-new-password'})
+                bob_id=bob('/api/sites','POST',own)['id']
+                def account(name):
+                    return next(u for u in api('/api/accounts')['accounts'] if u['username']==name)
+                assert account('admin')['role']=='admin' and account('admin')['site_count']==8
+                assert account('alice')['enabled'] and account('alice')['site_count']==1
+                assert account('bob')['site_count']==1
+                second_alice=client()
+                second_alice('/api/login','POST',{'username':'alice','password':'alice-test-password'})
+                assert api('/api/accounts/alice','PUT',{'enabled':False})['enabled'] is False
+                assert not account('alice')['enabled'] and account('alice')['site_count']==1
+                alice('/api/overview',status=401)
+                second_alice('/api/overview',status=401)
+                alice('/api/login','POST',{'username':'alice','password':'alice-test-password'},401)
+                assert api('/api/accounts/alice','PUT',{'enabled':True})['enabled'] is True
+                alice('/api/overview',status=401)
+                alice('/api/login','POST',{'username':'alice','password':'alice-test-password'})
+                preserved=alice('/api/overview')['sites']
+                assert len(preserved)==1 and preserved[0]['id']==alice_id and not preserved[0]['config']['enabled']
+                second_alice('/api/login','POST',{'username':'alice','password':'alice-test-password'})
+                api('/api/accounts/alice/password','PUT',{'new_password':'alice-reset-password'})
+                alice('/api/overview',status=401)
+                second_alice('/api/overview',status=401)
+                alice('/api/login','POST',{'username':'alice','password':'alice-test-password'},401)
+                alice('/api/login','POST',{'username':'alice','password':'alice-reset-password'})
+                alice('/api/password','PUT',{'current_password':'alice-reset-password','new_password':'alice-new-password'})
                 alice('/api/overview',status=401)
                 alice('/api/login','POST',{'username':'alice','password':'alice-new-password'})
                 api('/api/registration','PUT',{'enabled':False})
                 assert not bob('/api/status')['registration_enabled']
-                assert bob('/api/overview')['sites']==[]
+                assert [s['id'] for s in bob('/api/overview')['sites']]==[bob_id]
+                assert api('/api/accounts/alice','DELETE')['deleted_sites']==1
+                alice('/api/overview',status=401)
+                alice('/api/login','POST',{'username':'alice','password':'alice-new-password'},401)
+                administrator('/api/accounts','POST',{'username':'alice','password':'new-account-password'},409)
+                assert all(u['username']!='alice' for u in api('/api/accounts')['accounts'])
+                assert [s['id'] for s in bob('/api/overview')['sites']]==[bob_id]
+                assert len(api('/api/overview')['sites'])==8
+                assert api('/api/accounts/bob','DELETE')['deleted_sites']==1
+                bob('/api/overview',status=401)
                 def runtime(): return next(s['runtime'] for s in api('/api/overview')['sites'] if s['id']==sid)
                 def all_active(rank):
                     rows=api('/api/overview')['sites']
