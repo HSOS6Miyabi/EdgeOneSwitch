@@ -18,9 +18,9 @@ impl Provider {
 fn cloud_identifier(s:&str,max:usize)->bool {
     !s.is_empty() && s.len()<=max && s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')
 }
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum Mode { Monitor, Simulation, Automatic }
+pub enum Mode { #[default] Monitor, Simulation, Automatic, Ddns }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -92,6 +92,7 @@ pub struct Config {
     pub domain: String,
     pub provider: Provider,
     pub mode: Mode,
+    #[serde(default, skip_serializing_if="Option::is_none")] pub ddns: Option<crate::ddns::Settings>,
     #[serde(default)] pub origin_mode: OriginMode,
     #[serde(default)] pub origin_group_id: String,
     pub enabled: bool,
@@ -220,7 +221,7 @@ impl Config {
             Provider::Esa => format!("esa:{}:{}", self.region, self.record_id),
             Provider::TencentCdn => format!("tencent-cdn:{}", self.domain.to_ascii_lowercase()),
             Provider::AlibabaCdn => format!("alibaba-cdn:{}", self.domain.to_ascii_lowercase()),
-            Provider::Cloudflare|Provider::CloudflareDns => format!("cloudflare:{}:{}",self.zone_id,self.domain),
+            Provider::Cloudflare|Provider::CloudflareDns => format!("cloudflare-record:{}:{}:{}",self.zone_id,self.domain,self.dns_record_type().unwrap_or("unknown")),
             Provider::Dnspod => format!("dnspod:{}:{}",self.zone_id,self.record_id),
             Provider::AlibabaDns => format!("alidns:{}",self.record_id),
             Provider::Route53 => format!("route53:{}:{}:{}",self.zone_id,self.domain,self.record_id),
@@ -228,6 +229,10 @@ impl Config {
             Provider::HuaweiCdn => format!("huawei-cdn:{}",self.domain),
             Provider::Bunny => format!("bunny:{}",self.record_id),
         }
+    }
+    pub fn dns_record_type(&self)->Option<&'static str>{
+        if self.mode==Mode::Ddns{return self.ddns.as_ref().map(|d|d.family.record_type());}
+        self.managed_origins().next().and_then(|o|dns_target_type(&o.target))
     }
     pub fn validate(&mut self, credentials: &Credentials) -> Result<()> {
         self.name = self.name.trim().to_owned();
@@ -238,6 +243,11 @@ impl Config {
         self.zone_id = self.zone_id.trim().to_owned();
         self.record_id = self.record_id.trim().to_owned();
         self.origin_group_id=self.origin_group_id.trim().to_owned();
+        if self.mode==Mode::Ddns{
+            ensure!(self.provider.dns_only(),"DDNS 仅支持普通 DNS 供应商");
+            self.ddns.as_mut().ok_or_else(||anyhow::anyhow!("请配置 DDNS 地址来源"))?.validate()?;
+            self.origin_mode=OriginMode::Direct;self.origins.clear();self.public_url.clear();self.public_target.clear();
+        }else{self.ddns=None;}
         ensure!(!self.origin_mode.native()||self.provider==Provider::Edgeone,"此供应商尚不支持原生源站组模式");
         if self.origin_mode==OriginMode::GroupMembers {ensure!(valid_group_id(&self.origin_group_id),"请选择有效的源站组");}else{self.origin_group_id.clear();}
         if self.origin_mode.native()||self.provider.dns_only() {self.origin_host.clear();}
@@ -250,7 +260,7 @@ impl Config {
         ensure!(self.recovery_seconds <= 86400 && self.dwell_seconds <= 86400, "恢复确认和回切等待不得超过 86400 秒");
         ensure!((10..=3600).contains(&self.retry_seconds), "API 重试间隔应为 10–3600 秒");
         ensure!((15..=3600).contains(&self.confirm_seconds), "配置确认等待应为 15–3600 秒");
-        ensure!((2..=16).contains(&self.origins.len()), "请配置 2–16 个源站，顺序代表优先级");
+        if self.mode!=Mode::Ddns{ensure!((2..=16).contains(&self.origins.len()), "请配置 2–16 个源站，顺序代表优先级");}
         ensure!(self.origin_host.is_empty() || valid_target(&self.origin_host), "回源 Host 必须为域名或 IP");
         match self.provider {
             Provider::Edgeone => ensure!(self.zone_id.starts_with("zone-") && self.zone_id.len() <= 100 && self.zone_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'), "请输入 EO ZoneId"),
@@ -297,8 +307,12 @@ impl Config {
                 self.record_id=id.to_string();
             }
         }
-        if self.mode == Mode::Automatic || !credentials.secret_key.is_empty() || !credentials.access_id.is_empty() {
+        if matches!(self.mode,Mode::Automatic|Mode::Ddns) || !credentials.secret_key.is_empty() || !credentials.access_id.is_empty() {
             credentials.validate_for(self.provider)?;
+        }
+        if self.mode==Mode::Ddns{
+            ensure!(self.provider!=Provider::Route53||self.dns_record_type()==Some(self.record_id.as_str()),"DDNS 地址类型与 Route 53 记录类型不一致");
+            return Ok(());
         }
         if !self.public_url.is_empty() { valid_url(&self.public_url)?; }
         if !self.public_target.is_empty() {

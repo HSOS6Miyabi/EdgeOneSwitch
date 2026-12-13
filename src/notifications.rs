@@ -16,10 +16,10 @@ const TYPES:&[(&str,&str)]=&[
     ("public_down","公网不可用"),("public_up","公网恢复"),("all_down","无健康备用源站"),
     ("switch_confirmed","云端切换确认"),("switch_requested","切换请求"),("switch_error","切换失败"),
     ("switch_timeout","切换确认超时"),("switch_simulated","模拟切换"),("cloud_error","云 API 异常"),
-    ("cloud_observed","云端源站变化")
+    ("cloud_observed","云端源站变化"),("ddns_requested","DDNS 更新请求"),("ddns_confirmed","DDNS 更新确认"),("ddns_error","DDNS 更新异常"),("ddns_timeout","DDNS 确认超时")
 ];
 fn default_events()->Vec<String>{
-    ["origin_down","origin_up","public_down","public_up","all_down","switch_confirmed","switch_error","switch_timeout","cloud_error"].into_iter().map(str::to_owned).collect()
+    ["origin_down","origin_up","public_down","public_up","all_down","switch_confirmed","switch_error","switch_timeout","cloud_error","ddns_confirmed","ddns_error","ddns_timeout"].into_iter().map(str::to_owned).collect()
 }
 #[derive(Clone,Copy,Debug,Default,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(rename_all="snake_case")]
@@ -78,6 +78,7 @@ fn notice(c:&Config,e:&Event)->Notice{
     Notice{event_id:e.id.clone(),site_id:e.site_id.clone(),website:if c.website.is_empty(){c.domain.clone()}else{c.website.clone()},name:c.name.clone(),domain:c.domain.clone(),provider:serde_json::to_value(c.provider).ok().and_then(|v|v.as_str().map(str::to_owned)).unwrap_or_default(),kind:e.kind.clone(),ts:e.ts,message:e.message.clone(),from:origin_name(c,&e.from_origin),to:origin_name(c,&e.to_origin)}
 }
 pub async fn enqueue(tx:&mut Transaction<'_,Any>,site:&str,events:&[Event])->Result<()>{
+    if !crate::features::enabled("notifications"){return Ok(())}
     let owner:Option<String>=sqlx::query_scalar("SELECT username FROM op_site_owners WHERE site_id=$1").bind(site).fetch_optional(&mut **tx).await?;
     if owner.as_deref()!=Some("admin"){return Ok(())}
     let raw:String=sqlx::query_scalar("SELECT config FROM op_notification_settings WHERE id=1").fetch_one(&mut **tx).await?;
@@ -222,6 +223,7 @@ async fn process(a:&App,db:&Db)->Result<()>{
     Ok(())
 }
 pub async fn run(a:Arc<App>){
+    if !crate::features::enabled("notifications"){return;}
     let mut ticks=tokio::time::interval(Duration::from_secs(5));ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop{
         ticks.tick().await;

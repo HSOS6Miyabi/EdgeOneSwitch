@@ -48,12 +48,15 @@ fn domain_item(domain:&str,zone:&str,record:&str,cname:&str,status:&str,origin_t
 fn cloudflare_domains(rows:&[Value],zone:&str)->Vec<Value>{cloudflare_domains_for(rows,zone,true)}
 fn cloudflare_domains_for(rows:&[Value],zone:&str,proxied:bool)->Vec<Value>{
     let mut counts=std::collections::HashMap::new();
+    let mut load_balancers=std::collections::HashSet::new();
+    let key=|row:&Value|(canonical_target(field(row,"name")),if proxied{String::new()}else{field(row,"type").to_owned()});
     for row in rows.iter().filter(|r|matches!(field(r,"type"),"A"|"AAAA"|"CNAME"|"LB")){
-        *counts.entry(canonical_target(field(row,"name"))).or_insert(0usize)+=1;
+        if field(row,"type")=="LB"{load_balancers.insert(canonical_target(field(row,"name")));}
+        *counts.entry(key(row)).or_insert(0usize)+=1;
     }
     rows.iter().filter_map(|row|{
         let name=field(row,"name");
-        if counts.get(&canonical_target(name))!=Some(&1){return None;}
+        if load_balancers.contains(&canonical_target(name))||counts.get(&key(row))!=Some(&1){return None;}
         let (typ,target)=if proxied{extended::cloudflare_managed_target(row)}else{extended::cloudflare_target(row,false)}.ok()?;
         let mut item=domain_item(name,zone,field(row,"id"),"",if proxied{"proxied"}else{"DNS only"},typ,target)?;
         if !proxied{if let Some(ttl)=row.get("ttl").and_then(Value::as_u64){item["ttl"]=json!(ttl);}}

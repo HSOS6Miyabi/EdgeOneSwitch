@@ -257,7 +257,9 @@ pub async fn read(client: &Client, config: &Config, creds: &Credentials) -> Resu
 
 pub async fn write(client: &Client, config: &Config, creds: &Credentials, target: &str, observed: &Observed) -> Result<String> {
     creds.validate_for(config.provider)?;
-    ensure!(config.by_target(target).is_some(),"目标源站不在配置列表中");
+    if config.mode==crate::model::Mode::Ddns{
+        ensure!(config.provider.dns_only()&&config.ddns.as_ref().is_some_and(|d|target.parse().is_ok_and(|ip|d.accepts(ip)))&&config.dns_record_type()==Some(observed.record_type.as_str()),"DDNS 目标地址与记录类型不符");
+    }else{ensure!(config.by_target(target).is_some(),"目标源站不在配置列表中");}
     match config.provider {
         Provider::Edgeone => {
             if config.origin_mode.native() {return eo_groups::write(client,config,creds,target,observed).await;}

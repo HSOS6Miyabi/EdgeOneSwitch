@@ -46,6 +46,7 @@ fn cloudflare_record(config:&Config,record:&Value,trace:String)->Result<Observed
     let plain=config.provider==Provider::CloudflareDns;
     let (typ,raw)=cloudflare_target(record,!plain)?;
     if plain{ensure!(record["id"].as_str().is_some_and(|s|s.eq_ignore_ascii_case(&config.record_id)),"Cloudflare DNS 记录 ID 与配置不符");}
+    if config.mode==crate::model::Mode::Ddns{ensure!(config.dns_record_type()==Some(typ),"DDNS 地址类型与 Cloudflare 记录类型不一致");}
     ensure!(config.managed_origins().all(|o|record_matches(typ,&o.target)),"所有候选源站必须与 Cloudflare 现有 DNS 记录类型一致");
     ensure!(typ!="CNAME" || !config.managed_origins().any(|o|cloudflare_tunnel(&o.target)),"候选源站不能指向 Cloudflare Tunnel");
     Ok(Observed{target:canonical_target(raw),record_type:typ.into(),request_id:trace,metadata:json!({"id":record["id"]})})
@@ -61,7 +62,8 @@ fn cloudflare_list(config:&Config,value:&Value,trace:String)->Result<Observed>{
         match record["type"].as_str() {
             Some("LB")=>bail!("Cloudflare 负载均衡记录优先于同名 DNS 记录，拒绝修改"),
             Some("A"|"AAAA"|"CNAME")=>{
-                ensure!(matching.is_none(),"Cloudflare 仅支持同一域名具有一条普通代理源站记录的配置");
+                if config.provider==Provider::CloudflareDns&&record["type"].as_str()!=config.dns_record_type(){continue;}
+                ensure!(matching.is_none(),"Cloudflare 同名同类型记录不唯一或代理源站配置包含多条记录");
                 matching=Some(record);
             }
             _=>{}
