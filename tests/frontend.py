@@ -21,7 +21,15 @@ def main():
         elif path=='/notifications/test':smtp_test.append(True);res={'ok':True}
         elif path=='/discover':
             reqdata=req.post_data_json
-            if not reqdata.get('scope'):res={'kind':'scopes','items':[{'id':'zone-demo','name':'Example zone'}],'groups':[],'next':None,'group_next':None}
+            if reqdata['provider'] in ('cloudflare_dns','dnspod','alibaba_dns','route53'):
+                zones={'cloudflare_dns':'a'*32,'dnspod':'example.com','alibaba_dns':'example.com','route53':'Z123ABC'}
+                ids={'cloudflare_dns':'b'*32,'dnspod':'12345','alibaba_dns':'54321','route53':'A'}
+                provider=reqdata['provider'];zone=zones[provider]
+                if not reqdata.get('scope'):res={'kind':'scopes','items':[{'id':zone,'name':'example.com'}],'groups':[],'next':None,'group_next':None}
+                else:
+                    assert reqdata['scope']==zone
+                    res={'kind':'domains','items':[{'domain':'dns.example.com','zone_id':zone,'record_id':ids[provider],'origin_type':'A','origin':'192.0.2.10','ttl':120,'status':'DNS only'}],'groups':[],'next':None,'group_next':None}
+            elif not reqdata.get('scope'):res={'kind':'scopes','items':[{'id':'zone-demo','name':'Example zone'}],'groups':[],'next':None,'group_next':None}
             else:res={'kind':'domains','items':[{'domain':'group.example.com','zone_id':'zone-demo','record_id':'','cname':'cdn.example.net','status':'online','origin_type':'ORIGIN_GROUP','origin':'origin-primary'}],'groups':[{'id':'origin-primary','name':'Primary cluster','members':[{'target':'192.0.2.10','weight':100},{'target':'192.0.2.11','weight':0}],'host_header':''},{'id':'origin-backup','name':'Backup cluster','members':[{'target':'192.0.2.20','weight':50},{'target':'192.0.2.21','weight':50}],'host_header':''}],'next':None,'group_next':None}
         elif path=='/overview':res={'sites':sites,'metrics':[],'events':events,'database':'postgresql','environment_database':bool(state['environment_database']),'retention_days':30}
         elif path=='/sites' and method=='POST':
@@ -194,6 +202,47 @@ def main():
         assert saved[-1]['origin_mode']=='local_group'
         assert [g['priority'] for g in saved[-1]['origins']]==[1,1]
         assert {g['members'][0]['target'] for g in saved[-1]['origins']}=={'192.0.2.20','192.0.2.21'}
+        # The DNS providers are ordinary options in the same site editor.
+        for provider,zone,record in [('cloudflare_dns','a'*32,'b'*32),('dnspod','example.com','12345'),('alibaba_dns','example.com','54321'),('route53','Z123ABC','A')]:
+            page.get_by_role('button',name='＋ 添加站点').click();form=page.locator('#editor')
+            form.locator('[name=provider]').select_option(provider)
+            expect(form.locator('[name=public_target]')).to_have_count(0)
+            expect(form.locator('[name=origin_mode] option[value=direct]')).to_have_text('直接修改 DNS 记录')
+            form.locator('input[name=name]').first.fill('DNS '+provider)
+            if provider=='cloudflare_dns':
+                expect(form.locator('[name=access_id]')).to_have_count(0)
+                form.locator('[name=secret_key]').fill('fixture-only-token')
+            else:
+                form.locator('[name=access_id]').fill('fixture-access-id')
+                form.locator('[name=secret_key]').fill('fixture-only-secret')
+            form.get_by_role('button',name='拉取云端资源').click()
+            expect(form.locator('#discover-scope')).to_be_visible()
+            form.locator('#discover-scope').select_option(zone)
+            form.get_by_role('button',name='读取该站点资源').click()
+            expect(form.locator('#discover-domain')).to_be_visible()
+            expect(form.locator('#discover-domain option').nth(1)).to_contain_text('TTL 120s')
+            form.locator('#discover-domain').select_option('0')
+            form.get_by_role('button',name='使用所选 DNS 记录').click()
+            expect(form.locator('[name=domain]')).to_have_value('dns.example.com')
+            expect(form.locator('[name=zone_id]')).to_have_value(zone)
+            expect(form.locator('[name=record_id]')).to_have_value(record)
+            expect(form.locator('[data-origin="0"] [name=target]')).to_have_value('192.0.2.10')
+            form.locator('[data-origin="1"] [name=target]').fill('192.0.2.11')
+            form.locator('[data-origin="1"] [name=health_url]').fill('https://dns.example.com/health')
+            capture_modal(page,f'editor-{provider}.png')
+            for width in (390,320):
+                page.set_viewport_size({'width':width,'height':844})
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth+1")
+                assert page.locator('#modal').evaluate('el=>el.scrollWidth <= el.clientWidth+1')
+                if provider=='route53':capture_modal(page,f'editor-route53-{width}.png')
+            page.set_viewport_size({'width':1440,'height':1000})
+            form.get_by_role('button',name='保存配置').click()
+            expect(page.get_by_role('heading',name='DNS '+provider,exact=True)).to_be_visible()
+            assert saved[-1]['provider']==provider and saved[-1]['record_id']==record
+            assert saved[-1]['zone_id']==zone and saved[-1]['domain']=='dns.example.com'
+            assert not saved[-1].get('public_target')
+        page.locator('#provider-filter').select_option('route53');expect(page.locator('.site')).to_have_count(1)
+        page.locator('#provider-filter').select_option('')
         page.get_by_role('button',name='退出',exact=True).click();expect(page.get_by_role('heading',name='用户登录')).to_be_visible();assert not page.locator('#toast').evaluate("el=>el.classList.contains('visible')");assert page.evaluate("document.body.getBoundingClientRect().height>=innerHeight");capture_page(page,'login-desktop.png');page.set_viewport_size({'width':390,'height':844});capture_page(page,'login-mobile.png');assert not errors,errors;browser.close()
-    server.shutdown();print('Chromium UI: initialization, eight providers, cloud resource discovery, native group editing, SMTP settings, two website groups, clone, filter, AND conditions, pause/resume, independent check, CSV export, charts and mobile layout passed')
+    server.shutdown();print('Chromium UI: initialization, eight CDN and four DNS providers, cloud resource discovery, native group editing, SMTP settings, two website groups, clone, filter, AND conditions, pause/resume, independent check, CSV export, charts and mobile layout passed')
 if __name__=='__main__':main()

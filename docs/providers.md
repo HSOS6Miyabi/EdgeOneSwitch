@@ -4,9 +4,9 @@
 
 ## 1. 通用流程
 
-OriginPilot 管理云端已经存在的加速实例。请先在供应商控制台创建实例、绑定域名、完成证书配置并设置一个普通源站，然后在 OriginPilot 中添加加速实例。
+OriginPilot 管理云端已经存在的加速实例和普通公网 DNS 记录。CDN 用户先在供应商控制台创建实例、绑定域名、完成证书配置并设置普通源站；DNS 用户先创建一条现有记录，然后在 OriginPilot 的站点编辑器选择相应供应商。
 
-同一网站可绑定多个供应商，每个实例独立保存凭据、候选源站、健康策略及运行状态。网站分组用于集中查看，不会自动修改其他实例的配置，也不会替代公网 DNS 调度。
+同一网站可绑定多个供应商，每个实例独立保存凭据、候选源站、健康策略及运行状态。网站分组用于集中查看，不会自动修改其他实例的配置。普通 DNS 记录可作为同一网站的独立管理实例。
 
 1. 在云控制台确认目标实例的加速域名、资源 ID、当前源站、回源协议、端口和 Host。
 2. 创建专用访问凭据，按下文的 API 动作授予最低必要权限，并尽可能将资源范围限定为目标加速实例。
@@ -15,7 +15,7 @@ OriginPilot 管理云端已经存在的加速实例。请先在供应商控制�
 5. 使用测试实例完成故障及回切演练后，再启用正式实例的自动模式。保存自动模式配置时，程序先读取云端当前源站并确认其属于候选列表。
 6. 后续编辑配置时，凭据字段均留空可保留已有加密凭据；更改供应商须重新填写对应凭据。
 
-直接源站模式面向单个实际回源地址的实例。八种加速服务还支持 [本地源站组](origin-groups.md)，控制器根据组级健康状态与优先级选择一个实际成员，通过相同的普通源站接口写入云端。EdgeOne 另有原生源站组管理模式。直接源站模式下，每个实例可维护 2–16 个候选源站。云平台原生的源站组、按路径分流、负载均衡及其他复杂回源策略不在直接源站适配器的管理范围内。若已有复杂配置，先核实其与普通回源地址的关系，避免其他规则覆盖切换结果。不同平台对复杂配置的自动识别范围不同，操作前仍需在供应商控制台检查。
+直接源站模式面向单个实际回源地址的实例。八种加速服务及四种普通 DNS 供应商还支持 [本地源站组](origin-groups.md)，控制器根据组级健康状态与优先级选择一个实际成员，通过相同的普通源站接口写入云端。EdgeOne 另有原生源站组管理模式。直接源站模式下，每个实例可维护 2–16 个候选源站。云平台原生的源站组、按路径分流、负载均衡及其他复杂回源策略不在直接源站适配器的管理范围内。若已有复杂配置，先核实其与普通回源地址的关系，避免其他规则覆盖切换结果。不同平台对复杂配置的自动识别范围不同，操作前仍需在供应商控制台检查。
 
 ## 2. 腾讯云 EdgeOne
 
@@ -182,3 +182,29 @@ DNS 加速、Storage Zone、Load Balancer、Push Zone、Stream Library、特殊�
 CloudFront 接入地址示例 d123example.cloudfront.net；EdgeOne 接入地址使用控制台分配的 CNAME。不能填写相同的公网域名作为专用接入地址，也不要将源站地址当作 CDN 地址。
 
 两套实例均可使用相同的物理主备源站，CloudFront 实例需使用对应的源站域名。实例独立执行切换，因此不同 CDN 的配置下发时间、错误和当前源站可能暂时不同。
+
+## 11. 普通公网 DNS
+
+在相同的站点编辑器中选择下表的 DNS 供应商，填写完整解析域名（例如 `www.example.com`），选择现有 DNS 记录并配置候选源站。直接修改 DNS 记录与本地源站组均使用现有健康检查、优先级和回切机制。
+
+| 供应商 | 资源标识 | 凭据 | 查询接口 | 更新接口 |
+| --- | --- | --- | --- | --- |
+| Cloudflare DNS | Zone ID、记录 ID | API Token | List Zones、List DNS Records | PATCH DNS Record |
+| 腾讯云 DNSPod | 主域名、RecordId | SecretId / SecretKey | DescribeDomainList、DescribeRecordList | ModifyRecordFields |
+| 阿里云云解析 DNS | 主域名、RecordId | AccessKey ID / Secret | DescribeDomains、DescribeDomainRecords | UpdateDomainRecord |
+| AWS Route 53 | Hosted Zone ID、记录类型 | IAM Access Key | ListHostedZones、GetHostedZone、ListResourceRecordSets | ChangeResourceRecordSets |
+
+- 支持单值 A、AAAA、CNAME，所有候选源站必须与所选记录类型一致。主域名本身可通过 `@` 主机记录管理，子域名使用其完整名称。
+- Cloudflare DNS 只管理未开启代理的记录，并要求同一名称仅有一条普通地址记录。已开启代理的记录使用原有 Cloudflare 供应商。
+- DNSPod 和阿里云 DNS 只管理默认解析线路内的普通记录。若同名同类型存在多条启用记录，程序拒绝更新。DNSPod 已配置权重或服务商健康监控的记录，以及阿里云 DNS 已锁定或启用权重负载均衡的记录不在管理范围内。
+- Route 53 仅支持 AWS 国际站的公网 Hosted Zone、简单路由和单值记录集，不支持 Alias、原生健康检查或其他路由策略。更新采用同一事务内删除原记录集、创建新记录集的方式，保留名称、类型和 TTL。
+- DNSPod 使用 TC3-HMAC-SHA256（API 2021-03-23），仅修改 `value` 字段。阿里云 DNS 使用 ACS3-HMAC-SHA256（API 2015-01-09），提交原主机记录、线路和 TTL。Cloudflare 仅提交 `content`。Route 53 使用 AWS Signature Version 4（`us-east-1/route53`）。
+- 使用专用、限定资源范围的访问凭据。资源发现所需的列表权限可按实际使用情况授予；执行自动切换需要目标记录的查询与修改权限。
+- TTL 和 DNS 缓存会影响真实客户端观察到变更的时间。云 API 重新读取到目标值表示管理配置已更新；这不表示全球递归解析器缓存已失效。公网监视按解析结果访问域名，不配置 CDN 专用接入地址。每个候选源站的独立 HTTP/HTTPS 检查仍保留 Host 与 TLS SNI。
+
+官方接口：
+
+- [Cloudflare DNS Records](https://developers.cloudflare.com/api/dns/records/)
+- [DNSPod DescribeRecordList](https://cloud.tencent.com/document/api/1427/56166)、[ModifyRecordFields](https://cloud.tencent.com/document/api/1427/83364)
+- [阿里云 DNS API 概览](https://www.alibabacloud.com/help/zh/dns/api-alidns-2015-01-09-overview)、[官方 Go SDK](https://github.com/alibabacloud-go/alidns-20150109)
+- [Route 53 ListResourceRecordSets](https://docs.aws.amazon.com/Route53/latest/APIReference/API_ListResourceRecordSets.html)、[ChangeResourceRecordSets](https://docs.aws.amazon.com/Route53/latest/APIReference/API_ChangeResourceRecordSets.html)

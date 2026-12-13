@@ -371,3 +371,42 @@ async fn migrates_legacy_account_schema(){
     assert_eq!(enabled,0);
     pool.close().await;std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn ordinary_dns_provider_validation_and_identity(){
+    let mut c=config();
+    c.origins.iter_mut().for_each(|o|o.health_url="https://www.example.com/health".into());
+    let token=Credentials{access_id:String::new(),secret_key:"fixture-token".into()};
+    let ak=Credentials{access_id:"FIXTUREKEY".into(),secret_key:"fixture-secret".into()};
+    let mut keys=std::collections::HashSet::new();
+    for (provider,zone,record) in [
+        (Provider::CloudflareDns,"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        (Provider::Dnspod,"Example.COM.","00042"),
+        (Provider::AlibabaDns,"example.com","123456"),
+        (Provider::Route53,"/hostedzone/Z123","a")
+    ]{
+        let mut site=c.clone();site.provider=provider;site.zone_id=zone.into();site.record_id=record.into();site.mode=Mode::Automatic;
+        site.public_target="old-cdn.example.net".into();site.origin_host="old.example.net".into();
+        assert!(site.validate(if provider.token_auth(){&token}else{&ak}).is_ok(),"{provider:?}");
+        assert!(keys.insert(site.resource_key()));
+        assert!(site.public_target.is_empty()&&site.origin_host.is_empty());
+        assert!(site.validate(&Credentials::default()).is_err());
+        site.origins[0].target="2001:db8::1".into();
+        assert!(site.validate(if provider.token_auth(){&token}else{&ak}).is_err());
+    }
+    assert_eq!(dns_relative_name("example.com","example.com").as_deref(),Some("@"));
+    assert_eq!(dns_relative_name("a.b.example.com","example.com").as_deref(),Some("a.b"));
+    assert!(dns_relative_name("badexample.com","example.com").is_none());
+    let mut site=c.clone();site.provider=Provider::Route53;site.zone_id="Z123".into();site.record_id="AAAA".into();
+    assert!(site.validate(&ak).is_err());
+    for (i,o) in site.origins.iter_mut().enumerate(){o.target=format!("2001:db8::{:x}",i+1);}
+    assert!(site.validate(&ak).is_ok());
+    site.record_id="CNAME".into();
+    for (i,o) in site.origins.iter_mut().enumerate(){o.target=format!("origin{i}.example.net");}
+    assert!(site.validate(&ak).is_ok());
+    site.origins[0].target=site.domain.clone();
+    assert!(site.validate(&ak).is_err());
+    c.provider=Provider::Cloudflare;c.zone_id="a".repeat(32);
+    let key=c.resource_key();c.provider=Provider::CloudflareDns;c.record_id="b".repeat(32);
+    assert_eq!(key,c.resource_key());
+}

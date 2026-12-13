@@ -10,9 +10,10 @@ pub fn id() -> String { Uuid::new_v4().to_string() }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum Provider { Edgeone, Esa, TencentCdn, AlibabaCdn, Cloudflare, Cloudfront, HuaweiCdn, Bunny }
+pub enum Provider { Edgeone, Esa, TencentCdn, AlibabaCdn, Cloudflare, Cloudfront, HuaweiCdn, Bunny, CloudflareDns, Dnspod, AlibabaDns, Route53 }
 impl Provider {
-    pub fn token_auth(self)->bool { matches!(self,Self::Cloudflare|Self::Bunny) }
+    pub fn token_auth(self)->bool { matches!(self,Self::Cloudflare|Self::CloudflareDns|Self::Bunny) }
+    pub fn dns_only(self)->bool { matches!(self,Self::CloudflareDns|Self::Dnspod|Self::AlibabaDns|Self::Route53) }
 }
 fn cloud_identifier(s:&str,max:usize)->bool {
     !s.is_empty() && s.len()<=max && s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')
@@ -143,6 +144,20 @@ fn is_domain(s: &str) -> bool {
     }) && s.parse::<IpAddr>().is_err()
 }
 pub fn valid_target(s: &str) -> bool { s.parse::<IpAddr>().is_ok() || is_domain(s) }
+pub fn dns_target_type(target:&str)->Option<&'static str>{
+    match target.parse::<IpAddr>(){
+        Ok(IpAddr::V4(_))=>Some("A"),
+        Ok(IpAddr::V6(_))=>Some("AAAA"),
+        Err(_) if is_domain(target)=>Some("CNAME"),
+        _=>None,
+    }
+}
+pub fn dns_relative_name(domain:&str,zone:&str)->Option<String>{
+    if !is_domain(domain)||!is_domain(zone){return None}
+    if domain==zone{Some("@".into())}else{
+        domain.strip_suffix(zone).and_then(|p|p.strip_suffix('.')).filter(|p|!p.is_empty()).map(str::to_owned)
+    }
+}
 pub fn url_host(url: &Url) -> Result<String> {
     Ok(match url.host().ok_or_else(||anyhow::anyhow!("健康检查 URL 缺少主机"))? {
         url::Host::Domain(host) => host.to_owned(),
@@ -205,7 +220,10 @@ impl Config {
             Provider::Esa => format!("esa:{}:{}", self.region, self.record_id),
             Provider::TencentCdn => format!("tencent-cdn:{}", self.domain.to_ascii_lowercase()),
             Provider::AlibabaCdn => format!("alibaba-cdn:{}", self.domain.to_ascii_lowercase()),
-            Provider::Cloudflare => format!("cloudflare:{}:{}",self.zone_id,self.domain),
+            Provider::Cloudflare|Provider::CloudflareDns => format!("cloudflare:{}:{}",self.zone_id,self.domain),
+            Provider::Dnspod => format!("dnspod:{}:{}",self.zone_id,self.record_id),
+            Provider::AlibabaDns => format!("alidns:{}",self.record_id),
+            Provider::Route53 => format!("route53:{}:{}:{}",self.zone_id,self.domain,self.record_id),
             Provider::Cloudfront => format!("cloudfront:{}",self.zone_id),
             Provider::HuaweiCdn => format!("huawei-cdn:{}",self.domain),
             Provider::Bunny => format!("bunny:{}",self.record_id),
@@ -222,9 +240,10 @@ impl Config {
         self.origin_group_id=self.origin_group_id.trim().to_owned();
         ensure!(!self.origin_mode.native()||self.provider==Provider::Edgeone,"此供应商尚不支持原生源站组模式");
         if self.origin_mode==OriginMode::GroupMembers {ensure!(valid_group_id(&self.origin_group_id),"请选择有效的源站组");}else{self.origin_group_id.clear();}
-        if self.origin_mode.native() {self.origin_host.clear();}
+        if self.origin_mode.native()||self.provider.dns_only() {self.origin_host.clear();}
+        if self.provider.dns_only(){self.public_target.clear();}
         ensure!(!self.name.is_empty() && self.name.chars().count() <= 100, "请输入站点名称（最多 100 个字符）");
-        ensure!(is_domain(&self.domain), "请输入有效的加速域名（国际化域名使用 Punycode）");
+        ensure!(is_domain(&self.domain), "请输入有效的域名（国际化域名使用 Punycode）");
         ensure!((5..=3600).contains(&self.interval), "检查间隔应为 5–3600 秒");
         ensure!((1..=30).contains(&self.timeout) && self.timeout < self.interval, "超时应为 1–30 秒且小于检查间隔");
         ensure!((1..=20).contains(&self.failure_count) && (1..=20).contains(&self.recovery_count), "连续检查次数应为 1–20");
@@ -245,9 +264,28 @@ impl Config {
                 ensure!(matches!(self.region.as_str(), "cn-hangzhou" | "ap-southeast-1"), "ESA 区域无效");
             }
             Provider::TencentCdn | Provider::AlibabaCdn => {}
-            Provider::Cloudflare => {
+            Provider::Cloudflare|Provider::CloudflareDns => {
                 self.zone_id=self.zone_id.to_ascii_lowercase();
                 ensure!(self.zone_id.len()==32&&self.zone_id.bytes().all(|b|b.is_ascii_hexdigit()),"请输入 Cloudflare Zone ID（32 位十六进制）");
+                if self.provider==Provider::CloudflareDns{
+                    self.record_id=self.record_id.to_ascii_lowercase();
+                    ensure!(self.record_id.len()==32&&self.record_id.bytes().all(|b|b.is_ascii_hexdigit()),"请输入 Cloudflare DNS 记录 ID（32 位十六进制）");
+                }
+            }
+            Provider::Dnspod|Provider::AlibabaDns=>{
+                self.zone_id=canonical_target(&self.zone_id);
+                ensure!(dns_relative_name(&self.domain,&self.zone_id).is_some(),"请输入解析记录所属的主域名");
+                if self.provider==Provider::Dnspod{
+                    self.record_id=self.record_id.parse::<u64>().ok().filter(|n|*n>0&&*n<=i64::MAX as u64).ok_or_else(||anyhow::anyhow!("请输入 DNSPod RecordId（正整数）"))?.to_string();
+                }else{
+                    ensure!(cloud_identifier(&self.record_id,128),"请输入阿里云 DNS RecordId");
+                }
+            }
+            Provider::Route53=>{
+                self.zone_id=self.zone_id.strip_prefix("/hostedzone/").unwrap_or(&self.zone_id).to_ascii_uppercase();
+                ensure!(self.zone_id.starts_with('Z')&&cloud_identifier(&self.zone_id,32)&&self.zone_id.bytes().all(|b|b.is_ascii_alphanumeric()),"请输入 Route 53 Hosted Zone ID");
+                self.record_id=self.record_id.to_ascii_uppercase();
+                ensure!(matches!(self.record_id.as_str(),"A"|"AAAA"|"CNAME"),"请选择 Route 53 记录类型");
             }
             Provider::Cloudfront => {
                 self.zone_id=self.zone_id.to_ascii_uppercase();
@@ -310,6 +348,11 @@ impl Config {
         }
         if matches!(self.provider,Provider::TencentCdn|Provider::HuaweiCdn) {
             ensure!(self.managed_origins().all(|o| !o.target.parse::<IpAddr>().is_ok_and(|ip|ip.is_ipv6())),"此平台适配器目前仅支持 IPv4 或普通域名源站");
+        }
+        if self.provider.dns_only(){
+            let typ=self.managed_origins().next().and_then(|o|dns_target_type(&o.target)).ok_or_else(||anyhow::anyhow!("DNS 记录值无效"))?;
+            ensure!(self.managed_origins().all(|o|dns_target_type(&o.target)==Some(typ)&&o.target!=self.domain),"DNS 候选地址必须具有相同记录类型，且不得指向待修改的域名本身");
+            if self.provider==Provider::Route53{ensure!(self.record_id==typ,"候选地址与 Route 53 记录类型不一致");}
         }
         if matches!(self.provider,Provider::Esa|Provider::Cloudflare) {
             let domains = self.managed_origins().all(|o| is_domain(&o.target));

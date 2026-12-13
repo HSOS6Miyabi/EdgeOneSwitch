@@ -27,11 +27,12 @@ fn cloudflare_tunnel(target:&str)->bool {
     let host=canonical_target(target);
     host.ends_with(".cfargotunnel.com") || host.ends_with(".fed-cfargotunnel.com")
 }
-pub(super) fn cloudflare_managed_target(record:&Value)->Result<(&str,&str)> {
+pub(super) fn cloudflare_managed_target(record:&Value)->Result<(&str,&str)> {cloudflare_target(record,true)}
+pub(super) fn cloudflare_target(record:&Value,proxied:bool)->Result<(&str,&str)> {
     let typ=record.get("type").and_then(Value::as_str).unwrap_or("");
     let record_id=record.get("id").and_then(Value::as_str).unwrap_or("");
     ensure!(record_id.len()==32&&record_id.bytes().all(|b|b.is_ascii_hexdigit()),"Cloudflare DNS 记录 ID 无效");
-    ensure!(record.get("proxied").and_then(Value::as_bool)==Some(true),"Cloudflare DNS 记录尚未启用代理加速");
+    ensure!(record.get("proxied").and_then(Value::as_bool)==Some(proxied),"Cloudflare DNS 记录代理状态与所选供应商不符");
     ensure!(record.get("private_routing").and_then(Value::as_bool)!=Some(true),"暂不支持 Cloudflare 私有网络回源");
     ensure!(!nonempty(record.pointer("/meta/shadowed_by"))&&record.pointer("/meta/is_glue").and_then(Value::as_bool)!=Some(true),"Cloudflare DNS 记录受委派影响");
     let raw=record.get("content").and_then(Value::as_str).unwrap_or("");
@@ -42,7 +43,9 @@ pub(super) fn cloudflare_managed_target(record:&Value)->Result<(&str,&str)> {
 fn cloudflare_record(config:&Config,record:&Value,trace:String)->Result<Observed>{
     let name=record.get("name").and_then(Value::as_str).unwrap_or("");
     ensure!(canonical_target(name)==config.domain,"Cloudflare DNS 记录域名不符");
-    let (typ,raw)=cloudflare_managed_target(record)?;
+    let plain=config.provider==Provider::CloudflareDns;
+    let (typ,raw)=cloudflare_target(record,!plain)?;
+    if plain{ensure!(record["id"].as_str().is_some_and(|s|s.eq_ignore_ascii_case(&config.record_id)),"Cloudflare DNS 记录 ID 与配置不符");}
     ensure!(config.managed_origins().all(|o|record_matches(typ,&o.target)),"所有候选源站必须与 Cloudflare 现有 DNS 记录类型一致");
     ensure!(typ!="CNAME" || !config.managed_origins().any(|o|cloudflare_tunnel(&o.target)),"候选源站不能指向 Cloudflare Tunnel");
     Ok(Observed{target:canonical_target(raw),record_type:typ.into(),request_id:trace,metadata:json!({"id":record["id"]})})
@@ -74,12 +77,16 @@ async fn cloudflare_read(client:&Client,config:&Config,creds:&Credentials)->Resu
     let trace=header_value(&r,"cf-ray");
     cloudflare_list(config,&json_response(r,"Cloudflare").await?,trace)
 }
+fn cloudflare_payload(config:&Config,target:&str,old:&Observed)->Value{
+    if config.provider==Provider::CloudflareDns{json!({"content":target})}else{json!({"type":old.record_type,"content":target,"proxied":true})}
+}
 async fn cloudflare_write(client:&Client,config:&Config,creds:&Credentials,target:&str,old:&Observed)->Result<String>{
     ensure!(record_matches(&old.record_type,target),"Cloudflare 目标源站与记录类型不符");
     ensure!(old.record_type!="CNAME" || !cloudflare_tunnel(target),"目标源站不能指向 Cloudflare Tunnel");
     let id=old.metadata.get("id").and_then(Value::as_str).ok_or_else(||anyhow!("缺少 Cloudflare 记录 ID"))?;
     ensure!(id.len()==32&&id.bytes().all(|b|b.is_ascii_hexdigit()),"Cloudflare DNS 记录 ID 无效");
-    let r=client.patch(format!("{}/{id}",cloudflare_url(config))).query(&[("include_shadow_metadata","true")]).bearer_auth(&creds.secret_key).json(&json!({"type":old.record_type,"content":target,"proxied":true})).send().await.map_err(transport_error)?;
+    let body=cloudflare_payload(config,target,old);
+    let r=client.patch(format!("{}/{id}",cloudflare_url(config))).query(&[("include_shadow_metadata","true")]).bearer_auth(&creds.secret_key).json(&body).send().await.map_err(transport_error)?;
     let trace=header_value(&r,"cf-ray");
     let v=json_response(r,"Cloudflare").await?;
     ensure!(v.get("success").and_then(Value::as_bool)==Some(true),"Cloudflare API 修改未成功");
@@ -228,15 +235,16 @@ fn aws_request_id(headers:&reqwest::header::HeaderMap)->String {
         .unwrap_or_default().to_owned()
 }
 fn aws_sign(method:&str,path:&str,headers:&BTreeMap<String,String>,body:&str,creds:&Credentials,date:&str)->String{aws_sign_query(method,path,"",headers,body,creds,date)}
-pub(super) fn aws_sign_query(method:&str,path:&str,query:&str,headers:&BTreeMap<String,String>,body:&str,creds:&Credentials,date:&str)->String{
+pub(super) fn aws_sign_query(method:&str,path:&str,query:&str,headers:&BTreeMap<String,String>,body:&str,creds:&Credentials,date:&str)->String{aws_sign_service("cloudfront",method,path,query,headers,body,creds,date)}
+pub(super) fn aws_sign_service(service:&str,method:&str,path:&str,query:&str,headers:&BTreeMap<String,String>,body:&str,creds:&Credentials,date:&str)->String{
     let canonical_headers=headers.iter().map(|(k,v)|format!("{k}:{}\n",v.trim())).collect::<String>();
     let signed=headers.keys().cloned().collect::<Vec<_>>().join(";");
     let digest=headers.get("x-amz-content-sha256").cloned().unwrap_or_else(||sha(body.as_bytes()));
     let canonical=format!("{method}\n{path}\n{query}\n{canonical_headers}\n{signed}\n{digest}");
-    let short=&date[..8];let scope=format!("{short}/us-east-1/cloudfront/aws4_request");
+    let short=&date[..8];let scope=format!("{short}/us-east-1/{service}/aws4_request");
     let sign=format!("AWS4-HMAC-SHA256\n{date}\n{scope}\n{}",sha(canonical.as_bytes()));
     let k=mac(format!("AWS4{}",creds.secret_key).as_bytes(),short.as_bytes());
-    let k=mac(&k,b"us-east-1");let k=mac(&k,b"cloudfront");let k=mac(&k,b"aws4_request");
+    let k=mac(&k,b"us-east-1");let k=mac(&k,service.as_bytes());let k=mac(&k,b"aws4_request");
     format!("AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed}, Signature={}",creds.access_id,hex::encode(mac(&k,sign.as_bytes())))
 }
 async fn aws_request(client:&Client,config:&Config,creds:&Credentials,method:Method,body:String,etag:Option<&str>)->Result<Response>{
@@ -302,7 +310,7 @@ async fn cloudfront_write(client:&Client,config:&Config,creds:&Credentials,targe
 
 pub(super) async fn read(client:&Client,config:&Config,creds:&Credentials)->Result<Observed>{
     match config.provider {
-        Provider::Cloudflare=>cloudflare_read(client,config,creds).await,
+        Provider::Cloudflare|Provider::CloudflareDns=>cloudflare_read(client,config,creds).await,
         Provider::Cloudfront=>cloudfront_read(client,config,creds).await,
         Provider::HuaweiCdn=>huawei_read(client,config,creds).await,
         Provider::Bunny=>bunny_read(client,config,creds).await,
@@ -311,7 +319,7 @@ pub(super) async fn read(client:&Client,config:&Config,creds:&Credentials)->Resu
 }
 pub(super) async fn write(client:&Client,config:&Config,creds:&Credentials,target:&str,old:&Observed)->Result<String>{
     match config.provider {
-        Provider::Cloudflare=>cloudflare_write(client,config,creds,target,old).await,
+        Provider::Cloudflare|Provider::CloudflareDns=>cloudflare_write(client,config,creds,target,old).await,
         Provider::Cloudfront=>cloudfront_write(client,config,creds,target,old).await,
         Provider::HuaweiCdn=>huawei_write(client,config,creds,target,old).await,
         Provider::Bunny=>bunny_write(client,config,creds,target,old).await,
@@ -322,6 +330,22 @@ pub(super) async fn write(client:&Client,config:&Config,creds:&Credentials,targe
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn cloudflare_dns_only_preserves_record_attributes(){
+        let mut c=crate::tests::config();c.provider=Provider::CloudflareDns;c.zone_id="a".repeat(32);c.record_id="b".repeat(32);
+        let mut row=json!({"id":c.record_id,"name":c.domain,"type":"A","content":"192.0.2.1","proxied":false,"ttl":120,"comment":"keep","tags":["env:prod"]});
+        let old=cloudflare_list(&c,&json!({"success":true,"result":[row.clone()],"result_info":{"total_pages":1,"total_count":1}}),"req".into()).unwrap();
+        assert_eq!(old.target,"192.0.2.1");
+        assert_eq!(cloudflare_payload(&c,"192.0.2.2",&old),json!({"content":"192.0.2.2"}));
+        row["proxied"]=json!(true);
+        assert!(cloudflare_record(&c,&row,String::new()).is_err());
+        row["proxied"]=json!(false);row["id"]=json!("c".repeat(32));
+        assert!(cloudflare_record(&c,&row,String::new()).is_err());
+        row["id"]=json!(c.record_id);row["private_routing"]=json!(true);
+        assert!(cloudflare_record(&c,&row,String::new()).is_err());
+        row["private_routing"]=json!(false);row["meta"]=json!({"shadowed_by":["example"]});
+        assert!(cloudflare_record(&c,&row,String::new()).is_err());
+    }
     #[test]
     fn cloudflare_single_proxied_record(){
         let c=crate::tests::config();

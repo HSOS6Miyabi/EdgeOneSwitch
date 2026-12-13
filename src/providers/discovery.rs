@@ -17,7 +17,7 @@ pub struct DiscoverInput{
 const PAGE:u64=100;
 fn page_size(provider:Provider,scope:&str)->u64{
     // Cloudflare List Zones accepts 5–50; DNS record lists have a different limit.
-    if provider==Provider::Cloudflare&&scope.is_empty(){50}else{PAGE}
+    if matches!(provider,Provider::Cloudflare|Provider::CloudflareDns)&&scope.is_empty(){50}else{PAGE}
 }
 fn page_number_and_size(provider:Provider,scope:&str,offset:u64)->Result<(u64,u64)>{
     let size=page_size(provider,scope);
@@ -45,7 +45,8 @@ fn domain_item(domain:&str,zone:&str,record:&str,cname:&str,status:&str,origin_t
     if !crate::model::valid_target(domain)||domain.parse::<std::net::IpAddr>().is_ok(){return None;}
     Some(json!({"domain":domain,"zone_id":zone,"record_id":record,"cname":cname,"status":status,"origin_type":origin_type,"origin":origin}))
 }
-fn cloudflare_domains(rows:&[Value],zone:&str)->Vec<Value>{
+fn cloudflare_domains(rows:&[Value],zone:&str)->Vec<Value>{cloudflare_domains_for(rows,zone,true)}
+fn cloudflare_domains_for(rows:&[Value],zone:&str,proxied:bool)->Vec<Value>{
     let mut counts=std::collections::HashMap::new();
     for row in rows.iter().filter(|r|matches!(field(r,"type"),"A"|"AAAA"|"CNAME"|"LB")){
         *counts.entry(canonical_target(field(row,"name"))).or_insert(0usize)+=1;
@@ -53,8 +54,10 @@ fn cloudflare_domains(rows:&[Value],zone:&str)->Vec<Value>{
     rows.iter().filter_map(|row|{
         let name=field(row,"name");
         if counts.get(&canonical_target(name))!=Some(&1){return None;}
-        let (typ,target)=extended::cloudflare_managed_target(row).ok()?;
-        domain_item(name,zone,field(row,"id"),"","proxied",typ,target)
+        let (typ,target)=if proxied{extended::cloudflare_managed_target(row)}else{extended::cloudflare_target(row,false)}.ok()?;
+        let mut item=domain_item(name,zone,field(row,"id"),"",if proxied{"proxied"}else{"DNS only"},typ,target)?;
+        if !proxied{if let Some(ttl)=row.get("ttl").and_then(Value::as_u64){item["ttl"]=json!(ttl);}}
+        Some(item)
     }).collect()
 }
 fn eo_group_page(v:&Value,offset:u64)->Result<(Vec<Value>,Option<String>)>{
@@ -68,7 +71,7 @@ fn bunny_cname<'a>(zone:&'a Value,hosts:&'a [Value])->&'a str{
     hosts.iter().filter(|h|h["IsSystemHostname"]==true).map(|h|field(h,"Value"))
         .find(|name|crate::model::valid_target(name)).unwrap_or("")
 }
-fn config(i:&DiscoverInput)->Result<Config>{
+pub(super) fn config(i:&DiscoverInput)->Result<Config>{
     // Reuse the existing signing path; this temporary object is never persisted.
     Ok(serde_json::from_value(json!({"name":"discovery","domain":"example.invalid","provider":i.provider,"mode":"monitor","origin_mode":OriginMode::Direct,"enabled":false,"zone_id":i.scope,"region":if i.region.is_empty(){"cn-hangzhou"}else{&i.region},"interval":10,"timeout":3,"failure_count":1,"recovery_count":1,"recovery_seconds":0,"dwell_seconds":0,"retry_seconds":10,"confirm_seconds":30,"origins":[]}))?)
 }
@@ -80,6 +83,7 @@ async fn json_get(req:reqwest::RequestBuilder)->Result<Value>{
 }
 pub async fn discover(client:&Client,i:&DiscoverInput,c:&Credentials)->Result<Value>{
     c.validate_for(i.provider)?;
+    if matches!(i.provider,Provider::Dnspod|Provider::AlibabaDns|Provider::Route53){return dns::discover(client,i,c).await;}
     ensure!(i.scope.is_empty()||valid_scope(&i.scope),"资源范围 ID 无效");
     let group_only=i.cursor.starts_with("groups:");
     ensure!(!group_only||(i.provider==Provider::Edgeone&&!i.scope.is_empty()),"源站组分页仅适用于已选定的 EO 站点");
@@ -89,6 +93,7 @@ pub async fn discover(client:&Client,i:&DiscoverInput,c:&Credentials)->Result<Va
     let (pnum,size)=page_number_and_size(i.provider,&i.scope,offset)?;
     let mut groups=Vec::new();let mut group_next=None;
     match i.provider{
+        Provider::Dnspod|Provider::AlibabaDns|Provider::Route53=>unreachable!("DNS discovery dispatched above"),
         Provider::Edgeone=>{
             if i.scope.is_empty(){
                 let v=tencent(client,c,"DescribeZones",json!({"Offset":offset,"Limit":PAGE})).await?;
@@ -141,7 +146,7 @@ pub async fn discover(client:&Client,i:&DiscoverInput,c:&Credentials)->Result<Va
             };
             Ok(result(kind,items,numbered_page(&v,"TotalCount",offset,a.len(),size),groups,None))
         },
-        Provider::Cloudflare=>{
+        Provider::Cloudflare|Provider::CloudflareDns=>{
             let base=if i.scope.is_empty(){"https://api.cloudflare.com/client/v4/zones".to_owned()}else{
                 ensure!(i.scope.len()==32&&i.scope.bytes().all(|b|b.is_ascii_hexdigit()),"Cloudflare Zone ID 无效");
                 format!("https://api.cloudflare.com/client/v4/zones/{}/dns_records",i.scope)
@@ -152,7 +157,7 @@ pub async fn discover(client:&Client,i:&DiscoverInput,c:&Credentials)->Result<Va
             ensure!(v["success"]==true,"Cloudflare 列表查询未成功");
             let a=array(&v,"/result")?;
             let items=if i.scope.is_empty(){a.iter().map(|z|scope_item(field(z,"id"),field(z,"name"))).collect()}else{
-                cloudflare_domains(a,&i.scope)
+                if i.provider==Provider::Cloudflare{cloudflare_domains(a,&i.scope)}else{cloudflare_domains_for(a,&i.scope,false)}
             };
             let next=if v.pointer("/result_info/total_pages").and_then(Value::as_u64).is_some_and(|n|n>pnum){Some((offset+size).to_string())}else{None};
             Ok(result(if i.scope.is_empty(){"scopes"}else{"domains"},items,next,groups,None))
