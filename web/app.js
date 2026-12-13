@@ -29,7 +29,7 @@ const ddnsSources={preset:'内置网站',website:'自定义网站',interface:'�
 function ddnsFields(c){
     const d=c.ddns;
     return select('地址类型','ddns_family',ddnsFamilies,d.family)+select('地址来源','ddns_source',ddnsSources,d.source)+
-        (d.source==='preset'?select('网站','ddns_preset',{ipify:'ipify',icanhazip:'icanhazip'},d.preset):d.source==='interface'?input('网卡名称','ddns_interface',d.interface,'text','required placeholder="pppoe-wan"'):input('网站 URL','ddns_url',d.url,'url','required placeholder="https://example.com/ip"'))+
+        (d.source==='preset'?select('网站','ddns_preset',{ipify:'ipify（纯文本）',ipify_json:'ipify（JSON）',icanhazip:'icanhazip（纯文本）'},d.preset):d.source==='interface'?input('网卡名称','ddns_interface',d.interface,'text','required placeholder="pppoe-wan"'):input('网站 URL','ddns_url',d.url,'url','required placeholder="https://example.com/ip"'))+
         input('提取正则表达式（可选）','ddns_pattern',d.pattern||'','text','placeholder="(?P&lt;ip&gt;…)"')+
         '<label class="checkline"><input name="ddns_allow_private" type="checkbox" '+(d.allow_private?'checked':'')+'> 允许发布私有地址</label>';
 }
@@ -44,7 +44,7 @@ function renderDdnsEditor(){
         select('运行模式','mode',modeOptions(c.mode),c.mode)+select('DNS 供应商','provider',Object.fromEntries(Object.entries(providers).filter(([k])=>dnsProviders.has(k))),c.provider)+
         providerFields(c)+credentialFields(c)+ddnsFields(c)+
         '<label class="checkline"><input name="enabled" type="checkbox" '+(c.enabled?'checked':'')+'> 启用 DDNS</label></div>'+
-        '<p class="hint">请选择已有的 A 或 AAAA 记录。内置网站按地址类型获取 IP；自定义网站和网卡支持正则表达式。正则优先读取名为 ip 的捕获组，其次读取第一个捕获组或整个匹配。获取到多个不同地址时，任务将停止本次更新。</p>'+
+        '<p class="hint">请选择已有的 A 或 AAAA 记录。内置网站按地址类型获取 IP，并自带纯文本或 JSON 提取规则；自定义网站和网卡支持正则表达式。正则优先读取名为 ip 的捕获组，其次读取第一个捕获组或整个匹配。获取到多个不同地址时，任务将停止本次更新。</p>'+
         (editing.hasCredentials&&editing.storedProvider===c.provider?'<p class="hint">凭据留空将保留已有凭据。</p>':'')+discoveryPanel()+
         '<div class="fields">'+[['检查间隔 (s)','interval',5,3600],['请求超时 (s)','timeout',1,30],['API 重试间隔 (s)','retry_seconds',10,3600],['云端确认期限 (s)','confirm_seconds',15,3600]].map(([l,n,min,max])=>input(l,n,c[n],'number','min="'+min+'" max="'+max+'" required')).join('')+'</div>'+
         '<div class="error"></div><div class="row between editor-actions">'+(editing.id?'<button type="button" data-action="remove" class="danger">删除站点与历史</button>':'<span></span>')+'<button type="submit" class="primary" '+(configEnabled(c)?'':'disabled')+'>保存配置</button></div></form>';

@@ -33,9 +33,9 @@ def main():
             else:res={'kind':'domains','items':[{'domain':'group.example.com','zone_id':'zone-demo','record_id':'','cname':'cdn.example.net','status':'online','origin_type':'ORIGIN_GROUP','origin':'origin-primary'}],'groups':[{'id':'origin-primary','name':'Primary cluster','members':[{'target':'192.0.2.10','weight':100},{'target':'192.0.2.11','weight':0}],'host_header':''},{'id':'origin-backup','name':'Backup cluster','members':[{'target':'192.0.2.20','weight':50},{'target':'192.0.2.21','weight':50}],'host_header':''}],'next':None,'group_next':None}
         elif path=='/overview':res={'sites':sites,'metrics':[],'events':events,'database':'postgresql','environment_database':bool(state['environment_database']),'retention_days':30}
         elif path=='/sites' and method=='POST':
-            cfg=req.post_data_json;saved.append(cfg);now=int(time.time());p=cfg['origins'][0]['id'];health={};assert len({o['id'] for o in cfg['origins']})==len(cfg['origins'])
+            cfg=req.post_data_json;saved.append(cfg);now=int(time.time());p=cfg['origins'][0]['id'] if cfg['origins'] else None;health={};assert len({o['id'] for o in cfg['origins']})==len(cfg['origins'])
             for i,o in enumerate(cfg['origins']):health[o['id']]={'status':'suppressed' if i==0 else 'healthy','successes':0 if i==0 else 3,'failures':0,'last':{'ok':i!=0,'eligible':False,'conditions':[True,False] if i==0 else [False],'latency':54,'detail':'HTTP 503；切换条件未全部满足' if i==0 else 'HTTP 200','ts':now}}
-            site_id=f'test-{len(sites)+1}';sites.append({'id':site_id,'config':cfg,'runtime':{'active':p,'status':'primary','health':health,'last_cycle':now,'public':{'ok':False,'eligible':True,'latency':51,'detail':'HTTP 503'}},'has_credentials':False});res={'id':site_id}
+            site_id=f'test-{len(sites)+1}';sites.append({'id':site_id,'config':cfg,'runtime':{'active':p,'status':'ddns_synced' if cfg['mode']=='ddns' else 'primary','observed_target':'2606:4700::1111' if cfg['mode']=='ddns' else '', 'health':health,'last_cycle':now,'public':None if cfg['mode']=='ddns' else {'ok':False,'eligible':True,'latency':51,'detail':'HTTP 503'}},'has_credentials':False});res={'id':site_id}
         elif path.endswith('/enable') and method=='PUT':
             site=next(s for s in sites if s['id']==path.split('/')[2]);site['config']['enabled']=req.post_data_json['enabled'];res={'enabled':site['config']['enabled']}
         elif path.endswith('/probe') and method=='POST':
@@ -243,6 +243,26 @@ def main():
             assert not saved[-1].get('public_target')
         page.locator('#provider-filter').select_option('route53');expect(page.locator('.site')).to_have_count(1)
         page.locator('#provider-filter').select_option('')
+        page.get_by_role('button',name='＋ 添加站点').click();form=page.locator('#editor')
+        form.locator('[name=mode]').select_option('ddns')
+        form.locator('[name=provider]').select_option('route53')
+        form.locator('input[name=name]').fill('Home IPv6')
+        form.locator('[name=domain]').fill('home.example.com')
+        form.locator('[name=zone_id]').fill('Z123ABC')
+        form.locator('[name=ddns_family]').select_option('ipv6')
+        form.locator('[name=ddns_source]').select_option('interface')
+        form.locator('[name=ddns_interface]').fill('pppoe-wan')
+        form.locator('[name=ddns_pattern]').fill('^2[0-9a-f:]+$')
+        form.locator('[name=access_id]').fill('fixture-access')
+        form.locator('[name=secret_key]').fill('fixture-secret')
+        capture_modal(page,'editor-ddns-ipv6.png')
+        page.once('dialog',lambda dialog:dialog.accept())
+        form.get_by_role('button',name='保存配置').click()
+        expect(page.get_by_role('heading',name='Home IPv6',exact=True)).to_be_visible()
+        assert saved[-1]['mode']=='ddns' and saved[-1]['record_id']=='AAAA' and saved[-1]['origins']==[]
+        assert saved[-1]['ddns']['family']=='ipv6' and saved[-1]['ddns']['interface']=='pppoe-wan'
+        assert saved[-1]['ddns']['pattern']=='^2[0-9a-f:]+$'
+        expect(page.locator('.site').filter(has_text='Home IPv6')).to_contain_text('2606:4700::1111')
         page.get_by_role('button',name='退出',exact=True).click();expect(page.get_by_role('heading',name='用户登录')).to_be_visible();assert not page.locator('#toast').evaluate("el=>el.classList.contains('visible')");assert page.evaluate("document.body.getBoundingClientRect().height>=innerHeight");capture_page(page,'login-desktop.png');page.set_viewport_size({'width':390,'height':844});capture_page(page,'login-mobile.png');assert not errors,errors;browser.close()
     server.shutdown();print('Chromium UI: initialization, eight CDN and four DNS providers, cloud resource discovery, native group editing, SMTP settings, two website groups, clone, filter, AND conditions, pause/resume, independent check, CSV export, charts and mobile layout passed')
 if __name__=='__main__':main()

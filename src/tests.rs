@@ -410,3 +410,28 @@ fn ordinary_dns_provider_validation_and_identity(){
     let key=c.resource_key();c.provider=Provider::CloudflareDns;c.record_id="b".repeat(32);
     assert_eq!(key,c.resource_key());
 }
+
+#[tokio::test]
+async fn cloudflare_record_identity_migration_preserves_existing_site(){
+    sqlx::any::install_default_drivers();
+    let dir=std::env::temp_dir().join(format!("originpilot-migration-{}",id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let url=format!("sqlite://{}/db.sqlite?mode=rwc",dir.display());
+    let db=Db::connect("sqlite",&url).await.unwrap();
+    let mut c=config();c.provider=Provider::CloudflareDns;c.zone_id="a".repeat(32);c.record_id="b".repeat(32);
+    let site=Site{id:id(),config:c.clone(),runtime:Runtime::default(),has_credentials:false};
+    db.create(&site,"").await.unwrap();
+    sqlx::query("UPDATE op_sites SET resource_key=$1 WHERE id=$2").bind(format!("cloudflare:{}:{}",c.zone_id,c.domain)).bind(&site.id).execute(&db.pool).await.unwrap();
+    sqlx::query("UPDATE op_schema_version SET version=6 WHERE id=1").execute(&db.pool).await.unwrap();
+    db.pool.close().await;
+    let db=Db::connect("sqlite",&url).await.unwrap();
+    let key:String=sqlx::query_scalar("SELECT resource_key FROM op_sites WHERE id=$1").bind(&site.id).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(key,c.resource_key());
+    c.mode=Mode::Ddns;c.ddns=Some(crate::ddns::Settings{family:crate::ddns::Family::Ipv6,..Default::default()});c.origins.clear();c.record_id="c".repeat(32);
+    let ipv6=Site{id:id(),config:c,runtime:Runtime::default(),has_credentials:false};
+    db.create(&ipv6,"").await.unwrap();
+    assert!(db.get(&site.id).await.unwrap().is_some());
+    assert!(db.get(&ipv6.id).await.unwrap().is_some());
+    db.pool.close().await;
+    std::fs::remove_dir_all(dir).unwrap();
+}

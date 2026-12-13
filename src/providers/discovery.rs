@@ -89,6 +89,7 @@ pub async fn discover(client:&Client,i:&DiscoverInput,c:&Credentials)->Result<Va
     if matches!(i.provider,Provider::Dnspod|Provider::AlibabaDns|Provider::Route53){return dns::discover(client,i,c).await;}
     ensure!(i.scope.is_empty()||valid_scope(&i.scope),"资源范围 ID 无效");
     let group_only=i.cursor.starts_with("groups:");
+    ensure!(!group_only||crate::features::enabled("origin_groups"),"源站组功能已禁用");
     ensure!(!group_only||(i.provider==Provider::Edgeone&&!i.scope.is_empty()),"源站组分页仅适用于已选定的 EO 站点");
     let cursor=i.cursor.strip_prefix("groups:").unwrap_or(&i.cursor);
     let offset=if cursor.is_empty(){0}else if i.provider==Provider::Cloudfront{0}else{cursor.parse::<u64>().map_err(|_|anyhow!("分页参数无效"))?};
@@ -113,7 +114,7 @@ pub async fn discover(client:&Client,i:&DiscoverInput,c:&Credentials)->Result<Va
             let a=array(&v,"/AccelerationDomains")?;
             let items=a.iter().filter_map(|z|{let o=&z["OriginDetail"];domain_item(field(z,"DomainName"),&i.scope,"",field(z,"Cname"),field(z,"DomainStatus"),field(o,"OriginType"),field(o,"Origin"))}).collect();
             let mut group_error=None;
-            if offset==0{
+            if offset==0&&crate::features::enabled("origin_groups"){
                 match eo_groups::list(client,c,&i.scope,None,0).await.and_then(|g|eo_group_page(&g,0)){
                     Ok(list)=>(groups,group_next)=list,
                     Err(e)=>group_error=Some(e.to_string()),

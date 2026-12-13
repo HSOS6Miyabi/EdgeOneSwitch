@@ -106,7 +106,7 @@ async fn migrate(pool:&AnyPool,kind:&str)->Result<()> {
     if version<7{
         let rows=sqlx::query("SELECT s.id,s.config,o.username FROM op_sites s JOIN op_site_owners o ON o.site_id=s.id").fetch_all(&mut *tx).await?;
         for row in rows{
-            let cfg:Config=serde_json::from_str(row.try_get("config")?)?;
+            let cfg:Config=serde_json::from_str(&row.try_get::<String,_>("config")?)?;
             if !matches!(cfg.provider,Provider::Cloudflare|Provider::CloudflareDns){continue;}
             let id:String=row.try_get("id")?;let owner:String=row.try_get("username")?;
             let key=cfg.resource_key();

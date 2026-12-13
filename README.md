@@ -216,7 +216,7 @@ GitHub Actions 在 `main` 分支提交和手动触发时构建 Linux amd64、arm
 地址来源：
 
 - 本地网卡：指定实际网卡名称。容器默认只能读取容器网络命名空间中的地址。
-- 内置网站：ipify（IPv4: api.ipify.org，IPv6: api6.ipify.org）、icanhazip（ipv4.icanhazip.com、ipv6.icanhazip.com）。
+- 内置网站：ipify（IPv4: api.ipify.org，IPv6: api6.ipify.org）、icanhazip（ipv4.icanhazip.com、ipv6.icanhazip.com），以及 ipify JSON（相同地址加 `?format=json`，内置 `ip` 字段提取规则）。
 - 自定义网站：支持公网 HTTP/HTTPS 标准端口；响应为纯 IP 时无需正则。JSON 响应可使用正则 `"ip"\s*:\s*"(?P<ip>[^"]+)"` 提取地址。
 
 正则优先使用名为 `ip` 的捕获组，其次是第一个捕获组，否则使用整个匹配。无地址、地址类型不匹配或出现多个不同的有效地址时，不更新 DNS。默认仅允许公网 IP，可按实例允许私有地址。网站请求不跟随重定向，响应最大为 64 KiB。手动获取 IP 不修改 DNS；自动更新使用云端读取、写入、确认和重试机制。

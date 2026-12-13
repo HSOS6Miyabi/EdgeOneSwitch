@@ -29,6 +29,8 @@ fn preset_url(preset:&str,family:Family)->Option<&'static str>{
     match (preset,family){
         ("ipify",Family::Ipv4)=>Some("https://api.ipify.org"),
         ("ipify",Family::Ipv6)=>Some("https://api6.ipify.org"),
+        ("ipify_json",Family::Ipv4)=>Some("https://api.ipify.org?format=json"),
+        ("ipify_json",Family::Ipv6)=>Some("https://api6.ipify.org?format=json"),
         ("icanhazip",Family::Ipv4)=>Some("https://ipv4.icanhazip.com"),
         ("icanhazip",Family::Ipv6)=>Some("https://ipv6.icanhazip.com"),
         _=>None
@@ -40,6 +42,9 @@ fn website_url(raw:&str)->Result<Url>{
     ensure!(matches!(url.scheme(),"http"|"https")&&url.host().is_some()&&url.username().is_empty()&&url.password().is_none()&&url.fragment().is_none(),"DDNS 网站须使用不含凭据及片段的 HTTP(S) URL");
     ensure!(matches!(url.port_or_known_default(),Some(80|443)),"DDNS 网站仅支持 HTTP/HTTPS 标准端口");
     Ok(url)
+}
+fn preset_pattern(preset:&str)->&'static str{
+    match preset{"ipify_json"=>r#""ip"\s*:\s*"(?P<ip>[^"]+)""#,_=>""}
 }
 fn compile(pattern:&str)->Result<Option<regex::Regex>>{
     ensure!(pattern.len()<=2048,"DDNS 正则表达式过长");
@@ -99,7 +104,8 @@ async fn fetch_text(url:Url)->Result<String>{
     String::from_utf8(body).map_err(|_|anyhow!("DDNS 网站响应不是有效 UTF-8"))
 }
 async fn resolve_inner(settings:&Settings)->Result<IpAddr>{
-    let regex=compile(&settings.pattern)?;
+    let pattern=if settings.source==Source::Preset&&settings.pattern.is_empty(){preset_pattern(&settings.preset)}else{&settings.pattern};
+    let regex=compile(pattern)?;
     let mut addresses=BTreeSet::new();
     match settings.source{
         Source::Interface=>{
@@ -203,6 +209,9 @@ mod tests{
         c.validate(&creds).unwrap();assert!(c.origins.is_empty());assert_eq!(c.dns_record_type(),Some("AAAA"));
         c.record_id="A".into();assert!(c.validate(&creds).is_err());
         assert_eq!(preset_url("ipify",Family::Ipv6),Some("https://api6.ipify.org"));
+        assert_eq!(preset_url("ipify_json",Family::Ipv6),Some("https://api6.ipify.org?format=json"));
+        let mut addresses=BTreeSet::new();c.ddns.as_ref().unwrap().extract(r#"{"ip":"2606:4700::1111"}"#,compile(preset_pattern("ipify_json")).unwrap().as_ref(),&mut addresses);
+        assert_eq!(unique(addresses).unwrap().to_string(),"2606:4700::1111");
         assert!(website_url("file:///tmp/ip").is_err());assert!(website_url("https://user:pass@example.com").is_err());
     }
 }
