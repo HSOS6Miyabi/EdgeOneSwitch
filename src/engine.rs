@@ -143,7 +143,7 @@ pub async fn cycle(app:Arc<App>,db:Db,site_id:String)->Result<()> {
     let creds=if secret.is_empty(){Credentials::default()}else{app.vault.decode_credentials(&site_id,&secret)?};
     if cfg.enabled {
         let mut checks=cfg.origins.clone();
-        if !cfg.public_url.is_empty(){checks.push(Origin{id:"@public".into(),name:"公网网站".into(),target:cfg.domain.clone(),health_url:cfg.public_url.clone(),connect_mode:ConnectionMode::Independent,connect_ip:String::new(),host_header:String::new(),status_min:200,status_max:399,body_contains:String::new(),failure_conditions:vec![Condition{kind:ConditionKind::Unavailable,name:String::new(),value:String::new(),min:0,max:0,milliseconds:0}]});}
+        if !cfg.public_url.is_empty(){checks.push(Origin{id:"@public".into(),name:"公网网站".into(),target:if cfg.public_target.is_empty(){cfg.domain.clone()}else{cfg.public_target.clone()},health_url:cfg.public_url.clone(),connect_mode:if cfg.public_target.is_empty(){ConnectionMode::Independent}else{ConnectionMode::Direct},connect_ip:String::new(),host_header:String::new(),status_min:200,status_max:399,body_contains:String::new(),failure_conditions:vec![Condition{kind:ConditionKind::Unavailable,name:String::new(),value:String::new(),min:0,max:0,milliseconds:0}]});}
         let results=join_all(checks.iter().map(|o|app.prober.check(o,cfg.timeout))).await;
         for (o,sample) in checks.iter().zip(results){
             if o.id=="@public" {

@@ -9,7 +9,7 @@ pub fn id() -> String { Uuid::new_v4().to_string() }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum Provider { Edgeone, Esa }
+pub enum Provider { Edgeone, Esa, TencentCdn, AlibabaCdn }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode { Monitor, Simulation, Automatic }
@@ -67,6 +67,7 @@ fn max_status() -> u16 { 299 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
     pub name: String,
+    #[serde(default)] pub website: String,
     pub domain: String,
     pub provider: Provider,
     pub mode: Mode,
@@ -76,6 +77,7 @@ pub struct Config {
     #[serde(default = "default_region")] pub region: String,
     #[serde(default)] pub origin_host: String,
     #[serde(default)] pub public_url: String,
+    #[serde(default)] pub public_target: String,
     pub interval: u64,
     pub timeout: u64,
     pub failure_count: u32,
@@ -167,10 +169,15 @@ impl Config {
         match self.provider {
             Provider::Edgeone => format!("eo:{}:{}", self.zone_id, self.domain.to_ascii_lowercase()),
             Provider::Esa => format!("esa:{}:{}", self.region, self.record_id),
+            Provider::TencentCdn => format!("tencent-cdn:{}", self.domain.to_ascii_lowercase()),
+            Provider::AlibabaCdn => format!("alibaba-cdn:{}", self.domain.to_ascii_lowercase()),
         }
     }
     pub fn validate(&mut self, credentials: &Credentials) -> Result<()> {
         self.name = self.name.trim().to_owned();
+        self.website = self.website.trim().to_owned();
+        ensure!(self.website.chars().count()<=100,"网站分组名称最多 100 个字符");
+        self.public_target=canonical_target(self.public_target.trim());
         self.domain = self.domain.trim().trim_end_matches('.').to_ascii_lowercase();
         self.zone_id = self.zone_id.trim().to_owned();
         self.record_id = self.record_id.trim().to_owned();
@@ -183,13 +190,14 @@ impl Config {
         ensure!((10..=3600).contains(&self.retry_seconds), "API 重试间隔应为 10–3600 秒");
         ensure!((15..=3600).contains(&self.confirm_seconds), "配置确认等待应为 15–3600 秒");
         ensure!((2..=16).contains(&self.origins.len()), "请配置 2–16 个源站，顺序代表优先级");
-        ensure!(self.origin_host.is_empty() || valid_target(&self.origin_host), "EO 回源 Host 必须为域名或 IP");
+        ensure!(self.origin_host.is_empty() || valid_target(&self.origin_host), "回源 Host 必须为域名或 IP");
         match self.provider {
             Provider::Edgeone => ensure!(self.zone_id.starts_with("zone-") && self.zone_id.len() <= 100 && self.zone_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'), "请输入 EO ZoneId"),
             Provider::Esa => {
                 ensure!(self.record_id.parse::<i64>().is_ok_and(|n| n > 0), "请输入 ESA RecordId（正整数）");
                 ensure!(matches!(self.region.as_str(), "cn-hangzhou" | "ap-southeast-1"), "ESA 区域无效");
             }
+            Provider::TencentCdn | Provider::AlibabaCdn => {}
         }
         if self.mode == Mode::Automatic {
             ensure!(!credentials.access_id.trim().is_empty() && !credentials.secret_key.is_empty(), "自动切换需要云平台访问密钥");
@@ -197,6 +205,12 @@ impl Config {
         ensure!(credentials.access_id.len() <= 256 && credentials.secret_key.len() <= 512, "访问密钥过长");
         ensure!(credentials.access_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'), "访问密钥 ID 格式不正确");
         if !self.public_url.is_empty() { valid_url(&self.public_url)?; }
+        if !self.public_target.is_empty() {
+            ensure!(!self.public_url.is_empty(),"指定 CDN 检查地址时必须填写公网监视 URL");
+            let url=Url::parse(&self.public_url)?;
+            ensure!(valid_target(&self.public_target) && canonical_target(&url_host(&url)?)!=self.public_target,"CDN 检查地址须为与检查 URL 主机不同的 IP 或 CNAME");
+            if let Ok(ip)=self.public_target.parse::<IpAddr>() { ensure!(allowed_probe_ip(ip),"CDN 检查地址无效"); }
+        }
         let mut ids = HashSet::new();
         let mut targets = HashSet::new();
         let mut checks = HashSet::new();
@@ -223,6 +237,13 @@ impl Config {
             ensure!(o.body_contains.len() <= 1024, "响应匹配文本过长");
             ensure!((1..=16).contains(&o.failure_conditions.len()),"每个源站需要 1–16 项切换条件");
             for c in &o.failure_conditions { c.validate()?; }
+        }
+        if !self.public_target.is_empty() {
+            ensure!(!targets.contains(&self.public_target),"CDN 检查地址不得与源站地址相同");
+        }
+        if self.provider == Provider::TencentCdn {
+            // The classic CDN IPv6 origin feature requires separate enablement.
+            ensure!(self.origins.iter().all(|o| !o.target.parse::<IpAddr>().is_ok_and(|ip|ip.is_ipv6())),"腾讯云经典 CDN 目前仅支持 IPv4 或普通域名源站");
         }
         if self.provider == Provider::Esa {
             let domains = self.origins.iter().all(|o| is_domain(&o.target));

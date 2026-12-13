@@ -27,21 +27,23 @@ fn tc3_authorization(host: &str, action: &str, body: &str, creds: &Credentials, 
     let date = time.format("%Y-%m-%d").to_string();
     let signed = "content-type;host;x-tc-action";
     let canonical = format!("POST\n/\n\ncontent-type:application/json; charset=utf-8\nhost:{host}\nx-tc-action:{}\n\n{signed}\n{}",action.to_ascii_lowercase(),sha(body.as_bytes()));
-    let scope = format!("{date}/teo/tc3_request");
+    let service=host.split('.').next().expect("cloud service");
+    let scope = format!("{date}/{service}/tc3_request");
     let to_sign = format!("TC3-HMAC-SHA256\n{}\n{scope}\n{}",time.timestamp(),sha(canonical.as_bytes()));
     let secret_date = mac(format!("TC3{}",creds.secret_key).as_bytes(),date.as_bytes());
-    let secret_service = mac(&secret_date,b"teo"); let secret_sign = mac(&secret_service,b"tc3_request");
+    let secret_service = mac(&secret_date,service.as_bytes()); let secret_sign = mac(&secret_service,b"tc3_request");
     format!("TC3-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed}, Signature={}",creds.access_id,hex::encode(mac(&secret_sign,to_sign.as_bytes())))
 }
 async fn tencent(client: &Client, creds: &Credentials, action: &str, body: Value) -> Result<Value> {
-    let host = "teo.tencentcloudapi.com"; let body = serde_json::to_string(&body)?; let time = Utc::now();
+    let (host,version)=if matches!(action,"DescribeDomainsConfig"|"UpdateDomainConfig") {("cdn.tencentcloudapi.com","2018-06-06")}else{("teo.tencentcloudapi.com","2022-09-01")};
+    let body = serde_json::to_string(&body)?; let time = Utc::now();
     let auth = tc3_authorization(host,action,&body,creds,time);
     let response = client.post(format!("https://{host}/")).header("content-type","application/json; charset=utf-8")
-        .header("host",host).header("x-tc-action",action).header("x-tc-version","2022-09-01").header("x-tc-timestamp",time.timestamp().to_string()).header("authorization",auth).body(body).send().await.map_err(transport_error)?;
-    let status = response.status(); let v: Value = response.json().await.map_err(|_| anyhow!("EO API 返回无效的 JSON（HTTP {}）",status.as_u16()))?;
-    let payload = v.get("Response").ok_or_else(|| anyhow!("EO API 响应缺少 Response"))?;
-    if let Some(e) = payload.get("Error") { bail!("EO API 错误：{}（RequestId: {}）",safe_code(e.get("Code").and_then(Value::as_str).unwrap_or("Unknown")),request_id(payload).unwrap_or_default()); }
-    ensure!(status.is_success(),"EO API HTTP {}",status.as_u16()); request_id(payload)?; Ok(payload.clone())
+        .header("host",host).header("x-tc-action",action).header("x-tc-version",version).header("x-tc-timestamp",time.timestamp().to_string()).header("authorization",auth).body(body).send().await.map_err(transport_error)?;
+    let status = response.status(); let v: Value = response.json().await.map_err(|_| anyhow!("腾讯云 API 返回无效的 JSON（HTTP {}）",status.as_u16()))?;
+    let payload = v.get("Response").ok_or_else(|| anyhow!("腾讯云 API 响应缺少 Response"))?;
+    if let Some(e) = payload.get("Error") { bail!("腾讯云 API 错误：{}（RequestId: {}）",safe_code(e.get("Code").and_then(Value::as_str).unwrap_or("Unknown")),request_id(payload).unwrap_or_default()); }
+    ensure!(status.is_success(),"腾讯云 API HTTP {}",status.as_u16()); request_id(payload)?; Ok(payload.clone())
 }
 fn acs3_authorization(method: &str, query: &str, headers: &BTreeMap<String,String>, creds: &Credentials) -> String {
     let canonical_headers = headers.iter().map(|(k,v)|format!("{k}:{}\n",v.trim())).collect::<String>();
@@ -51,20 +53,22 @@ fn acs3_authorization(method: &str, query: &str, headers: &BTreeMap<String,Strin
     format!("ACS3-HMAC-SHA256 Credential={},SignedHeaders={signed},Signature={}",creds.access_id,hex::encode(mac(creds.secret_key.as_bytes(),to_sign.as_bytes())))
 }
 async fn alibaba(client: &Client, config: &Config, creds: &Credentials, method: Method, action: &str, params: BTreeMap<String,String>) -> Result<Value> {
-    ensure!(matches!(config.region.as_str(),"cn-hangzhou"|"ap-southeast-1"),"ESA 区域无效");
-    let host = format!("esa.{}.aliyuncs.com",config.region);
+    let (host,version)=if config.provider==Provider::AlibabaCdn {("cdn.aliyuncs.com".to_owned(),"2018-05-10")}else{
+        ensure!(matches!(config.region.as_str(),"cn-hangzhou"|"ap-southeast-1"),"ESA 区域无效");
+        (format!("esa.{}.aliyuncs.com",config.region),"2024-09-10")
+    };
     let query = encoded_query(&params);
     let headers = BTreeMap::from([
-        ("host".to_string(),host.clone()),("x-acs-action".into(),action.into()),("x-acs-version".into(),"2024-09-10".into()),
+        ("host".to_string(),host.clone()),("x-acs-action".into(),action.into()),("x-acs-version".into(),version.into()),
         ("x-acs-content-sha256".into(),sha(b"")),("x-acs-date".into(),Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()),("x-acs-signature-nonce".into(),uuid::Uuid::new_v4().to_string()),
     ]);
     let auth = acs3_authorization(method.as_str(),&query,&headers,creds);
     let mut request = client.request(method,format!("https://{host}/?{query}")).header("authorization",auth);
     for (k,v) in headers { request = request.header(k.as_str(),v); }
     let response = request.send().await.map_err(transport_error)?; let status = response.status();
-    let value: Value = response.json().await.map_err(|_| anyhow!("ESA API 返回无效的 JSON（HTTP {}）",status.as_u16()))?;
+    let value: Value = response.json().await.map_err(|_| anyhow!("阿里云 API 返回无效的 JSON（HTTP {}）",status.as_u16()))?;
     if !status.is_success() || value.get("Code").and_then(Value::as_str).is_some_and(|s| s != "200" && s != "Success" && !s.is_empty()) {
-        bail!("ESA API 错误：{}（HTTP {}，RequestId: {}）",safe_code(value.get("Code").and_then(Value::as_str).unwrap_or("Unknown")),status.as_u16(),request_id(&value).unwrap_or_default());
+        bail!("阿里云 API 错误：{}（HTTP {}，RequestId: {}）",safe_code(value.get("Code").and_then(Value::as_str).unwrap_or("Unknown")),status.as_u16(),request_id(&value).unwrap_or_default());
     }
     request_id(&value)?; Ok(value)
 }
@@ -90,12 +94,75 @@ fn validate_esa_record(config: &Config, value: &Value) -> Result<Observed> {
     Ok(Observed { target:canonical_target(target),record_type:rtype.into(),request_id:request_id(value)?,metadata:record.clone() })
 }
 
+// Classic CDN adapters manage one ordinary origin and preserve other origin attributes.
+fn nonempty(value:Option<&Value>)->bool {
+    value.is_some_and(|v| match v {Value::Null=>false,Value::String(s)=>!s.is_empty(),Value::Array(a)=>!a.is_empty(),Value::Object(o)=>!o.is_empty(),_=>true})
+}
+fn tencent_cdn_target(raw:&str)->Result<(String,String)> {
+    if crate::model::valid_target(raw) && !raw.contains(':') {return Ok((canonical_target(raw),String::new()));}
+    let (host,suffix)=raw.split_once(':').ok_or_else(||anyhow!("腾讯云 CDN 源站地址格式不受支持"))?;
+    ensure!(crate::model::valid_target(host)&&!host.contains(':'),"腾讯云 CDN 源站地址格式不受支持");
+    let parts:Vec<_>=suffix.split(':').collect();
+    ensure!((1..=2).contains(&parts.len())&&parts[0].parse::<u16>().is_ok_and(|n|n>0)&&parts.get(1).is_none_or(|s|s.parse::<u8>().is_ok_and(|n|(1..=100).contains(&n))),"腾讯云 CDN 回源端口或权重无效");
+    Ok((canonical_target(host),format!(":{suffix}")))
+}
+fn validate_tencent_cdn(config:&Config,value:&Value)->Result<Observed>{
+    let rows=value.get("Domains").and_then(Value::as_array).ok_or_else(||anyhow!("腾讯云 CDN 响应缺少域名列表"))?;
+    let row=rows.iter().find(|v|v.get("Domain").and_then(Value::as_str).is_some_and(|s|canonical_target(s)==config.domain)).ok_or_else(||anyhow!("未找到腾讯云 CDN 加速域名"))?;
+    for region in ["Mainland","Overseas"] {
+        ensure!(!nonempty(row.get("SpecificConfig").and_then(|v|v.get(region)).and_then(|v|v.get("Origin"))),"腾讯云 CDN 存在分地区源站配置，拒绝覆盖");
+    }
+    let origin=row.get("Origin").filter(|v|v.is_object()).ok_or_else(||anyhow!("腾讯云 CDN 缺少源站配置"))?;
+    let typ=origin.get("OriginType").and_then(Value::as_str).unwrap_or("");
+    ensure!(matches!(typ,"ip"|"domain"),"腾讯云 CDN 仅支持普通 IPv4 或域名源站");
+    for key in ["BackupOrigins","PathBasedOrigin","PathRules"] {ensure!(!nonempty(origin.get(key)),"腾讯云 CDN 存在备用源站或分路径回源规则，拒绝覆盖");}
+    let a=origin.get("Origins").and_then(Value::as_array).ok_or_else(||anyhow!("腾讯云 CDN 缺少源站列表"))?;
+    ensure!(a.len()==1,"腾讯云 CDN 必须使用单个当前源站");
+    let raw=a[0].as_str().ok_or_else(||anyhow!("腾讯云 CDN 源站格式无效"))?;
+    let (target,_)=tencent_cdn_target(raw)?;
+    Ok(Observed{target,record_type:typ.into(),request_id:request_id(value)?,metadata:origin.clone()})
+}
+fn tencent_cdn_payload(config:&Config,target:&str,observed:&Observed)->Result<Value>{
+    let raw=observed.metadata.pointer("/Origins/0").and_then(Value::as_str).ok_or_else(||anyhow!("缺少原始腾讯云 CDN 源站"))?;
+    let (_,suffix)=tencent_cdn_target(raw)?;
+    let ip=target.parse::<std::net::IpAddr>();
+    ensure!(!ip.as_ref().is_ok_and(|ip|ip.is_ipv6()),"腾讯云经典 CDN IPv6 源站暂不支持");
+    let typ=if ip.is_ok(){"ip"}else{"domain"};
+    // A domain origin cannot use IP-specific weights.
+    ensure!(typ=="ip"||suffix.matches(':').count()<=1,"不能将带 IP 权重的源站切换至域名，请先调整 CDN 源站配置");
+    let mut origin=observed.metadata.clone();
+    if let Some(o)=origin.as_object_mut(){o.retain(|_,v|!v.is_null());}
+    origin["Origins"]=json!([format!("{target}{suffix}")]);origin["OriginType"]=json!(typ);
+    if !config.origin_host.is_empty(){origin["ServerName"]=json!(config.origin_host);}
+    Ok(json!({"Domain":config.domain,"Origin":origin}))
+}
+fn validate_alibaba_cdn(config:&Config,value:&Value)->Result<Observed>{
+    let row=value.get("GetDomainDetailModel").ok_or_else(||anyhow!("阿里云 CDN 缺少域名配置"))?;
+    ensure!(row.get("DomainName").and_then(Value::as_str).is_some_and(|s|canonical_target(s)==config.domain),"阿里云 CDN 域名与配置不符");
+    let rows=row.pointer("/SourceModels/SourceModel").and_then(Value::as_array).ok_or_else(||anyhow!("阿里云 CDN 缺少源站列表"))?;
+    ensure!(rows.len()==1,"阿里云 CDN 必须使用单个当前源站，拒绝覆盖多源站配置");
+    let src=&rows[0];let typ=src.get("Type").and_then(Value::as_str).unwrap_or("");
+    ensure!(matches!(typ,"ipaddr"|"domain"),"阿里云 CDN 仅支持普通 IP 或域名源站");
+    ensure!(src.get("Enabled").and_then(Value::as_str).is_none_or(|v|v=="online"),"阿里云 CDN 源站未启用");
+    let raw=src.get("Content").and_then(Value::as_str).ok_or_else(||anyhow!("阿里云 CDN 缺少源站地址"))?;
+    ensure!(crate::model::valid_target(raw),"阿里云 CDN 源站格式无效");
+    Ok(Observed{target:canonical_target(raw),record_type:typ.into(),request_id:request_id(value)?,metadata:src.clone()})
+}
+fn alibaba_cdn_sources(target:&str,observed:&Observed)->Result<Value>{
+    let port=observed.metadata.get("Port").and_then(Value::as_u64).filter(|n|(1..=65535).contains(n)).ok_or_else(||anyhow!("阿里云 CDN 回源端口无效"))?;
+    let weight=observed.metadata.get("Weight").and_then(Value::as_str).unwrap_or("10");
+    let priority=observed.metadata.get("Priority").and_then(Value::as_str).unwrap_or("20");
+    ensure!(weight.parse::<u8>().is_ok_and(|n|(1..=100).contains(&n))&&matches!(priority,"20"|"30"),"阿里云 CDN 源站权重或优先级无效");
+    let typ=if target.parse::<std::net::IpAddr>().is_ok(){"ipaddr"}else{"domain"};
+    Ok(json!([{"content":target,"type":typ,"port":port,"priority":priority,"weight":weight}]))
+}
+
 pub async fn read(client: &Client, config: &Config, creds: &Credentials) -> Result<Observed> {
     ensure!(!creds.access_id.is_empty() && !creds.secret_key.is_empty(),"尚未配置访问密钥");
     match config.provider {
         Provider::Edgeone => {
             let v = tencent(client,creds,"DescribeAccelerationDomains",json!({"ZoneId":config.zone_id,"Filters":[{"Name":"domain-name","Values":[config.domain],"Fuzzy":false}],"Limit":20})).await?;
-            let rows = v.get("AccelerationDomains").and_then(Value::as_array).ok_or_else(||anyhow!("EO API 响应缺少域名列表"))?;
+            let rows = v.get("AccelerationDomains").and_then(Value::as_array).ok_or_else(||anyhow!("腾讯云 API 响应缺少域名列表"))?;
             let d = rows.iter().find(|d|d.get("DomainName").and_then(Value::as_str).is_some_and(|s|canonical_target(s)==config.domain)).ok_or_else(||anyhow!("EO 未找到目标加速域名"))?;
             let origin = d.get("OriginDetail").ok_or_else(||anyhow!("EO 响应缺少 OriginDetail"))?;
             ensure!(origin.get("OriginType").and_then(Value::as_str).is_some_and(|s|s.eq_ignore_ascii_case("IP_DOMAIN")),"EO 仅支持直接 IP/域名源站");
@@ -106,6 +173,14 @@ pub async fn read(client: &Client, config: &Config, creds: &Credentials) -> Resu
         Provider::Esa => {
             let v = alibaba(client,config,creds,Method::GET,"GetRecord",BTreeMap::from([("RecordId".into(),config.record_id.clone())])).await?;
             validate_esa_record(config,&v)
+        }
+        Provider::TencentCdn => {
+            let v=tencent(client,creds,"DescribeDomainsConfig",json!({"Limit":20,"Filters":[{"Name":"domain","Value":[config.domain],"Fuzzy":false}]})).await?;
+            validate_tencent_cdn(config,&v)
+        }
+        Provider::AlibabaCdn => {
+            let v=alibaba(client,config,creds,Method::POST,"DescribeCdnDomainDetail",BTreeMap::from([("DomainName".into(),config.domain.clone())])).await?;
+            validate_alibaba_cdn(config,&v)
         }
     }
 }
@@ -133,6 +208,15 @@ pub async fn write(client: &Client, config: &Config, creds: &Credentials, target
             if let Some(ttl) = observed.metadata.get("Ttl").and_then(Value::as_i64) { params.insert("Ttl".into(),ttl.to_string()); }
             let v = alibaba(client,config,creds,Method::POST,"UpdateRecord",params).await?; request_id(&v)
         }
+        Provider::TencentCdn => {
+            let payload=tencent_cdn_payload(config,target,observed)?;
+            let v=tencent(client,creds,"UpdateDomainConfig",payload).await?;request_id(&v)
+        }
+        Provider::AlibabaCdn => {
+            let sources=alibaba_cdn_sources(target,observed)?;
+            let v=alibaba(client,config,creds,Method::POST,"ModifyCdnDomain",BTreeMap::from([("DomainName".into(),config.domain.clone()),("Sources".into(),sources.to_string())])).await?;
+            request_id(&v)
+        }
     }
 }
 
@@ -142,6 +226,31 @@ mod tests {
     #[test]
     fn query_encoding() {
         assert_eq!(encoded_query(&BTreeMap::from([("Data".into(),"{\"Value\":\"a b.example\"}".into()),("RecordId".into(),"42".into())])),"Data=%7B%22Value%22%3A%22a%20b.example%22%7D&RecordId=42");
+    }
+    #[test]
+    fn classic_cdn_preserves_settings(){
+        let mut c=crate::tests::config();
+        c.provider=Provider::TencentCdn;
+        let v=json!({"RequestId":"req","Domains":[{"Domain":c.domain,"Origin":{"Origins":["192.0.2.1:443:20"],"OriginType":"ip","ServerName":"backend.example.com","OriginPullProtocol":"https","BackupOrigins":[]}}]});
+        let observed=validate_tencent_cdn(&c,&v).unwrap();
+        assert_eq!(observed.target,"192.0.2.1");
+        let payload=tencent_cdn_payload(&c,"192.0.2.2",&observed).unwrap();
+        assert_eq!(payload["Origin"]["Origins"][0],"192.0.2.2:443:20");
+        assert_eq!(payload["Origin"]["ServerName"],"backend.example.com");
+        assert_eq!(payload["Origin"]["OriginPullProtocol"],"https");
+        let mut multi=v.clone();multi["Domains"][0]["Origin"]["Origins"]=json!(["192.0.2.1","192.0.2.2"]);
+        assert!(validate_tencent_cdn(&c,&multi).is_err());
+        let mut region=v.clone();region["Domains"][0]["SpecificConfig"]=json!({"Mainland":{"Origin":{"Origins":["192.0.2.3"]}}});
+        assert!(validate_tencent_cdn(&c,&region).is_err());
+        c.provider=Provider::AlibabaCdn;
+        let v=json!({"RequestId":"req","GetDomainDetailModel":{"DomainName":c.domain,"SourceModels":{"SourceModel":[{"Content":"192.0.2.1","Type":"ipaddr","Port":443,"Priority":"20","Weight":"10","Enabled":"online"}]}}});
+        let observed=validate_alibaba_cdn(&c,&v).unwrap();
+        let payload=alibaba_cdn_sources("backup.example.net",&observed).unwrap();
+        assert_eq!(payload[0]["type"],"domain");
+        assert_eq!(payload[0]["port"],443);
+        assert_eq!(payload[0]["weight"],"10");
+        let mut multi=v.clone();multi["GetDomainDetailModel"]["SourceModels"]["SourceModel"]=json!([]);
+        assert!(validate_alibaba_cdn(&c,&multi).is_err());
     }
     #[test]
     fn signing_stable() {

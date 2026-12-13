@@ -1,6 +1,6 @@
 # OriginPilot
 
-适用于腾讯云 EdgeOne 和阿里云 ESA 的源站可用性监视及自动容灾服务。以严格的源站优先级实施主备调度，持续检查所有源站，并在高优先级源站恢复后自动回切。
+适用于腾讯云 EdgeOne、腾讯云 CDN、阿里云 ESA 和阿里云 CDN 的多网站源站可用性监视及自动容灾服务。以严格的源站优先级实施主备调度，持续检查所有源站，并在高优先级源站恢复后自动回切。
 
 ## 部署
 
@@ -54,8 +54,10 @@ PostgreSQL 示例：`postgresql://user:password@host:5432/originpilot`。目标�
 | --- | --- | --- | --- |
 | EdgeOne | `DescribeAccelerationDomains` | `ModifyAccelerationDomain` | `IP_DOMAIN` 类型的 IPv4、IPv6 或普通域名 |
 | ESA | `GetRecord` | `UpdateRecord` | 已开启代理加速的普通单地址记录（`A/AAAA` 使用 IPv4，`CNAME` 使用域名） |
+| 腾讯云 CDN | `DescribeDomainsConfig` | `UpdateDomainConfig` | 普通单 IPv4 或域名源站，保留回源协议、Host 和端口 |
+| 阿里云 CDN | `DescribeCdnDomainDetail` | `ModifyCdnDomain` | 普通单 IP 或域名源站，保留端口、优先级及权重 |
 
-EdgeOne 使用 ZoneId 与加速域名；ESA 使用 RecordId、加速域名及对应的 API 区域。请为各云平台配置专用 CAM/RAM 凭据，仅授予查询与修改目标资源所需权限。对于 EdgeOne 源站组、负载均衡、对象存储，以及 ESA 对象存储、源地址池、多地址解析和负载均衡等特殊源站类型，应另行使用对应的云产品管理接口。
+EdgeOne 使用 ZoneId 与加速域名；ESA 使用 RecordId、加速域名及对应的 API 区域；两家经典 CDN 直接使用加速域名。腾讯云 CDN 若已配置原生备用源站、分路径或分地区源站，程序拒绝覆盖；阿里云 CDN 已有多源站时同样拒绝覆盖。请为各云平台配置专用 CAM/RAM 凭据，仅授予查询与修改目标资源所需权限。对于 EdgeOne 源站组、负载均衡、对象存储，以及 ESA 对象存储、源地址池、多地址解析和负载均衡等特殊源站类型，应另行使用对应的云产品管理接口。
 
 云平台参考文档：
 
@@ -63,6 +65,16 @@ EdgeOne 使用 ZoneId 与加速域名；ESA 使用 RecordId、加速域名及对
 - [EdgeOne：ModifyAccelerationDomain](https://cloud.tencent.com/document/product/1552/86335)
 - [ESA：GetRecord](https://help.aliyun.com/zh/edge-security-acceleration/esa/api-esa-2024-09-10-getrecord)
 - [ESA：UpdateRecord](https://help.aliyun.com/zh/edge-security-acceleration/esa/api-esa-2024-09-10-updaterecord)
+- [腾讯云 CDN：DescribeDomainsConfig](https://cloud.tencent.com/document/api/228/41117)
+- [腾讯云 CDN：UpdateDomainConfig](https://cloud.tencent.com/document/api/228/41116)
+- [阿里云 CDN：DescribeCdnDomainDetail](https://help.aliyun.com/zh/cdn/developer-reference/api-cdn-2018-05-10-describecdndomaindetail)
+- [阿里云 CDN：ModifyCdnDomain](https://help.aliyun.com/zh/cdn/developer-reference/api-cdn-2018-05-10-modifycdndomain)
+
+## 多网站与多供应商
+
+每个加速实例独立保存云平台、域名、凭据、源站优先级、切换策略、监控记录及待确认的切换请求。同一网站可在多个供应商下同时启用独立实例，网站分组名称用于集中展示；留空时按加速域名分组。
+
+在总览中选择“添加同站点加速实例”，可复制源站列表和健康检查策略，再配置新的供应商及凭据。新实例默认使用模拟模式。各实例的配置修改互不影响，实际切换及确认独立执行。多供应商使用同一域名时，可填写各自的 CDN 专用 CNAME 或 IP，公网检查会直连该接入地址，并保留公网 URL 的 Host、TLS SNI 和证书验证；留空则使用正常 DNS 解析。监视服务只修改加速实例的回源配置，不修改公网 DNS 的流量分配。
 
 ## 监视与调度
 
@@ -103,6 +115,8 @@ EdgeOne 使用 ZoneId 与加速域名；ESA 使用 RecordId、加速域名及对
 - 最近 1 小时至 90 天的可用性时间轴、响应时间趋势、可用率和检查次数。
 - 可用、不可用且切换条件未满足、不可用且切换条件满足、无检查数据四种状态。
 - 切换历史、云 API 错误、云端确认与请求 ID。
+- 网站分组、供应商筛选、域名或源站搜索，以及当前报表时间范围的 CSV 导出。
+- 桌面自适应布局和移动端分块报告。
 
 Web 资源嵌入 Rust 可执行文件，生产环境不需要 Node.js、外部静态资源服务或 JavaScript 图表库。监视任务采用 Tokio 异步调度，复用 HTTP 连接，限制同时执行的检查和云 API 请求数量。历史数据采用数据库索引、时间区间聚合和定期清理。
 
@@ -118,4 +132,4 @@ python3 tests/integration.py target/release/originpilot
 
 设置 `TEST_POSTGRES_URL` 可同时运行 PostgreSQL 数据库及服务集成测试。`tests/frontend.py` 使用 Python Playwright 和 Chromium 执行界面测试，`CHROMIUM_PATH` 可指定浏览器路径。
 
-GitHub Actions 在 `main` 分支提交和手动触发时构建 Linux amd64、arm64，运行测试，并上传各架构的可执行文件。发布任务下载并复用这些构建产物，生成带 SHA-256 校验文件的 GitHub Release 和 Docker Hub 多架构镜像。Pull Request 只执行构建与测试。镜像发布需要仓库 Secret `DOCKER_USERNAME` 和 `DOCKER_PASSWORD`，镜像名称为 `kenvix/originpilot`，包含 `latest`、版本及构建号、提交 SHA 三类标签。
+GitHub Actions 在 `main` 分支提交和手动触发时构建 Linux amd64、arm64，运行测试，并上传各架构的可执行文件。独立 Chromium 任务验证四种供应商、多个网站、复制配置、筛选及移动端界面，并上传 WebUI 截图供检查；全部测试通过后才执行发布。发布任务下载并复用这些构建产物，生成带 SHA-256 校验文件的 GitHub Release 和 Docker Hub 多架构镜像。Pull Request 只执行构建与测试。镜像发布需要仓库 Secret `DOCKER_USERNAME` 和 `DOCKER_PASSWORD`，镜像名称为 `kenvix/originpilot`，包含 `latest`、版本及构建号、提交 SHA 三类标签。
