@@ -165,16 +165,22 @@ fn bunny_origin_url(raw:&str)->Result<Url>{
 fn bunny_special(value:Option<&Value>)->bool{
     value.is_some_and(|v|match v{Value::Null=>false,Value::Number(n)=>n.as_i64().is_none_or(|n|n>0),Value::String(s)=>!s.is_empty()&&s!="0"&&s!="00000000-0000-0000-0000-000000000000",_=>true})
 }
+fn bunny_changes_origin(rule:&Value)->bool{
+    match rule.get("ActionType"){
+        Some(v) if v.is_u64()=>!matches!(v.as_u64(),Some(0|1|3..=16|18..=20|23|25..=34)),
+        Some(v)=>!matches!(v.as_str(),Some("ForceSSL"|"Redirect"|"OverrideCacheTime"|"BlockRequest"|"SetResponseHeader"|"SetRequestHeader"|"ForceDownload"|"DisableTokenAuthentication"|"EnableTokenAuthentication"|"OverrideCacheTimePublic"|"IgnoreQueryString"|"DisableOptimizer"|"ForceCompression"|"SetStatusCode"|"BypassPermaCache"|"OverrideBrowserCacheTime"|"SetNetworkRateLimit"|"SetConnectionLimit"|"SetRequestsPerSecondLimit"|"DisableWAF"|"OverrideBrowserCacheResponseHeader"|"RemoveBrowserCacheResponseHeader"|"DisableShieldChallenge"|"DisableShield"|"DisableShieldBotDetection"|"BypassAwsS3Authentication"|"DisableShieldAccessLists"|"DisableShieldRateLimiting")),
+        None=>true,
+    }
+}
 pub(super) fn bunny_managed_origin(value:&Value)->Result<Url>{
-    ensure!(value.get("OriginType").and_then(Value::as_u64)==Some(0),"bunny.net 仅支持普通 URL 源站（OriginType=0）");
+    ensure!(value.get("OriginType").is_some_and(|v|v.as_u64()==Some(0)||v.as_str()==Some("OriginUrl")),"bunny.net 仅支持普通 URL 源站");
     for field in ["StorageZoneId","EdgeScriptId","MiddlewareScriptId","MagicContainersAppId","MagicContainersEndpointId","LoadBalancerId"] {
         ensure!(!bunny_special(value.get(field)),"bunny.net 使用了特殊源站或脚本，拒绝修改");
     }
     ensure!(value.get("AWSSigningEnabled").and_then(Value::as_bool)!=Some(true),"bunny.net 使用了源站 AWS 签名，拒绝修改");
     if let Some(rules)=value.get("EdgeRules").and_then(Value::as_array){
         for rule in rules.iter().filter(|v|v.get("Enabled").and_then(Value::as_bool)==Some(true)){
-            let changes_origin=|v:&Value|v.get("ActionType").and_then(Value::as_u64).is_some_and(|a|matches!(a,2|17|21|22|24|35|36));
-            ensure!(!changes_origin(rule)&&!rule.get("ExtraActions").and_then(Value::as_array).is_some_and(|v|v.iter().any(changes_origin)),"bunny.net 存在修改回源的边缘规则，拒绝修改");
+            ensure!(!bunny_changes_origin(rule)&&!rule.get("ExtraActions").and_then(Value::as_array).is_some_and(|v|v.iter().any(bunny_changes_origin)),"bunny.net 存在修改回源或类型不明的边缘规则，拒绝修改");
         }
     }
     bunny_origin_url(value.get("OriginUrl").and_then(Value::as_str).unwrap_or(""))
@@ -391,6 +397,24 @@ mod tests{
         assert!(bunny_origin(&c,&v,String::new()).is_err());
         v["OriginType"]=json!(0);
         v["EdgeRules"]=json!([{"Enabled":true,"ActionType":2}]);assert!(bunny_origin(&c,&v,String::new()).is_err());
+    }
+    #[test]
+    fn bunny_accepts_named_origin_type_and_checks_named_rules(){
+        let mut v=json!({"OriginType":"OriginUrl","OriginUrl":"https://origin.example.net/path","EdgeRules":[{"Enabled":true,"ActionType":"OverrideCacheTime"}]});
+        assert!(bunny_managed_origin(&v).is_ok());
+        for action in ["OriginUrl","OriginStorage","RunEdgeScript","OriginMagicContainers","RetryOrigin","UseLoadBalancer","UnknownAction"]{
+            v["EdgeRules"]=json!([{"Enabled":true,"ActionType":action}]);
+            assert!(bunny_managed_origin(&v).is_err(),"{action}");
+            v["EdgeRules"]=json!([{"Enabled":true,"ActionType":"OverrideCacheTime","ExtraActions":[{"ActionType":action}]}]);
+            assert!(bunny_managed_origin(&v).is_err(),"{action}");
+        }
+        v["EdgeRules"]=json!([{"Enabled":true,"ActionType":99}]);
+        assert!(bunny_managed_origin(&v).is_err());
+        v["EdgeRules"]=json!([]);
+        for kind in ["StorageZone","DnsAccelerate","LoadBalancer","EdgeScript","MagicContainers","PushZone"]{
+            v["OriginType"]=json!(kind);
+            assert!(bunny_managed_origin(&v).is_err(),"{kind}");
+        }
     }
     #[test]
     fn bunny_replaces_only_the_host() {
