@@ -111,7 +111,7 @@ pub async fn save_settings(State(a):State<Arc<App>>,h:HeaderMap,Json(mut i):Json
     let secret=if plain.is_empty(){String::new()}else{a.vault.seal(SECRET_LABEL,&plain)?};
     let mut tx=db.pool.begin().await?;
     sqlx::query("UPDATE op_notification_settings SET config=$1,secret=$2,last_error='',retry_at=0,failures=0 WHERE id=1")
-        .bind(serde_json::to_string(&i.config)?).bind(secret).execute(&mut *tx).await?;
+        .bind(serde_json::to_string(&i.config).map_err(|_|anyhow!("无法序列化通知设置"))?).bind(secret).execute(&mut *tx).await?;
     if !i.config.enabled{sqlx::query("DELETE FROM op_notification_outbox").execute(&mut *tx).await?;}
     else{for (kind,_) in TYPES.iter().filter(|(k,_)|!i.config.accepts(k)){sqlx::query("DELETE FROM op_notification_outbox WHERE kind=$1").bind(*kind).execute(&mut *tx).await?;}}
     tx.commit().await?;
