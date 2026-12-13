@@ -2,6 +2,16 @@
 
 适用于腾讯云 EdgeOne、腾讯云 CDN、阿里云 ESA、阿里云 CDN、Cloudflare、AWS CloudFront、华为云 CDN 和 bunny.net 的多网站源站可用性监视及自动容灾服务。以严格的源站优先级实施主备调度，持续检查所有源站，并在高优先级源站恢复后自动回切。
 
+## 完整使用文档
+
+| 文档 | 内容 |
+| --- | --- |
+| [安装与部署](docs/deployment.md) | Docker、Compose、裸机安装、数据库环境变量、HTTPS、备份、升级 |
+| [八种云平台接入指南](docs/providers.md) | 各平台资源标识、API、访问权限、支持的源站类型、配置限制 |
+| [健康检查与自动切换](docs/monitoring.md) | 独立源站检查、全部 AND 条件、维护响应头、优先级回切及统计 |
+| [运维与故障排查](docs/operations.md) | 正式启用步骤、模拟故障演练、事件、常见故障处理 |
+| [开发、测试及发布](docs/development.md) | 代码结构、管理 API、扩展供应商、自动化测试、CI 和镜像发布 |
+
 ## 部署
 
 使用 Rust stable 工具链构建，或者使用 Docker 构建镜像：

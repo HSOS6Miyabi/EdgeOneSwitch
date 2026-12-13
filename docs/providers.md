@@ -1,0 +1,182 @@
+# 云平台接入指南
+
+[返回项目首页](../README.md) · [监视与切换](monitoring.md)
+
+## 1. 通用流程
+
+OriginPilot 管理云端已经存在的加速实例。请先在供应商控制台创建实例、绑定域名、完成证书配置并设置一个普通源站，然后在 OriginPilot 中添加加速实例。
+
+同一网站可绑定多个供应商，每个实例独立保存凭据、候选源站、健康策略及运行状态。网站分组用于集中查看，不会自动修改其他实例的配置，也不会替代公网 DNS 调度。
+
+1. 在云控制台确认目标实例的加速域名、资源 ID、当前源站、回源协议、端口和 Host。
+2. 创建专用访问凭据，按下文的 API 动作授予最低必要权限，并尽可能将资源范围限定为目标加速实例。
+3. 在 WebUI 选择供应商，填写资源标识、域名及凭据；依次配置主源站及备用源站。
+4. 以模拟模式保存配置，在报告页面执行“查询云端”和“立即检查源站”，核对返回的源站及所有健康状态。模拟模式不会修改云端。
+5. 使用测试实例完成故障及回切演练后，再启用正式实例的自动模式。保存自动模式配置时，程序先读取云端当前源站并确认其属于候选列表。
+6. 后续编辑配置时，凭据字段均留空可保留已有加密凭据；更改供应商须重新填写对应凭据。
+
+当前版本面向单个实际回源地址的实例：每个实例可维护 2–16 个候选源站，由控制器选择其中一个写入云端。云平台原生的源站组、按路径分流、负载均衡及其他复杂回源策略不在普通源站适配器的管理范围内。若已有复杂配置，先核实其与普通回源地址的关系，避免其他规则覆盖切换结果。不同平台对复杂配置的自动识别范围不同，操作前仍需在供应商控制台检查。
+
+## 2. 腾讯云 EdgeOne
+
+| 项目 | 配置 |
+| --- | --- |
+| 云平台 | 腾讯云 EdgeOne |
+| 加速域名 | 已绑定在 EdgeOne 站点内的域名 |
+| ZoneId | zone- 开头的站点 ID |
+| 回源 Host | 可选；留空时使用读取到的原配置 |
+| AccessKey / SecretId | CAM 子账号 SecretId |
+| SecretKey / AccessKeySecret | 对应 SecretKey |
+| 查询动作 | teo:DescribeAccelerationDomains |
+| 修改动作 | teo:ModifyAccelerationDomain |
+
+使用 TC3 签名访问 teo.tencentcloudapi.com，API 版本为 2022-09-01。当前支持 IP_DOMAIN 类型的普通 IPv4、IPv6 和域名源站；旧版 BackupOrigin 配置会被拒绝。已有原生负载均衡、源站组或规则引擎改写回源的站点，应先确认实际回源方式；本适配器只修改域名的普通源站配置。
+
+在腾讯云 CAM 中为专用账号授权上述动作；使用 CAM 控制台的策略生成器确认具体资源权限。切换时提交 OriginInfo，并保留读取到的 HostHeader（若填写独立回源 Host，则使用指定值）；不主动修改回源端口和协议。
+
+官方文档：[查询加速域名](https://cloud.tencent.com/document/api/1552/86336)、[修改加速域名](https://cloud.tencent.com/document/product/1552/86335)。
+
+## 3. 腾讯云经典 CDN
+
+| 项目 | 配置 |
+| --- | --- |
+| 云平台 | 腾讯云 CDN |
+| 加速域名 | CDN 控制台中已创建的域名 |
+| 回源 Host | 可选 |
+| 凭据 | CAM SecretId / SecretKey |
+| 查询动作 | cdn:DescribeDomainsConfig |
+| 修改动作 | cdn:UpdateDomainConfig |
+
+API 地址为 cdn.tencentcloudapi.com，版本为 2018-06-06。普通单 IPv4 或域名源站受支持。适配器拒绝检测到的备用源站、分路径源站及分地区源站配置，修改时保留原有 Origin 对象中的回源协议、Host 和端口等字段。
+
+候选源站地址不填写端口和权重，控制器从现有源站读取这些属性。若已有 IP 权重配置而计划切换到域名，先调整为兼容的普通源站配置。当前不支持此平台的 IPv6 回源。
+
+官方文档：[DescribeDomainsConfig](https://cloud.tencent.com/document/api/228/41117)、[UpdateDomainConfig](https://cloud.tencent.com/document/api/228/41116)。
+
+## 4. 阿里云 ESA
+
+| 项目 | 配置 |
+| --- | --- |
+| 云平台 | 阿里云 ESA |
+| 加速域名 | 记录对应的完整域名 |
+| RecordId | ESA DNS 记录的数字 ID |
+| ESA 区域 | 中国内地（cn-hangzhou）或国际站（ap-southeast-1） |
+| 凭据 | RAM AccessKey ID / AccessKey Secret |
+| 查询动作 | esa:GetRecord |
+| 修改动作 | esa:UpdateRecord |
+
+使用对应区域的 ESA API 地址及 2024-09-10 版本。须使用已启用代理加速的普通单地址记录。记录 ID、域名和代理状态均需匹配。A 记录和当前适配器支持的 A/AAAA 混合记录使用单 IPv4；AAAA 记录使用单 IPv6；CNAME 记录使用域名。候选源站必须兼容现有记录类型，切换不改变代理状态或记录类型。
+
+对象存储、源地址池、多地址记录和负载均衡不受支持。当前云端记录不得包含多个源站。若业务通过 ESA 规则改写回源，请确认普通记录仍是实际回源依据。
+
+官方文档：[GetRecord](https://help.aliyun.com/zh/edge-security-acceleration/esa/api-esa-2024-09-10-getrecord)、[UpdateRecord](https://help.aliyun.com/zh/edge-security-acceleration/esa/api-esa-2024-09-10-updaterecord)。
+
+## 5. 阿里云经典 CDN
+
+| 项目 | 配置 |
+| --- | --- |
+| 云平台 | 阿里云 CDN |
+| 加速域名 | CDN 控制台中的已创建域名 |
+| 凭据 | RAM AccessKey ID / AccessKey Secret |
+| 查询动作 | cdn:DescribeCdnDomainDetail |
+| 修改动作 | cdn:ModifyCdnDomain |
+
+使用 cdn.aliyuncs.com，API 版本为 2018-05-10。支持单个启用的普通 IP 或域名源站。通过 Sources 参数修改目标地址并保留原端口、优先级、权重。既有多源站配置将被拒绝；OSS 和其他特殊源站不受支持。
+
+官方文档：[DescribeCdnDomainDetail](https://help.aliyun.com/zh/cdn/developer-reference/api-cdn-2018-05-10-describecdndomaindetail)、[ModifyCdnDomain](https://help.aliyun.com/zh/cdn/developer-reference/api-cdn-2018-05-10-modifycdndomain)。
+
+## 6. Cloudflare
+
+| 项目 | 配置 |
+| --- | --- |
+| 云平台 | Cloudflare |
+| 加速域名 | 例如 www.example.com |
+| Zone ID | 站点的 32 位十六进制 ID |
+| 凭据 | API Token，仅填写 Token 字段 |
+| 权限 | 目标 Zone 的 DNS Write（控制台可能称为 DNS Edit） |
+| 查询 | GET /client/v4/zones/{zone_id}/dns_records |
+| 修改 | PATCH /client/v4/zones/{zone_id}/dns_records/{dns_record_id} |
+
+在 Cloudflare 控制台打开目标站点的概览，取得 Zone ID。进入 DNS 记录页面，确保目标加速域名仅有一个启用代理的普通 A、AAAA 或 CNAME 记录。其他验证用途的 TXT 记录不需要删除。创建仅作用于目标 Zone 的 API Token；无需全局 API Key。
+
+控制器按加速域名查询记录，并根据现有记录类型检查所有候选地址。切换只修改记录内容并保持 proxied=true。A 使用 IPv4、AAAA 使用 IPv6、CNAME 使用域名。
+
+不要对同一域名同时启用其他修改实际回源的控制器、Cloudflare Load Balancing、Tunnel 或改写源站的 Origin Rules。本适配器不管理这些功能，也不会自动遍历所有规则以验证它们。若目标是 Cloudflare 专有的负载均衡器或 Tunnel 地址，请使用其对应管理方式。
+
+官方文档：[List DNS Records](https://developers.cloudflare.com/api/dns/records/methods/list/)、[Update DNS Record](https://developers.cloudflare.com/api/dns/records/methods/edit/)、[创建 API Token](https://developers.cloudflare.com/fundamentals/api/get-started/create-token/)。
+
+## 7. AWS CloudFront
+
+| 项目 | 配置 |
+| --- | --- |
+| 云平台 | AWS CloudFront |
+| Distribution ID | 目标分配的 ID |
+| 加速域名 | 分配绑定的自定义域名（Aliases） |
+| 凭据 | IAM Access Key ID / Secret Access Key |
+| 查询动作 | cloudfront:GetDistributionConfig |
+| 修改动作 | cloudfront:UpdateDistribution |
+
+当前适配器使用国际站 CloudFront API、AWS SigV4 及 us-east-1 签名区域。仅支持长期 IAM Access Key；临时 STS Session Token 尚未接入。候选源站均需为域名，且分配须启用并包含填写的自定义加速域名、一个普通 Custom Origin。S3、VPC 源站、Origin Access Control、原生 Origin Group 不受支持。
+
+可以使用以下 IAM 策略作为模板，将 ACCOUNT_ID、DISTRIBUTION_ID 替换成自己账号和分配的实际标识，并按 IAM 控制台的权限验证结果调整：
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": [
+      "cloudfront:GetDistributionConfig",
+      "cloudfront:UpdateDistribution"
+    ],
+    "Resource": "arn:aws:cloudfront::ACCOUNT_ID:distribution/DISTRIBUTION_ID"
+  }]
+}
+```
+
+控制器读取 DistributionConfig XML 及 ETag，只替换唯一普通源站的 DomainName，保留其他配置，然后使用 If-Match 提交更新。收到 HTTP 412 时重新查询，不使用旧版本强制覆盖。CloudFront 更新成功后仍需时间部署到边缘节点，应观察公网监视结果。
+
+官方文档：[GetDistributionConfig](https://docs.aws.amazon.com/cloudfront/latest/APIReference/API_GetDistributionConfig.html)、[UpdateDistribution](https://docs.aws.amazon.com/cloudfront/latest/APIReference/API_UpdateDistribution.html)。
+
+## 8. 华为云 CDN
+
+| 项目 | 配置 |
+| --- | --- |
+| 云平台 | 华为云 CDN |
+| 加速域名 | 已创建的 CDN 加速域名 |
+| 企业项目 ID | 可选；填写目标资源所属项目 |
+| 回源 Host | 可选 |
+| 凭据 | IAM AK/SK |
+| 查询 | ShowDomainFullConfig |
+| 修改 | UpdateDomainFullConfig |
+
+访问 cdn.myhuaweicloud.com，使用 SDK-HMAC-SHA256 签名。支持单 IPv4 或域名普通源站；检测到高级回源规则或多个源站时拒绝修改。发送 sources 配置，保留支持的源站端口、权重、优先级和 Host，不主动提交缓存或 HTTPS 等其他配置项。
+
+IAM 授权时在官方接口文档的授权信息中查看 cdn:configuration:queryDomains 和 cdn:configuration:modifyOriginConfInfo，以及后者所依赖的授权项。将授权限定到目标域名或企业项目。API 对签名、企业项目及依赖权限的具体要求以所属账号环境为准。
+
+官方文档：[ShowDomainFullConfig](https://support.huaweicloud.com/api-cdn/ShowDomainFullConfig.html)、[UpdateDomainFullConfig](https://support.huaweicloud.com/api-cdn/UpdateDomainFullConfig.html)。
+
+## 9. bunny.net
+
+| 项目 | 配置 |
+| --- | --- |
+| 云平台 | bunny.net |
+| Pull Zone ID | 数字 ID |
+| 加速域名 | 已绑定在该 Pull Zone 中的域名 |
+| 凭据 | API Key，仅填写密钥字段 |
+| 查询 | GET https://api.bunny.net/pullzone/{id} |
+| 修改 | POST https://api.bunny.net/pullzone/{id} |
+
+在 bunny.net 控制台创建普通 HTTP/HTTPS Pull Zone，取得数字 ID 和能读取、更新该 Pull Zone 的 API Key。目标 Pull Zone 必须已启用。控制器修改 OriginUrl 的主机部分，保留协议、端口和路径；候选源站可以使用 IP 或域名。原 URL 不得包含用户凭据、查询参数和片段。
+
+Storage Zone、Load Balancer、特殊源站、AWS 回源签名、脚本和修改回源的边缘规则不属于普通 Pull Zone 管理范围。程序对可识别的特殊配置执行检查；部署者应另外核对该 Pull Zone 的 Edge Rules。API Key 可能具有较广的账号权限，应限制其存储与使用范围。
+
+官方文档：[Get Pull Zone](https://bunny.net/docs/api-reference/core/pull-zone/get-pull-zone)、[Update Pull Zone](https://bunny.net/docs/api-reference/core/pull-zone/update-pull-zone)。
+
+## 10. 多 CDN 独立监视
+
+假设同一网站分别使用腾讯云 EdgeOne 和 AWS CloudFront，且通过外部 DNS 按区域分配流量。在每个加速实例的 WebUI 中填写相同的公网监视 URL 和各自的 CDN 专用接入 CNAME，检查时程序将原 URL 主机保留为 HTTP Host、TLS SNI 和证书验证名称，连接至该 CDN 接入地址解析出的 IP。
+
+CloudFront 接入地址示例 d123example.cloudfront.net；EdgeOne 接入地址使用控制台分配的 CNAME。不能填写相同的公网域名作为专用接入地址，也不要将源站地址当作 CDN 地址。
+
+两套实例均可使用相同的物理主备源站，CloudFront 实例需使用对应的源站域名。实例独立执行切换，因此不同 CDN 的配置下发时间、错误和当前源站可能暂时不同。
