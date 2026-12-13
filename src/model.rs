@@ -525,3 +525,88 @@ impl Event {
     pub fn new(site: &str, kind: &str, message: impl Into<String>) -> Self { Self { id: id(), site_id: site.into(), ts: now(), kind: kind.into(), message: message.into(), from_origin: String::new(), to_origin: String::new(), request_id: String::new() } }
     pub fn transition(mut self, from: &str, to: &str, request_id: &str) -> Self { self.from_origin = from.into(); self.to_origin = to.into(); self.request_id = request_id.into(); self }
 }
+
+#[cfg(test)]
+mod group_selection_tests {
+    use super::*;
+    use rand::{SeedableRng,rngs::StdRng};
+
+    fn local_config()->Config {
+        let mut cfg=crate::tests::config();
+        cfg.origin_mode=OriginMode::LocalGroup;
+        cfg.recovery_seconds=0;cfg.dwell_seconds=0;
+        let members=std::mem::take(&mut cfg.origins);
+        cfg.origins=members.into_iter().enumerate().map(|(i,m)|{
+            let mut group=m.clone();
+            group.id=id();group.target.clear();group.priority=Some(if i<2{1}else{2});
+            group.members=vec![m];group.min_healthy=1;
+            group
+        }).collect();
+        cfg
+    }
+    fn set_health(cfg:&Config,rt:&mut Runtime,id:&str,ok:bool,eligible:bool,t:i64){
+        let mut h=Health::default();
+        for ts in [t-5,t] {
+            h.observe(Sample{ts,ok,eligible,..Default::default()},cfg);
+        }
+        rt.health.insert(id.to_owned(),h);
+    }
+    #[test]
+    fn equal_priority_selection_is_random_and_sticky(){
+        let mut cfg=local_config();
+        let mut rng=StdRng::seed_from_u64(42);
+        for mode in [OriginMode::LocalGroup,OriginMode::GroupSwitch]{
+            cfg.origin_mode=mode;
+            let target=|g:&Origin|if mode==OriginMode::LocalGroup{g.members[0].id.clone()}else{g.id.clone()};
+            let active=target(&cfg.origins[2]);
+            let mut rt=Runtime{active:Some(active.clone()),..Default::default()};
+            for (i,g) in cfg.origins.iter().enumerate(){
+                set_health(&cfg,&mut rt,&g.id,i<2,i==2,105);
+                if mode==OriginMode::LocalGroup{set_health(&cfg,&mut rt,&g.members[0].id,i<2,i==2,105);}
+            }
+            let mut selected=HashSet::new();
+            for _ in 0..64 {
+                let Decision::Switch(to)=decide_grouped(&cfg,&rt,105,&active,&mut rng) else{panic!("expected group selection")};
+                selected.insert(to);
+            }
+            assert_eq!(selected,HashSet::from([target(&cfg.origins[0]),target(&cfg.origins[1])]));
+            let active=target(&cfg.origins[1]);
+            rt.active=Some(active.clone());
+            assert_eq!(decide_grouped(&cfg,&rt,105,&active,&mut rng),Decision::Stay);
+            assert!(cfg.is_primary(&active));
+        }
+    }
+    #[test]
+    fn local_member_failover_group_failover_and_failback(){
+        let mut cfg=local_config();
+        let member=cfg.origins.remove(1).members.remove(0);
+        cfg.origins[0].members.push(member);
+        cfg.origins[0].min_healthy=1;
+        let primary=&cfg.origins[0];let backup=&cfg.origins[1];
+        let a=&primary.members[0].id;let b=&primary.members[1].id;let c=&backup.members[0].id;
+        let mut rt=Runtime{active:Some(a.clone()),..Default::default()};
+        set_health(&cfg,&mut rt,a,false,true,105);
+        set_health(&cfg,&mut rt,b,true,false,105);
+        set_health(&cfg,&mut rt,c,true,false,105);
+        set_health(&cfg,&mut rt,&primary.id,true,false,105);
+        set_health(&cfg,&mut rt,&backup.id,true,false,105);
+        assert_eq!(decide(&cfg,&rt,105),Decision::Switch(b.clone()));
+        rt.active=Some(b.clone());
+        set_health(&cfg,&mut rt,b,false,true,110);
+        set_health(&cfg,&mut rt,&primary.id,false,false,110);
+        assert_eq!(decide(&cfg,&rt,110),Decision::NoHealthy);
+        set_health(&cfg,&mut rt,&primary.id,false,true,110);
+        assert_eq!(decide(&cfg,&rt,110),Decision::Switch(c.clone()));
+        rt.pending=Some(Pending{from:b.clone(),to:c.clone(),since:110,request_id:String::new()});
+        assert_eq!(decide(&cfg,&rt,110),Decision::Wait);
+        rt.pending=None;rt.active=Some(c.clone());rt.last_switch=110;
+        set_health(&cfg,&mut rt,a,true,false,115);
+        set_health(&cfg,&mut rt,&primary.id,true,false,115);
+        cfg.dwell_seconds=10;cfg.recovery_seconds=10;
+        assert_eq!(decide(&cfg,&rt,115),Decision::Stay);
+        set_health(&cfg,&mut rt,c,true,false,120);
+        let healthy=rt.health.get_mut(a).unwrap();healthy.observe(Sample{ts:120,ok:true,..Default::default()},&cfg);
+        let healthy=rt.health.get_mut(&primary.id).unwrap();healthy.observe(Sample{ts:120,ok:true,..Default::default()},&cfg);
+        assert_eq!(decide(&cfg,&rt,120),Decision::Switch(a.clone()));
+    }
+}

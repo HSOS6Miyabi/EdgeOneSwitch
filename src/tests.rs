@@ -135,3 +135,43 @@ fn group_threshold_respects_protected_members(){
     c.origins=groups;assert!(c.validate(&Credentials::default()).is_ok());
     c.origins[0].min_healthy=4;assert!(c.validate(&Credentials::default()).is_err());
 }
+
+#[test]
+fn local_groups_validate_and_resolve_actual_members_for_every_provider(){
+    for provider in [Provider::Edgeone,Provider::TencentCdn,Provider::AlibabaCdn,Provider::Esa,Provider::Cloudflare,Provider::Cloudfront,Provider::HuaweiCdn,Provider::Bunny]{
+        let mut c=config();c.provider=provider;c.origin_mode=OriginMode::LocalGroup;c.record_id="42".into();
+        match provider{Provider::Cloudflare=>c.zone_id="a".repeat(32),Provider::Cloudfront=>c.zone_id="E123ABC".into(),Provider::HuaweiCdn=>c.zone_id="0".into(),_=>{}}
+        let members=std::mem::take(&mut c.origins);
+        c.origins=members.into_iter().enumerate().map(|(i,mut m)|{
+            m.health_url="https://www.example.com/health".into();
+            if provider==Provider::Cloudfront{m.target=format!("origin{i}.example.net");}
+            let mut g=m.clone();g.id=id();g.target.clear();g.priority=Some(if i==0{2}else{1});g.members=vec![m];g.min_healthy=1;g
+        }).collect();
+        c.validate(&Credentials::default()).unwrap();
+        assert_eq!(c.origins[0].priority,Some(1));
+        assert_eq!(c.managed_origins().count(),3);
+        for member in c.origins.iter().flat_map(|g|g.members.iter()){
+            assert_eq!(c.by_target(&member.target).unwrap().id,member.id);
+            assert_eq!(c.origin(&member.id).unwrap().target,member.target);
+        }
+        assert!(c.origin(&c.origins[0].id).is_none());
+        let duplicate=c.origins[0].members[0].target.clone();
+        c.origins[1].members[0].target=duplicate;
+        assert!(c.validate(&Credentials::default()).is_err());
+    }
+}
+#[test]
+fn legacy_group_priorities_follow_original_order(){
+    let mut c=config();c.origin_mode=OriginMode::GroupSwitch;
+    c.origins=c.origins.into_iter().enumerate().map(|(i,mut member)|{
+        member.health_url="https://www.example.com/health".into();
+        let mut group=member.clone();group.id=id();group.target=format!("origin-test-{i}");
+        group.members=vec![member];group.priority=None;group
+    }).collect();
+    let old=c.origins.iter().map(|g|g.id.clone()).collect::<Vec<_>>();
+    let serialized=serde_json::to_string(&c).unwrap();
+    let mut loaded:Config=serde_json::from_str(&serialized).unwrap();
+    loaded.validate(&Credentials::default()).unwrap();
+    assert_eq!(loaded.origins.iter().map(|g|g.priority.unwrap()).collect::<Vec<_>>(),vec![1,2,3]);
+    assert_eq!(loaded.origins.iter().map(|g|g.id.clone()).collect::<Vec<_>>(),old);
+}
