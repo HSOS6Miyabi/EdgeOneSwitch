@@ -181,9 +181,25 @@ fn tencent_cdn_origin_type(target:&str,suffix:&str)->Result<&'static str>{
     ensure!(typ=="ip"||suffix.matches(':').count()<=1,"不能将带 IP 权重的源站切换至域名，请先调整 CDN 源站配置");
     Ok(typ)
 }
+fn tencent_port_suffix(suffix:&str,port:Option<u16>)->String{
+    let Some(port)=port else{return suffix.to_owned()};
+    let weight=suffix.strip_prefix(':').and_then(|s|s.split_once(':')).map(|(_,w)|w);
+    match weight{Some(w)=>format!(":{port}:{w}"),None=>format!(":{port}")}
+}
+fn tencent_port(origin:&Value)->Result<u16>{
+    let protocol=origin.get("OriginPullProtocol").and_then(Value::as_str).unwrap_or("");
+    ensure!(matches!(protocol,"http"|"https"),"腾讯云 CDN 自定义端口要求固定 HTTP 或 HTTPS 回源协议");
+    let raw=origin.pointer("/Origins/0").and_then(Value::as_str).ok_or_else(||anyhow!("缺少腾讯云 CDN 源站"))?;
+    let (_,suffix)=tencent_cdn_target(raw)?;
+    let port=suffix.strip_prefix(':').and_then(|s|s.split(':').next()).and_then(|s|s.parse::<u16>().ok()).unwrap_or(if protocol=="https"{443}else{80});
+    Ok(port)
+}
 fn tencent_cdn_payload(config:&Config,target:&str,observed:&Observed)->Result<Value>{
     let raw=observed.metadata.pointer("/Origins/0").and_then(Value::as_str).ok_or_else(||anyhow!("缺少原始腾讯云 CDN 源站"))?;
     let (_,suffix)=tencent_cdn_target(raw)?;
+    let port=config.by_target(target).and_then(|o|o.upstream_ports.port);
+    if port.is_some(){tencent_port(&observed.metadata)?;ensure!(target.parse::<std::net::Ipv4Addr>().is_ok(),"腾讯云 CDN 自定义端口仅支持 IPv4");}
+    let suffix=tencent_port_suffix(&suffix,port);
     let typ=tencent_cdn_origin_type(target,&suffix)?;
     let mut origin=observed.metadata.clone();
     if let Some(o)=origin.as_object_mut(){o.retain(|_,v|!v.is_null());}
@@ -212,23 +228,88 @@ fn alibaba_cdn_settings(src:&Value)->Result<(u64,&str,&str)>{
     ensure!(weight.parse::<u8>().is_ok_and(|n|(1..=100).contains(&n))&&matches!(priority,"20"|"30"),"阿里云 CDN 源站权重或优先级无效");
     Ok((port,priority,weight))
 }
-fn alibaba_cdn_sources(target:&str,observed:&Observed)->Result<Value>{
-    let (port,priority,weight)=alibaba_cdn_settings(&observed.metadata)?;
+fn alibaba_cdn_sources(config:&Config,target:&str,observed:&Observed)->Result<Value>{
+    let (original_port,priority,weight)=alibaba_cdn_settings(&observed.metadata)?;
+    let port=config.by_target(target).and_then(|o|o.upstream_ports.port).map(u64::from).unwrap_or(original_port);
     let typ=if target.parse::<std::net::IpAddr>().is_ok(){"ipaddr"}else{"domain"};
     Ok(json!([{"content":target,"type":typ,"port":port,"priority":priority,"weight":weight}]))
 }
 
-fn edgeone_origin<'a>(config:&Config,value:&'a Value)->Result<&'a Value>{
+fn edgeone_domain<'a>(config:&Config,value:&'a Value)->Result<&'a Value>{
     let rows=value.get("AccelerationDomains").and_then(Value::as_array).ok_or_else(||anyhow!("腾讯云 API 响应缺少域名列表"))?;
-    let domain=rows.iter().find(|row|row["ZoneId"]==config.zone_id
+    rows.iter().find(|row|row["ZoneId"]==config.zone_id
         &&row["DomainName"].as_str().is_some_and(|name|canonical_target(name)==config.domain))
-        .ok_or_else(||anyhow!("EO 在指定站点中未找到目标加速域名"))?;
-    domain.get("OriginDetail").filter(|v|v.is_object()).ok_or_else(||anyhow!("EO 响应缺少 OriginDetail"))
+        .ok_or_else(||anyhow!("EO 在指定站点中未找到目标加速域名"))
+}
+fn edgeone_origin<'a>(config:&Config,value:&'a Value)->Result<&'a Value>{
+    edgeone_domain(config,value)?.get("OriginDetail").filter(|v|v.is_object()).ok_or_else(||anyhow!("EO 响应缺少 OriginDetail"))
+}
+fn edgeone_payload(config:&Config,target:&str,observed:&Observed)->Result<Value>{
+    let mut origin=json!({"OriginType":"IP_DOMAIN","Origin":target});
+    let host=if config.origin_host.is_empty(){observed.metadata.get("HostHeader").and_then(Value::as_str).unwrap_or("")}else{&config.origin_host};
+    if !host.is_empty(){origin["HostHeader"]=json!(host);}
+    let mut body=json!({"ZoneId":config.zone_id,"DomainName":config.domain,"OriginInfo":origin});
+    if let Some(o)=config.by_target(target){
+        let ports=&o.upstream_ports;
+        if !ports.is_empty(){
+            edgeone_check_protocol(ports,&observed.metadata)?;
+            if let Some(port)=ports.http_port{body["HttpOriginPort"]=json!(port);}
+            if let Some(port)=ports.https_port{body["HttpsOriginPort"]=json!(port);}
+        }
+    }
+    Ok(body)
+}
+fn edgeone_check_protocol(ports:&crate::model::UpstreamPorts,meta:&Value)->Result<()>{
+    let protocol=meta.get("OriginProtocol").and_then(Value::as_str).unwrap_or("");
+    ensure!(matches!(protocol,"HTTP"|"HTTPS"|"FOLLOW"),"EO 回源协议未知，无法设置回源端口");
+    ensure!(ports.http_port.is_none()||matches!(protocol,"HTTP"|"FOLLOW"),"EO HTTP 回源端口要求 HTTP 或协议跟随");
+    ensure!(ports.https_port.is_none()||matches!(protocol,"HTTPS"|"FOLLOW"),"EO HTTPS 回源端口要求 HTTPS 或协议跟随");
+    Ok(())
+}
+fn alibaba_cdn_check_port_rules(value:&Value)->Result<()>{
+    let configs=value.pointer("/DomainConfigs/DomainConfig").and_then(Value::as_array).ok_or_else(||anyhow!("阿里云 CDN 响应缺少回源规则列表"))?;
+    for row in configs{
+        let name=row["FunctionName"].as_str().unwrap_or("");
+        if name=="forward_scheme"{
+            let args=row.pointer("/FunctionArgs/FunctionArg").and_then(Value::as_array).ok_or_else(||anyhow!("阿里云 CDN 回源协议配置未知"))?;
+            let off=args.iter().any(|a|a["ArgName"]=="enable"&&a["ArgValue"]=="off");
+            ensure!(off,"阿里云 CDN 已启用独立回源协议配置，源站端口可能不生效");
+        }else if name=="ali_origin_port_scheme"{
+            bail!("阿里云 CDN 已配置独立回源端口和协议，源站端口可能不生效");
+        }else{bail!("阿里云 CDN 返回未知回源规则");}
+    }
+    Ok(())
+}
+fn check_observed_ports(config:&Config,obs:&Observed)->Result<()>{
+    let Some(o)=config.by_target(&obs.target) else{return Ok(())};
+    let p=&o.upstream_ports;
+    if p.is_empty(){return Ok(())}
+    let (port,http,https)=match config.provider{
+        Provider::TencentCdn=>(Some(u64::from(tencent_port(&obs.metadata)?)),None,None),
+        Provider::AlibabaCdn=>(Some(alibaba_cdn_settings(&obs.metadata)?.0),None,None),
+        Provider::Edgeone=>{
+            edgeone_check_protocol(p,&obs.metadata)?;
+            (None,obs.metadata["HttpOriginPort"].as_u64(),obs.metadata["HttpsOriginPort"].as_u64())
+        }
+        Provider::HuaweiCdn=>(None,Some(obs.metadata["http_port"].as_u64().unwrap_or(80)),Some(obs.metadata["https_port"].as_u64().unwrap_or(443))),
+        Provider::Bunny=>(Some(u64::from(extended::bunny_observed_port(obs)?)),None,None),
+        Provider::Cloudfront=>{
+            let (http,https)=extended::cloudfront_observed_ports(obs,p)?;
+            (None,http.map(u64::from),https.map(u64::from))
+        }
+        _=>bail!("当前供应商不支持自定义回源端口"),
+    };
+    for (configured,actual,label) in [(p.port,port,"回源端口"),(p.http_port,http,"HTTP 回源端口"),(p.https_port,https,"HTTPS 回源端口")]{
+        if let Some(configured)=configured{
+            ensure!(actual==Some(u64::from(configured)),"当前源站的{label}与配置不符，请核对云端设置");
+        }
+    }
+    Ok(())
 }
 
 pub async fn read(client: &Client, config: &Config, creds: &Credentials) -> Result<Observed> {
     creds.validate_for(config.provider)?;
-    match config.provider {
+    let observed=match config.provider {
         Provider::Edgeone => {
             let v = tencent(client,creds,"DescribeAccelerationDomains",json!({"ZoneId":config.zone_id,"Filters":[{"Name":"domain-name","Values":[config.domain],"Fuzzy":false}],"Limit":20})).await?;
             let origin = edgeone_origin(config,&v)?;
@@ -236,7 +317,12 @@ pub async fn read(client: &Client, config: &Config, creds: &Credentials) -> Resu
             ensure!(origin.get("OriginType").and_then(Value::as_str).is_some_and(|s|s.eq_ignore_ascii_case("IP_DOMAIN")),"EO 直接源站模式要求 IP_DOMAIN 类型");
             ensure!(origin.get("BackupOrigin").and_then(Value::as_str).unwrap_or("").is_empty(),"EO 当前使用旧版备用源站配置，拒绝覆盖");
             let target = origin.get("Origin").and_then(Value::as_str).filter(|s|crate::model::valid_target(s)).ok_or_else(||anyhow!("EO 缺少有效的源站地址"))?;
-            Ok(Observed { target:canonical_target(target),record_type:"IP_DOMAIN".into(),request_id:request_id(&v)?,metadata:origin.clone() })
+            let mut metadata=origin.clone();
+            let row=edgeone_domain(config,&v)?;
+            for key in ["OriginProtocol","HttpOriginPort","HttpsOriginPort"]{
+                if let Some(value)=row.get(key){metadata[key]=value.clone();}
+            }
+            Ok(Observed { target:canonical_target(target),record_type:"IP_DOMAIN".into(),request_id:request_id(&v)?,metadata })
         }
         Provider::Esa => {
             let v = alibaba(client,config,creds,Method::GET,"GetRecord",BTreeMap::from([("RecordId".into(),config.record_id.clone())])).await?;
@@ -248,26 +334,30 @@ pub async fn read(client: &Client, config: &Config, creds: &Credentials) -> Resu
         }
         Provider::AlibabaCdn => {
             let v=alibaba(client,config,creds,Method::POST,"DescribeCdnDomainDetail",BTreeMap::from([("DomainName".into(),config.domain.clone())])).await?;
-            validate_alibaba_cdn(config,&v)
+            let observed=validate_alibaba_cdn(config,&v)?;
+            if config.uses_custom_ports(){
+                let rules=alibaba(client,config,creds,Method::POST,"DescribeCdnDomainConfigs",BTreeMap::from([("DomainName".into(),config.domain.clone()),("FunctionNames".into(),"forward_scheme,ali_origin_port_scheme".into())])).await?;
+                alibaba_cdn_check_port_rules(&rules)?;
+            }
+            Ok(observed)
         }
         Provider::Cloudflare|Provider::CloudflareDns|Provider::Cloudfront|Provider::HuaweiCdn|Provider::Bunny=>extended::read(client,config,creds).await,
         Provider::Dnspod|Provider::AlibabaDns|Provider::Route53=>dns::read(client,config,creds).await,
-    }
+    }?;
+    check_observed_ports(config,&observed)?;
+    Ok(observed)
 }
 
 pub async fn write(client: &Client, config: &Config, creds: &Credentials, target: &str, observed: &Observed) -> Result<String> {
     creds.validate_for(config.provider)?;
     if config.mode==crate::model::Mode::Ddns{
-        ensure!(config.provider.dns_only()&&config.ddns.as_ref().is_some_and(|d|target.parse().is_ok_and(|ip|d.accepts(ip)))&&config.dns_record_type()==Some(observed.record_type.as_str()),"DDNS 目标地址与记录类型不符");
+        ensure!(config.provider.dns_only()&&config.ddns.as_ref().is_some_and(|d|target.parse().is_ok_and(|ip|d.accepts(ip)))&&config.dns_type()==Some(observed.record_type.as_str()),"DDNS 目标地址与记录类型不符");
     }else{ensure!(config.by_target(target).is_some(),"目标源站不在配置列表中");}
     match config.provider {
         Provider::Edgeone => {
             if config.origin_mode.native() {return eo_groups::write(client,config,creds,target,observed).await;}
-            let mut origin = json!({"OriginType":"IP_DOMAIN","Origin":target});
-            // Preserve the explicitly configured Host header; protocol and port settings are not sent.
-            let host = if config.origin_host.is_empty() { observed.metadata.get("HostHeader").and_then(Value::as_str).unwrap_or("") } else { &config.origin_host };
-            if !host.is_empty() { origin["HostHeader"] = json!(host); }
-            let v = tencent(client,creds,"ModifyAccelerationDomain",json!({"ZoneId":config.zone_id,"DomainName":config.domain,"OriginInfo":origin})).await?;
+            let body=edgeone_payload(config,target,observed)?;
+            let v = tencent(client,creds,"ModifyAccelerationDomain",body).await?;
             request_id(&v)
         }
         Provider::Esa => {
@@ -279,7 +369,7 @@ pub async fn write(client: &Client, config: &Config, creds: &Credentials, target
             let v=tencent(client,creds,"UpdateDomainConfig",payload).await?;request_id(&v)
         }
         Provider::AlibabaCdn => {
-            let sources=alibaba_cdn_sources(target,observed)?;
+            let sources=alibaba_cdn_sources(config,target,observed)?;
             let v=alibaba(client,config,creds,Method::POST,"ModifyCdnDomain",BTreeMap::from([("DomainName".into(),config.domain.clone()),("Sources".into(),sources.to_string())])).await?;
             request_id(&v)
         }
@@ -408,7 +498,7 @@ mod tests {
         let mut mismatched=v.clone();mismatched["GetDomainDetailModel"]["SourceModels"]["SourceModel"][0]["Type"]=json!("domain");
         assert!(validate_alibaba_cdn(&c,&mismatched).is_err());
         let observed=validate_alibaba_cdn(&c,&v).unwrap();
-        let payload=alibaba_cdn_sources("backup.example.net",&observed).unwrap();
+        let payload=alibaba_cdn_sources(&c,"backup.example.net",&observed).unwrap();
         assert_eq!(payload[0]["type"],"domain");
         assert_eq!(payload[0]["port"],443);
         assert_eq!(payload[0]["weight"],"10");
@@ -417,6 +507,41 @@ mod tests {
         assert!(validate_alibaba_cdn(&c,&invalid).is_err());
         let mut multi=v.clone();multi["GetDomainDetailModel"]["SourceModels"]["SourceModel"]=json!([]);
         assert!(validate_alibaba_cdn(&c,&multi).is_err());
+    }
+    #[test]
+    fn provider_specific_ports_are_written_and_confirmed(){
+        let mut c=crate::tests::config();
+        c.provider=Provider::TencentCdn;
+        for (o,port) in c.origins.iter_mut().zip([443,8443,9443]){o.upstream_ports.port=Some(port);}
+        let v=json!({"RequestId":"req","Domains":[{"Domain":c.domain,"Origin":{"Origins":["192.0.2.1::20"],"OriginType":"ip","OriginPullProtocol":"https"}}]});
+        let o=validate_tencent_cdn(&c,&v).unwrap();
+        assert!(check_observed_ports(&c,&o).is_ok());
+        let payload=tencent_cdn_payload(&c,"192.0.2.2",&o).unwrap();
+        assert_eq!(payload["Origin"]["Origins"][0],"192.0.2.2:8443:20");
+        let mut switched=o.clone();switched.target="192.0.2.2".into();switched.metadata["Origins"]=json!(["192.0.2.2:443:20"]);
+        assert!(check_observed_ports(&c,&switched).is_err());
+        switched.metadata["Origins"]=payload["Origin"]["Origins"].clone();
+        assert!(check_observed_ports(&c,&switched).is_ok());
+        switched.metadata["OriginPullProtocol"]=json!("follow");
+        assert!(check_observed_ports(&c,&switched).is_err());
+        c.provider=Provider::AlibabaCdn;
+        let o=Observed{target:"192.0.2.1".into(),record_type:"ipaddr".into(),request_id:"req".into(),metadata:json!({"Port":443,"Priority":"20","Weight":"10"})};
+        let body=alibaba_cdn_sources(&c,"192.0.2.2",&o).unwrap();
+        assert_eq!(body[0]["port"],8443);assert_eq!(body[0]["weight"],"10");
+        assert!(check_observed_ports(&c,&o).is_ok());
+        assert!(alibaba_cdn_check_port_rules(&json!({"DomainConfigs":{"DomainConfig":[]}})).is_ok());
+        assert!(alibaba_cdn_check_port_rules(&json!({"DomainConfigs":{"DomainConfig":[{"FunctionName":"forward_scheme","FunctionArgs":{"FunctionArg":[{"ArgName":"enable","ArgValue":"on"}]}}]}})).is_err());
+        c.provider=Provider::Edgeone;
+        for (i,o) in c.origins.iter_mut().enumerate(){o.upstream_ports=crate::model::UpstreamPorts{port:None,http_port:Some(8080+i as u16),https_port:Some(8443+i as u16)};}
+        let mut o=Observed{target:"192.0.2.1".into(),record_type:"IP_DOMAIN".into(),request_id:"req".into(),metadata:json!({"HostHeader":"backend.example.net","OriginProtocol":"FOLLOW","HttpOriginPort":8080,"HttpsOriginPort":8443})};
+        assert!(check_observed_ports(&c,&o).is_ok());
+        let body=edgeone_payload(&c,"192.0.2.2",&o).unwrap();
+        assert_eq!(body["HttpOriginPort"],8081);assert_eq!(body["HttpsOriginPort"],8444);
+        assert_eq!(body["OriginInfo"]["HostHeader"],"backend.example.net");
+        assert!(body["OriginInfo"].get("HttpOriginPort").is_none());
+        assert!(body.get("OriginProtocol").is_none());
+        o.metadata["OriginProtocol"]=json!("HTTP");
+        assert!(edgeone_payload(&c,"192.0.2.2",&o).is_err());
     }
     #[test]
     fn signing_stable() {

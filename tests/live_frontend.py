@@ -181,7 +181,7 @@ def run(binary):
                         form.locator("input[name=name]").first.fill("Live DNS")
                         form.locator("[name=domain]").fill("dns.example.com")
                         form.locator("[name=zone_id]").fill("Z123ABC")
-                        form.locator("[name=record_id]").select_option("A")
+                        form.locator("[name=dns_record_type]").select_option("A")
                         expect(form.locator("[name=public_target]")).to_have_count(0)
                         for i,ip in enumerate(("127.0.0.1","127.0.0.2")):
                             row=form.locator(f'[data-origin="{i}"]')
@@ -194,7 +194,7 @@ def run(binary):
                         form.get_by_role("button",name="保存配置").click()
                         expect(page.get_by_role("heading",name="Live DNS",exact=True)).to_be_visible()
                         dns=next(s for s in api("/overview")["sites"] if s["config"]["name"]=="Live DNS")
-                        assert dns["config"]["provider"]=="route53" and dns["config"]["record_id"]=="A"
+                        assert dns["config"]["provider"]=="route53" and dns["config"]["record_id"]=="A" and dns["config"]["dns_record_type"]=="A"
                         wait(lambda:next(s for s in api("/overview")["sites"] if s["id"]==dns["id"])["runtime"]["active"]==dns["config"]["origins"][0]["id"])
                         page.locator(".site").filter(has=page.get_by_role("heading",name="Live DNS",exact=True)).get_by_role("button",name="监控报告").click()
                         expect(page.get_by_role("heading",name="可用性时间轴")).to_be_visible()

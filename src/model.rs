@@ -36,11 +36,22 @@ fn one()->usize{1}
 #[serde(rename_all = "snake_case")]
 pub enum ConnectionMode { #[default] Direct, Independent }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpstreamPorts {
+    #[serde(default,skip_serializing_if="Option::is_none")] pub port: Option<u16>,
+    #[serde(default,skip_serializing_if="Option::is_none")] pub http_port: Option<u16>,
+    #[serde(default,skip_serializing_if="Option::is_none")] pub https_port: Option<u16>,
+}
+impl UpstreamPorts {
+    pub fn is_empty(&self)->bool{self.port.is_none()&&self.http_port.is_none()&&self.https_port.is_none()}
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Origin {
     pub id: String,
     pub name: String,
     pub target: String,
+    #[serde(default,skip_serializing_if="UpstreamPorts::is_empty")] pub upstream_ports: UpstreamPorts,
     #[serde(default)] pub health_url: String,
     #[serde(default)] pub members: Vec<Origin>,
     #[serde(default = "one")] pub min_healthy: usize,
@@ -93,11 +104,13 @@ pub struct Config {
     pub provider: Provider,
     pub mode: Mode,
     #[serde(default, skip_serializing_if="Option::is_none")] pub ddns: Option<crate::ddns::Settings>,
+    #[serde(default)] pub allow_overwrite: bool,
     #[serde(default)] pub origin_mode: OriginMode,
     #[serde(default)] pub origin_group_id: String,
     pub enabled: bool,
     #[serde(default)] pub zone_id: String,
     #[serde(default)] pub record_id: String,
+    #[serde(default,skip_serializing_if="String::is_empty")] pub dns_record_type: String,
     #[serde(default = "default_region")] pub region: String,
     #[serde(default)] pub origin_host: String,
     #[serde(default)] pub public_url: String,
@@ -221,7 +234,8 @@ impl Config {
             Provider::Esa => format!("esa:{}:{}", self.region, self.record_id),
             Provider::TencentCdn => format!("tencent-cdn:{}", self.domain.to_ascii_lowercase()),
             Provider::AlibabaCdn => format!("alibaba-cdn:{}", self.domain.to_ascii_lowercase()),
-            Provider::Cloudflare|Provider::CloudflareDns => format!("cloudflare-record:{}:{}:{}",self.zone_id,self.domain,self.dns_record_type().unwrap_or("unknown")),
+            Provider::Cloudflare => format!("cloudflare:{}:{}",self.zone_id,self.domain),
+            Provider::CloudflareDns => format!("cloudflare-dns:{}:{}:{}",self.zone_id,self.domain,self.dns_type().unwrap_or("unknown")),
             Provider::Dnspod => format!("dnspod:{}:{}",self.zone_id,self.record_id),
             Provider::AlibabaDns => format!("alidns:{}",self.record_id),
             Provider::Route53 => format!("route53:{}:{}:{}",self.zone_id,self.domain,self.record_id),
@@ -229,10 +243,6 @@ impl Config {
             Provider::HuaweiCdn => format!("huawei-cdn:{}",self.domain),
             Provider::Bunny => format!("bunny:{}",self.record_id),
         }
-    }
-    pub fn dns_record_type(&self)->Option<&'static str>{
-        if self.mode==Mode::Ddns{return self.ddns.as_ref().map(|d|d.family.record_type());}
-        self.managed_origins().next().and_then(|o|dns_target_type(&o.target))
     }
     pub fn validate(&mut self, credentials: &Credentials) -> Result<()> {
         self.name = self.name.trim().to_owned();
@@ -242,12 +252,18 @@ impl Config {
         self.domain = self.domain.trim().trim_end_matches('.').to_ascii_lowercase();
         self.zone_id = self.zone_id.trim().to_owned();
         self.record_id = self.record_id.trim().to_owned();
-        self.origin_group_id=self.origin_group_id.trim().to_owned();
+        self.dns_record_type=self.dns_record_type.trim().to_ascii_uppercase();
+        if !self.provider.dns_only(){self.dns_record_type.clear();self.allow_overwrite=false;}
         if self.mode==Mode::Ddns{
             ensure!(self.provider.dns_only(),"DDNS 仅支持普通 DNS 供应商");
-            self.ddns.as_mut().ok_or_else(||anyhow::anyhow!("请配置 DDNS 地址来源"))?.validate()?;
+            let ddns=self.ddns.as_mut().ok_or_else(||anyhow::anyhow!("请配置 DDNS 地址来源"))?;
+            ddns.validate()?;
+            let typ=ddns.family.record_type();
+            ensure!(self.dns_record_type.is_empty()||self.dns_record_type==typ,"DDNS 地址类型与 DNS 记录类型不一致");
+            self.dns_record_type=typ.into();
             self.origin_mode=OriginMode::Direct;self.origins.clear();self.public_url.clear();self.public_target.clear();
         }else{self.ddns=None;}
+        self.origin_group_id=self.origin_group_id.trim().to_owned();
         ensure!(!self.origin_mode.native()||self.provider==Provider::Edgeone,"此供应商尚不支持原生源站组模式");
         if self.origin_mode==OriginMode::GroupMembers {ensure!(valid_group_id(&self.origin_group_id),"请选择有效的源站组");}else{self.origin_group_id.clear();}
         if self.origin_mode.native()||self.provider.dns_only() {self.origin_host.clear();}
@@ -295,6 +311,9 @@ impl Config {
                 self.zone_id=self.zone_id.strip_prefix("/hostedzone/").unwrap_or(&self.zone_id).to_ascii_uppercase();
                 ensure!(self.zone_id.starts_with('Z')&&cloud_identifier(&self.zone_id,32)&&self.zone_id.bytes().all(|b|b.is_ascii_alphanumeric()),"请输入 Route 53 Hosted Zone ID");
                 self.record_id=self.record_id.to_ascii_uppercase();
+                if self.dns_record_type.is_empty(){self.dns_record_type=self.record_id.clone();}
+                ensure!(self.record_id.is_empty()||self.record_id==self.dns_record_type,"Route 53 记录类型与资源标识不一致");
+                self.record_id=self.dns_record_type.clone();
                 ensure!(matches!(self.record_id.as_str(),"A"|"AAAA"|"CNAME"),"请选择 Route 53 记录类型");
             }
             Provider::Cloudfront => {
@@ -311,7 +330,7 @@ impl Config {
             credentials.validate_for(self.provider)?;
         }
         if self.mode==Mode::Ddns{
-            ensure!(self.provider!=Provider::Route53||self.dns_record_type()==Some(self.record_id.as_str()),"DDNS 地址类型与 Route 53 记录类型不一致");
+            self.validate_overwrite()?;
             return Ok(());
         }
         if !self.public_url.is_empty() { valid_url(&self.public_url)?; }
@@ -330,6 +349,7 @@ impl Config {
             let mut group_ids=HashSet::new();
             let mut member_count=0usize;
             for (index,group) in self.origins.iter_mut().enumerate() {
+                ensure!(group.upstream_ports.is_empty(),"回源端口须配置在实际源站上");
                 if group.id.is_empty(){group.id=id();}
                 ensure!(Uuid::parse_str(&group.id).is_ok()&&ids.insert(group.id.clone()),"源站组标识重复或无效");
                 group.name=group.name.trim().into();
@@ -364,8 +384,11 @@ impl Config {
             ensure!(self.managed_origins().all(|o| !o.target.parse::<IpAddr>().is_ok_and(|ip|ip.is_ipv6())),"此平台适配器目前仅支持 IPv4 或普通域名源站");
         }
         if self.provider.dns_only(){
-            let typ=self.managed_origins().next().and_then(|o|dns_target_type(&o.target)).ok_or_else(||anyhow::anyhow!("DNS 记录值无效"))?;
-            ensure!(self.managed_origins().all(|o|dns_target_type(&o.target)==Some(typ)&&o.target!=self.domain),"DNS 候选地址必须具有相同记录类型，且不得指向待修改的域名本身");
+            let inferred=self.managed_origins().next().and_then(|o|dns_target_type(&o.target)).ok_or_else(||anyhow::anyhow!("DNS 记录值无效"))?;
+            if self.dns_record_type.is_empty(){self.dns_record_type=inferred.to_owned();}
+            let typ=self.dns_record_type.as_str();
+            ensure!(matches!(typ,"A"|"AAAA"|"CNAME"),"请选择 A、AAAA 或 CNAME 记录类型");
+            ensure!(self.managed_origins().all(|o|dns_target_type(&o.target)==Some(typ)&&o.target!=self.domain),"候选地址必须符合所选 DNS 记录类型：A 为 IPv4，AAAA 为 IPv6，CNAME 为域名");
             if self.provider==Provider::Route53{ensure!(self.record_id==typ,"候选地址与 Route 53 记录类型不一致");}
         }
         if matches!(self.provider,Provider::Esa|Provider::Cloudflare) {
@@ -376,6 +399,56 @@ impl Config {
                 let ipv4=self.managed_origins().next().expect("validated origins").target.parse::<IpAddr>()?.is_ipv4();
                 ensure!(self.managed_origins().all(|o|o.target.parse::<IpAddr>().is_ok_and(|ip|ip.is_ipv4()==ipv4)),"同一代理 DNS 记录的源站不能混用 IPv4 和 IPv6 地址");
             }
+        }
+        self.validate_overwrite()?;
+        self.validate_upstream_ports()?;
+        Ok(())
+    }
+    fn validate_overwrite(&self)->Result<()>{
+        ensure!(!self.allow_overwrite||self.overwrites_selected_dns(),"仅 Cloudflare DNS、DNSPod 和阿里云 DNS 的 A/AAAA 记录支持按记录 ID 覆写");
+        Ok(())
+    }
+    pub fn overwrites_selected_dns(&self)->bool{
+        self.allow_overwrite&&matches!(self.provider,Provider::CloudflareDns|Provider::Dnspod|Provider::AlibabaDns)&&matches!(self.dns_type(),Some("A"|"AAAA"))
+    }
+    // Old configurations omitted the DNS record type; derive it from their existing candidates.
+    pub fn dns_type(&self)->Option<&str>{
+        if !self.provider.dns_only(){return None}
+        if self.mode==Mode::Ddns{return self.ddns.as_ref().map(|d|d.family.record_type())}
+        if !self.dns_record_type.is_empty(){return Some(self.dns_record_type.as_str())}
+        if self.provider==Provider::Route53&&!self.record_id.is_empty(){return Some(self.record_id.as_str())}
+        self.managed_origins().next().and_then(|o|dns_target_type(&o.target))
+    }
+    pub fn uses_custom_ports(&self)->bool{
+        self.managed_origins().any(|o|!o.upstream_ports.is_empty())
+    }
+    fn validate_upstream_ports(&self)->Result<()>{
+        if self.origin_mode.native(){
+            ensure!(self.origins.iter().all(|o|o.upstream_ports.is_empty()&&o.members.iter().all(|m|m.upstream_ports.is_empty())),"原生源站组的端口由供应商配置管理");
+            return Ok(())
+        }
+        let mut expected=None;
+        for o in self.managed_origins(){
+            let p=&o.upstream_ports;
+            ensure!([p.port,p.http_port,p.https_port].into_iter().flatten().all(|n|n>0),"回源端口须在 1–65535 范围内");
+            match self.provider{
+                Provider::TencentCdn|Provider::AlibabaCdn|Provider::Bunny=>{
+                    ensure!(p.http_port.is_none()&&p.https_port.is_none(),"此供应商使用单独的回源端口");
+                    if self.provider==Provider::TencentCdn&&p.port.is_some(){
+                        ensure!(o.target.parse::<std::net::Ipv4Addr>().is_ok(),"腾讯云 CDN 自定义端口仅支持 IPv4 源站");
+                    }
+                }
+                Provider::Edgeone|Provider::HuaweiCdn|Provider::Cloudfront=>{
+                    ensure!(p.port.is_none(),"此供应商分别使用 HTTP 和 HTTPS 回源端口");
+                    if self.provider==Provider::Cloudfront{
+                        ensure!([p.http_port,p.https_port].into_iter().flatten().all(|n|matches!(n,80|443|1024..=65535)),"CloudFront 回源端口仅支持 80、443 或 1024–65535");
+                    }
+                }
+                _=>ensure!(p.is_empty(),"此供应商不支持在源站切换接口中设置回源端口"),
+            }
+            let mask=(p.port.is_some(),p.http_port.is_some(),p.https_port.is_some());
+            ensure!(expected.is_none_or(|v|v==mask),"同一端口字段须为所有候选源站填写，或全部留空以保留云端设置");
+            expected=Some(mask);
         }
         Ok(())
     }

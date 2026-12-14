@@ -223,10 +223,11 @@ async fn process(a:&App,db:&Db)->Result<()>{
     Ok(())
 }
 pub async fn run(a:Arc<App>){
-    if !crate::features::enabled("notifications"){return;}
     let mut ticks=tokio::time::interval(Duration::from_secs(5));ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop{
         ticks.tick().await;
+        let _features=crate::features::read_guard().await;
+        if !crate::features::enabled("notifications"){continue;}
         let Some(db)=a.db.read().await.clone() else{continue};
         if let Err(e)=process(&a,&db).await{tracing::warn!(error=%e,"notification worker failed");}
     }

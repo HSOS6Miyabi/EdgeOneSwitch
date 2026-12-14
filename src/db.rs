@@ -104,14 +104,14 @@ async fn migrate(pool:&AnyPool,kind:&str)->Result<()> {
         }
     }
     if version<7{
-        let rows=sqlx::query("SELECT s.id,s.config,o.username FROM op_sites s JOIN op_site_owners o ON o.site_id=s.id").fetch_all(&mut *tx).await?;
+        let rows=sqlx::query("SELECT s.id,s.config,o.username FROM op_sites s JOIN op_site_owners o ON o.site_id=s.id WHERE s.resource_key LIKE 'cloudflare:%' OR s.resource_key LIKE 'user:%:cloudflare:%'").fetch_all(&mut *tx).await?;
         for row in rows{
             let cfg:Config=serde_json::from_str(&row.try_get::<String,_>("config")?)?;
-            if !matches!(cfg.provider,Provider::Cloudflare|Provider::CloudflareDns){continue;}
-            let id:String=row.try_get("id")?;let owner:String=row.try_get("username")?;
+            if cfg.provider!=crate::model::Provider::CloudflareDns{continue;}
+            let owner:String=row.try_get("username")?;
             let key=cfg.resource_key();
             let key=if owner=="admin"||matches!(cfg.mode,Mode::Automatic|Mode::Ddns){key}else{format!("user:{owner}:{key}")};
-            sqlx::query("UPDATE op_sites SET resource_key=$1 WHERE id=$2").bind(key).bind(id).execute(&mut *tx).await?;
+            sqlx::query("UPDATE op_sites SET resource_key=$1 WHERE id=$2").bind(key).bind(row.try_get::<String,_>("id")?).execute(&mut *tx).await?;
         }
     }
     sqlx::query("UPDATE op_schema_version SET version=$1 WHERE id=1").bind(SCHEMA_VERSION).execute(&mut *tx).await?;

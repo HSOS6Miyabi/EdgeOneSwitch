@@ -13,6 +13,7 @@ pub struct DiscoverInput{
     #[serde(default)] pub scope:String,
     #[serde(default)] pub region:String,
     #[serde(default)] pub cursor:String,
+    #[serde(default)] pub allow_overwrite:bool,
 }
 const PAGE:u64=100;
 fn page_size(provider:Provider,scope:&str)->u64{
@@ -45,18 +46,22 @@ fn domain_item(domain:&str,zone:&str,record:&str,cname:&str,status:&str,origin_t
     if !crate::model::valid_target(domain)||domain.parse::<std::net::IpAddr>().is_ok(){return None;}
     Some(json!({"domain":domain,"zone_id":zone,"record_id":record,"cname":cname,"status":status,"origin_type":origin_type,"origin":origin}))
 }
-fn cloudflare_domains(rows:&[Value],zone:&str)->Vec<Value>{cloudflare_domains_for(rows,zone,true)}
-fn cloudflare_domains_for(rows:&[Value],zone:&str,proxied:bool)->Vec<Value>{
+fn cloudflare_domains(rows:&[Value],zone:&str)->Vec<Value>{cloudflare_domains_for(rows,zone,true,false)}
+fn cloudflare_domains_for(rows:&[Value],zone:&str,proxied:bool,allow_overwrite:bool)->Vec<Value>{
     let mut counts=std::collections::HashMap::new();
-    let mut load_balancers=std::collections::HashSet::new();
-    let key=|row:&Value|(canonical_target(field(row,"name")),if proxied{String::new()}else{field(row,"type").to_owned()});
+    let mut types=std::collections::HashMap::new();
+    let mut incompatible=std::collections::HashSet::new();
     for row in rows.iter().filter(|r|matches!(field(r,"type"),"A"|"AAAA"|"CNAME"|"LB")){
-        if field(row,"type")=="LB"{load_balancers.insert(canonical_target(field(row,"name")));}
-        *counts.entry(key(row)).or_insert(0usize)+=1;
+        let name=canonical_target(field(row,"name"));let typ=field(row,"type");
+        *counts.entry((name.clone(),if proxied{""}else{typ})).or_insert(0usize)+=1;
+        if !proxied&&(row["proxied"].as_bool()!=Some(false)||row["private_routing"].as_bool()==Some(true)){incompatible.insert(name.clone());}
+        types.entry(name).or_insert_with(std::collections::HashSet::new).insert(typ);
     }
     rows.iter().filter_map(|row|{
-        let name=field(row,"name");
-        if load_balancers.contains(&canonical_target(name))||counts.get(&key(row))!=Some(&1){return None;}
+        let name=field(row,"name");let canonical=canonical_target(name);let typ=field(row,"type");
+        if counts.get(&(canonical.clone(),if proxied{""}else{typ}))!=Some(&1)&&!(!proxied&&allow_overwrite&&matches!(typ,"A"|"AAAA")){return None;}
+        let present=types.get(&canonical)?;
+        if incompatible.contains(&canonical)||present.contains("LB")||present.contains("CNAME")&&present.len()>1{return None;}
         let (typ,target)=if proxied{extended::cloudflare_managed_target(row)}else{extended::cloudflare_target(row,false)}.ok()?;
         let mut item=domain_item(name,zone,field(row,"id"),"",if proxied{"proxied"}else{"DNS only"},typ,target)?;
         if !proxied{if let Some(ttl)=row.get("ttl").and_then(Value::as_u64){item["ttl"]=json!(ttl);}}
@@ -161,7 +166,7 @@ pub async fn discover(client:&Client,i:&DiscoverInput,c:&Credentials)->Result<Va
             ensure!(v["success"]==true,"Cloudflare 列表查询未成功");
             let a=array(&v,"/result")?;
             let items=if i.scope.is_empty(){a.iter().map(|z|scope_item(field(z,"id"),field(z,"name"))).collect()}else{
-                if i.provider==Provider::Cloudflare{cloudflare_domains(a,&i.scope)}else{cloudflare_domains_for(a,&i.scope,false)}
+                if i.provider==Provider::Cloudflare{cloudflare_domains(a,&i.scope)}else{cloudflare_domains_for(a,&i.scope,false,i.allow_overwrite)}
             };
             let next=if v.pointer("/result_info/total_pages").and_then(Value::as_u64).is_some_and(|n|n>pnum){Some((offset+size).to_string())}else{None};
             Ok(result(if i.scope.is_empty(){"scopes"}else{"domains"},items,next,groups,None))
@@ -234,6 +239,20 @@ mod tests{
         let rows=cloudflare_domains(&[record,delegated,tunnel],"zone");
         assert_eq!(rows.len(),1);
         assert_eq!(rows[0]["origin"],"192.0.2.1");
+    }
+    #[test]fn dns_discovery_separates_a_and_aaaa(){
+        let a=json!({"id":"a".repeat(32),"name":"www.example.com","type":"A","content":"192.0.2.1","proxied":false,"ttl":120});
+        let aaaa=json!({"id":"b".repeat(32),"name":"www.example.com","type":"AAAA","content":"2001:db8::1","proxied":false,"ttl":180});
+        let rows=cloudflare_domains_for(&[a.clone(),aaaa.clone()],"zone",false,false);
+        assert_eq!(rows.len(),2);assert_eq!(rows[0]["origin_type"],"A");assert_eq!(rows[1]["origin_type"],"AAAA");
+        assert_eq!(rows[1]["ttl"],180);
+        let mut other=a.clone();other["id"]=json!("c".repeat(32));other["content"]=json!("192.0.2.2");
+        let rows=cloudflare_domains_for(&[a.clone(),other.clone(),aaaa.clone()],"zone",false,false);
+        assert_eq!(rows.len(),1);assert_eq!(rows[0]["origin_type"],"AAAA");
+        let rows=cloudflare_domains_for(&[a.clone(),other.clone(),aaaa.clone()],"zone",false,true);
+        assert_eq!(rows.len(),3);
+        other["proxied"]=json!(true);
+        assert!(cloudflare_domains_for(&[a,other,aaaa],"zone",false,true).is_empty());
     }
     #[test]fn group_pagination_counts_unlisted_groups(){
         let (rows,next)=eo_group_page(&json!({"TotalCount":102,"OriginGroups":[{"Type":"COS"}]}),100).unwrap();

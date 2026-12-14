@@ -206,7 +206,7 @@ mod tests{
         let mut c=crate::tests::config();c.mode=model::Mode::Ddns;c.provider=model::Provider::Route53;c.zone_id="Z123".into();c.record_id="AAAA".into();
         c.ddns=Some(Settings{family:Family::Ipv6,..Default::default()});
         let creds=model::Credentials{access_id:"key".into(),secret_key:"secret".into()};
-        c.validate(&creds).unwrap();assert!(c.origins.is_empty());assert_eq!(c.dns_record_type(),Some("AAAA"));
+        c.validate(&creds).unwrap();assert!(c.origins.is_empty());assert_eq!(c.dns_type(),Some("AAAA"));
         c.record_id="A".into();assert!(c.validate(&creds).is_err());
         assert_eq!(preset_url("ipify",Family::Ipv6),Some("https://api6.ipify.org"));
         assert_eq!(preset_url("ipify_json",Family::Ipv6),Some("https://api6.ipify.org?format=json"));

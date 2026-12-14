@@ -14,7 +14,8 @@ import urllib.request
 
 binary = str(pathlib.Path(sys.argv[1]).resolve())
 command = [*sys.argv[2:], binary]
-disabled = "monitor,simulation,automatic,ddns,public_monitor,origin_groups,manual_checks,cloud_verify,discovery,reports,notifications,accounts,registration"
+names = "monitor,simulation,automatic,ddns,public_monitor,origin_groups,manual_checks,cloud_verify,discovery,reports,notifications,accounts,registration".split(",")
+disabled = "discovery,ddns"
 with tempfile.TemporaryDirectory() as root, tempfile.TemporaryFile() as log:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -49,9 +50,17 @@ with tempfile.TemporaryDirectory() as root, tempfile.TemporaryFile() as log:
         else:
             raise RuntimeError("service failed to start")
         assert status["initialized"] and not status["registration_enabled"]
-        assert all(status["features"][name] is False for name in disabled.split(","))
+        assert all(status["features"][name] == (name not in disabled.split(",")) for name in names)
+        request("/api/features", expected=401)
         request("/api/login","POST",{"password":"router-test-password"})
-        assert request("/api/overview")["features"] == status["features"]
+        initial = request("/api/features")
+        assert initial["effective"] == status["features"]
+        assert all(initial["configured"].values())
+        request("/api/features","PUT",{"disabled":["unknown_feature"]},400)
+        off = request("/api/features","PUT",{"disabled":names})
+        assert not any(off["configured"].values())
+        assert not any(off["effective"].values())
+        assert request("/api/overview")["features"] == off["effective"]
         for path, method in [
             ("/api/discover","POST"),("/api/notifications","GET"),
             ("/api/notifications/test","POST"),("/api/accounts","GET"),
@@ -59,6 +68,35 @@ with tempfile.TemporaryDirectory() as root, tempfile.TemporaryFile() as log:
             ("/api/sites/unused/probe","POST"),("/api/sites/unused/verify","POST"),
             ("/api/sites/unused/report","GET")]:
             request(path,method,{} if method!="GET" else None,403)
+        restored = request("/api/features","PUT",{"disabled":[]})
+        assert all(restored["configured"].values())
+        assert restored["effective"] == initial["effective"]
+        request("/api/discover","POST",{},403)
+        request("/api/accounts")
+        persisted = request("/api/features","PUT",{"disabled":["accounts","notifications","monitor"]})
+        assert persisted["configured"]["registration"] is True
+        assert persisted["effective"]["registration"] is False
+        request("/api/notifications",expected=403)
+        request("/api/logout","POST",{})
+        p.terminate()
+        p.wait(timeout=20)
+        p = subprocess.Popen(command, env=env, stdout=log, stderr=log)
+        for _ in range(300):
+            try:
+                status = request("/api/status")
+                break
+            except OSError:
+                if p.poll() is not None:
+                    raise RuntimeError("service exited on restart")
+                time.sleep(.2)
+        else:
+            raise RuntimeError("service failed to restart")
+        assert status["features"] == persisted["effective"]
+        request("/api/login","POST",{"password":"router-test-password"})
+        assert request("/api/features") == persisted
+        request("/api/features","PUT",{"disabled":[]})
+        request("/api/accounts")
+        request("/api/notifications")
         request("/api/logout","POST",{})
     except BaseException:
         log.seek(0)
