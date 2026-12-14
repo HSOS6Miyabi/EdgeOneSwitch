@@ -63,3 +63,5 @@ header{height:auto;min-height:68px}header .row{justify-content:flex-end;flex-wra
   .account-meta{justify-content:flex-start}
   .account-actions button{font-size:12px;padding:7px 8px}
 }
+
+[hidden]{display:none!important}

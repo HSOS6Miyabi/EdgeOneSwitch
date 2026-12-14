@@ -67,8 +67,16 @@ fn simple_row(row:&Value,provider:Provider,zone:&str)->Result<(String,String,Str
 }
 fn matching_row<'a>(cfg:&Config,rows:&'a [Value],typ:&str)->Result<&'a Value>{
     let mut matching=rows.iter().filter(|row|!disabled(row)&&field(row,"Type")==typ&&record_name(row,cfg.provider,&cfg.zone_id).as_deref()==Some(cfg.domain.as_str()));
-    let row=matching.next().ok_or_else(||anyhow!("未找到所选 DNS 记录"))?;
-    ensure!(matching.next().is_none(),"同一域名与类型存在多条启用记录，拒绝修改");
+    let row=if cfg.overwrites_selected_dns(){
+        let mut selected=matching.filter(|row|record_id(row,cfg.provider).as_deref()==Some(cfg.record_id.as_str()));
+        let row=selected.next().ok_or_else(||anyhow!("未找到指定 ID 的 DNS 记录"))?;
+        ensure!(selected.next().is_none(),"DNS 记录 ID 不唯一，拒绝修改");
+        row
+    }else{
+        let row=matching.next().ok_or_else(||anyhow!("未找到所选 DNS 记录"))?;
+        ensure!(matching.next().is_none(),"同一域名与类型存在多条启用记录，拒绝修改");
+        row
+    };
     let (_,id,_,_,_)=simple_row(row,cfg.provider,&cfg.zone_id)?;
     ensure!(id==cfg.record_id,"DNS 记录 ID 与配置不符");
     Ok(row)
@@ -152,14 +160,15 @@ fn next_page(total:Option<u64>,offset:u64,len:usize)->Option<String>{
     let more=total.map_or(len as u64==PAGE,|n|offset+PAGE<n);
     (more&&len>0).then(||(offset+PAGE).to_string())
 }
-fn list_items(rows:&[Value],provider:Provider,zone:&str)->Vec<Value>{
+fn list_items(rows:&[Value],provider:Provider,zone:&str,allow_overwrite:bool)->Vec<Value>{
     let mut counts=std::collections::HashMap::new();
     for row in rows.iter().filter(|r|!disabled(r)&&matches!(field(r,"Type"),"A"|"AAAA"|"CNAME")){
         if let Some(name)=record_name(row,provider,zone){*counts.entry((name,field(row,"Type"))).or_insert(0usize)+=1;}
     }
     rows.iter().filter_map(|row|{
         let (name,id,typ,target,ttl)=simple_row(row,provider,zone).ok()?;
-        (counts.get(&(name.clone(),typ.as_str()))==Some(&1)).then(||item(&name,zone,&id,&typ,&target,ttl))
+        let unique=counts.get(&(name.clone(),typ.as_str()))==Some(&1);
+        (unique||allow_overwrite&&matches!(typ.as_str(),"A"|"AAAA")).then(||item(&name,zone,&id,&typ,&target,ttl))
     }).collect()
 }
 pub(super) async fn discover(client:&Client,i:&DiscoverInput,creds:&Credentials)->Result<Value>{
@@ -190,7 +199,7 @@ pub(super) async fn discover(client:&Client,i:&DiscoverInput,creds:&Credentials)
             let name=keys.into_iter().find_map(|key|domain_name(field(row,key)))?;
             Some(scope_item(&name,&name))
         }).collect()
-    }else{list_items(rows,i.provider,&zone)};
+    }else{list_items(rows,i.provider,&zone,i.allow_overwrite)};
     Ok(result(if scopes{"scopes"}else{"domains"},items,next_page(v.pointer(total_path).and_then(Value::as_u64),offset,rows.len())))
 }
 
@@ -370,7 +379,7 @@ mod tests{
         let mut disabled=row.clone();disabled["Status"]=json!("DISABLE");
         assert!(observed_row(&c,&[row.clone(),disabled],String::new()).is_ok());
         assert!(dnspod_params(&c,"2001:db8::2",&old).is_err());
-        assert_eq!(list_items(&[row],Provider::Dnspod,"example.com")[0]["domain"],"www.example.com");
+        assert_eq!(list_items(&[row],Provider::Dnspod,"example.com",false)[0]["domain"],"www.example.com");
     }
     #[test]
     fn alidns_preserves_ttl_line_and_type(){
@@ -382,6 +391,24 @@ mod tests{
             let mut bad=row.clone();bad[key]=value;assert!(observed_row(&c,&[bad],String::new()).is_err(),"{key}");
         }
         assert!(observed_row(&c,&[row.clone(),row],String::new()).is_err());
+    }
+    #[test]
+    fn explicit_overwrite_selects_only_the_configured_record(){
+        for provider in [Provider::Dnspod,Provider::AlibabaDns]{
+            let mut c=cfg(provider);let a=if provider==Provider::Dnspod{pod()}else{ali()};
+            let mut b=a.clone();
+            b["RecordId"]=if provider==Provider::Dnspod{json!(43)}else{json!("43")};
+            b["Value"]=json!("192.0.2.3");
+            assert!(observed_row(&c,&[a.clone(),b.clone()],String::new()).is_err());
+            assert!(list_items(&[a.clone(),b.clone()],provider,"example.com",false).is_empty());
+            c.allow_overwrite=true;
+            let obs=observed_row(&c,&[b.clone(),a.clone()],String::new()).unwrap();
+            assert_eq!(obs.target,"192.0.2.1");
+            assert_eq!(record_id(&obs.metadata,provider).as_deref(),Some("42"));
+            assert_eq!(list_items(&[a.clone(),b.clone()],provider,"example.com",true).len(),2);
+            assert!(observed_row(&c,&[b],String::new()).is_err());
+            assert!(observed_row(&c,&[a.clone(),a],String::new()).is_err());
+        }
     }
     const ROUTE53_SIMPLE:&str=r#"<ListResourceRecordSetsResponse xmlns="https://route53.amazonaws.com/doc/2013-04-01/"><ResourceRecordSets><ResourceRecordSet><Name>www.example.com.</Name><Type>A</Type><TTL>120</TTL><ResourceRecords><ResourceRecord><Value>192.0.2.1</Value></ResourceRecord></ResourceRecords></ResourceRecordSet></ResourceRecordSets><IsTruncated>false</IsTruncated></ListResourceRecordSetsResponse>"#;
     #[test]

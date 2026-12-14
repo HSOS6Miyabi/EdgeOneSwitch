@@ -88,7 +88,7 @@ impl Prober {
     }
     pub async fn check_site<'a>(&self,cfg:&'a Config)->Vec<(ProbeTarget<'a>,Sample)>{
         let public_check=async {
-            if cfg.public_url.is_empty(){return None;}
+            if cfg.public_url.is_empty()||!crate::features::enabled("public_monitor"){return None;}
             let public=Origin{id:"@public".into(),name:"公网网站".into(),target:if cfg.public_target.is_empty(){cfg.domain.clone()}else{cfg.public_target.clone()},health_url:cfg.public_url.clone(),upstream_ports:Default::default(),members:vec![],min_healthy:1,priority:None,connect_mode:if cfg.public_target.is_empty(){ConnectionMode::Independent}else{ConnectionMode::Direct},connect_ip:String::new(),host_header:String::new(),status_min:200,status_max:399,body_contains:String::new(),failure_conditions:vec![Condition{kind:ConditionKind::Unavailable,name:String::new(),value:String::new(),min:0,max:0,milliseconds:0}]};
             let sample=self.check(&public,cfg.timeout).await;
             Some((ProbeTarget{id:"@public",name:"公网网站"},sample))
@@ -254,12 +254,14 @@ fn assess(cfg:&Config,rt:&Runtime,t:i64)->(&'static str,Decision) {
 }
 
 async fn cycle(app:Arc<App>,db:Db,site_id:String,owner:String,kind:CycleKind)->Result<()> {
+    let _features=crate::features::read_guard().await;
     let Ok(_account)=app.account_gate(&owner).await.try_read_owned() else{return Ok(())};
     if !crate::accounts::is_active(&app,&owner).await?{return Ok(())}
     let lock=app.site_lock(&site_id).await;let _guard=lock.lock().await;
     let Some((site,secret))=db.get(&site_id).await? else{return Ok(())};
     let cfg=&site.config;let mut rt=site.runtime;let mut events=Vec::new();let mut samples=Vec::new();
-    let check_health=cfg.enabled&&kind==CycleKind::Health;
+    let check_health=cfg.enabled&&kind==CycleKind::Health&&crate::features::allows(cfg.mode,cfg.origin_mode);
+    if cfg.mode==Mode::Ddns{return crate::ddns::cycle(&app,&db,&site_id,cfg,&mut rt,&secret,check_health).await;}
     if !check_health&&rt.pending.is_none(){return Ok(())}
     let use_cloud=cfg.mode==Mode::Automatic || rt.pending.is_some();
     let creds=if use_cloud && !secret.is_empty(){app.vault.decode_credentials(&site_id,&secret)?}else{Credentials::default()};
@@ -371,6 +373,8 @@ pub async fn run(app:Arc<App>) {
         let t=now();
         let mut sites:Vec<_>=sites.into_iter().filter_map(|s|{
             if !active.contains(&s.owner)||cycles.inflight.values().any(|id|id==&s.id){return None;}
+            let mut s=s;
+            if !crate::features::allows(s.mode,s.origin_mode){s.enabled=false;}
             let last=cycles.launched.get(&s.id).copied().unwrap_or_default();
             let (due,kind)=next_cycle(&s,t,last)?;
             Some((due,kind,s))
@@ -493,7 +497,7 @@ mod tests {
         assert_eq!(events.len(),2);
     }
     fn schedule()->Schedule {
-        Schedule{id:"site".into(),owner:"admin".into(),interval:3600,enabled:true,last_cycle:100,last_cloud_attempt:100,pending:true,updated_at:95}
+        Schedule{id:"site".into(),owner:"admin".into(),mode:Mode::Automatic,origin_mode:OriginMode::Direct,interval:3600,enabled:true,last_cycle:100,last_cloud_attempt:100,pending:true,updated_at:95}
     }
     #[test]
     fn confirmation_schedule_is_independent_of_health_interval(){

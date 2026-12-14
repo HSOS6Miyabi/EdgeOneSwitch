@@ -195,8 +195,8 @@ CloudFront 接入地址示例 d123example.cloudfront.net；EdgeOne 接入地址�
 | AWS Route 53 | Hosted Zone ID、记录类型 | IAM Access Key | ListHostedZones、GetHostedZone、ListResourceRecordSets | ChangeResourceRecordSets |
 
 - 支持单值 A、AAAA、CNAME，所有候选源站必须与所选记录类型一致。主域名本身可通过 `@` 主机记录管理，子域名使用其完整名称。
-- Cloudflare DNS 只管理未开启代理的记录，允许同一名称分别管理一条 A 和一条 AAAA 记录；同名同类型存在多条记录或任一同名地址记录开启代理时拒绝更新。已开启代理的记录使用原有 Cloudflare 供应商。
-- DNSPod 和阿里云 DNS 只管理默认解析线路内的普通记录。若同名同类型存在多条启用记录，程序拒绝更新。DNSPod 已配置权重或服务商健康监控的记录，以及阿里云 DNS 已锁定或启用权重负载均衡的记录不在管理范围内。
+- Cloudflare DNS 只管理未开启代理的记录，允许同一名称分别管理一条 A 和一条 AAAA 记录；默认拒绝同名同类型多条记录；开启实例的 `allow_overwrite` 后，允许按指定记录 ID 更新 A/AAAA 记录，保留其他记录。任一同名地址记录开启代理或存在特殊路由时仍拒绝更新。已开启代理的记录使用原有 Cloudflare 供应商。
+- DNSPod 和阿里云 DNS 只管理默认解析线路内的普通记录。若同名同类型存在多条启用记录，默认拒绝更新；开启 `allow_overwrite` 后，仅修改指定记录 ID 对应的普通 A/AAAA 记录。DNSPod 已配置权重或服务商健康监控的记录，以及阿里云 DNS 已锁定或启用权重负载均衡的记录不在管理范围内。
 - Route 53 仅支持 AWS 国际站的公网 Hosted Zone、简单路由和单值记录集，不支持 Alias、原生健康检查或其他路由策略。更新采用同一事务内删除原记录集、创建新记录集的方式，保留名称、类型和 TTL。
 - DNSPod 使用 TC3-HMAC-SHA256（API 2021-03-23），仅修改 `value` 字段。阿里云 DNS 使用 ACS3-HMAC-SHA256（API 2015-01-09），提交原主机记录、线路和 TTL。Cloudflare 仅提交 `content`。Route 53 使用 AWS Signature Version 4（`us-east-1/route53`）。
 - 使用专用、限定资源范围的访问凭据。资源发现所需的列表权限可按实际使用情况授予；执行自动切换需要目标记录的查询与修改权限。

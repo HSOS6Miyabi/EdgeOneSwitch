@@ -73,6 +73,7 @@ fn cloudflare_list(config:&Config,value:&Value,trace:String)->Result<Observed>{
                     ensure!(typ!="CNAME"&&selected!=Some("CNAME"),"同名 DNS 记录与所选 CNAME 或地址记录冲突");
                     continue;
                 }
+                if config.overwrites_selected_dns()&&!record["id"].as_str().is_some_and(|id|id.eq_ignore_ascii_case(&config.record_id)){continue;}
                 ensure!(matching.is_none(),"Cloudflare 同名同类型 DNS 记录不唯一，拒绝修改");
                 matching=Some(record);
             }
@@ -415,6 +416,27 @@ mod tests{
         assert_eq!(cloudflare_list(&c,&rows,String::new()).unwrap().target,"2001:db8::1");
         let conflict=json!({"success":true,"result":[a,aaaa,{"name":c.domain,"type":"CNAME","content":"other.example.net"}]});
         assert!(cloudflare_list(&c,&conflict,String::new()).is_err());
+    }
+    #[test]
+    fn cloudflare_ddns_overwrites_only_selected_record(){
+        let mut c=crate::tests::config();c.provider=Provider::CloudflareDns;c.mode=crate::model::Mode::Ddns;
+        c.zone_id="a".repeat(32);c.record_id="b".repeat(32);c.ddns=Some(crate::ddns::Settings::default());c.origins.clear();
+        let a=json!({"id":"b".repeat(32),"name":c.domain,"type":"A","content":"8.8.8.8","proxied":false,"ttl":120});
+        let other=json!({"id":"d".repeat(32),"name":c.domain,"type":"A","content":"1.1.1.1","proxied":false,"ttl":300});
+        let aaaa=json!({"id":"c".repeat(32),"name":c.domain,"type":"AAAA","content":"2606:4700::1111","proxied":false,"ttl":120});
+        let both=json!({"success":true,"result":[a.clone(),other.clone(),aaaa.clone()]});
+        assert!(cloudflare_list(&c,&both,String::new()).is_err());
+        c.allow_overwrite=true;
+        let observed=cloudflare_list(&c,&both,String::new()).unwrap();
+        assert_eq!(observed.target,"8.8.8.8");assert_eq!(observed.metadata["id"],c.record_id);
+        assert_eq!(cloudflare_payload(&c,"8.8.4.4",&observed),json!({"content":"8.8.4.4"}));
+        let mut proxied=both.clone();proxied["result"][1]["proxied"]=json!(true);
+        assert!(cloudflare_list(&c,&proxied,String::new()).is_err());
+        let dup=json!({"success":true,"result":[a.clone(),a,other,aaaa.clone()]});
+        assert!(cloudflare_list(&c,&dup,String::new()).is_err());
+        let key4=c.resource_key();c.record_id="c".repeat(32);c.ddns.as_mut().unwrap().family=crate::ddns::Family::Ipv6;
+        assert_ne!(key4,c.resource_key());
+        assert_eq!(cloudflare_list(&c,&both,String::new()).unwrap().target,"2606:4700::1111");
     }
     #[test]
     fn cloudflare_single_proxied_record(){

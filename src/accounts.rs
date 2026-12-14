@@ -25,10 +25,12 @@ async fn session_user(a:&App,h:&HeaderMap)->Result<String,ApiError>{
 }
 pub async fn is_active(a:&App,user:&str)->Result<bool,sqlx::Error>{
     if user==ADMIN{return Ok(true)}
+    if !crate::features::enabled("accounts"){return Ok(false)}
     let enabled:Option<i64>=sqlx::query_scalar("SELECT enabled FROM accounts WHERE username=?").bind(user).fetch_optional(&a.bootstrap).await?;
     Ok(enabled==Some(1))
 }
 pub async fn active_users(a:&App)->Result<HashSet<String>,sqlx::Error>{
+    if !crate::features::enabled("accounts"){return Ok(HashSet::from([ADMIN.to_owned()]));}
     let mut names:HashSet<String>=sqlx::query_scalar::<_,String>("SELECT username FROM accounts WHERE enabled=1").fetch_all(&a.bootstrap).await?.into_iter().collect();
     names.insert(ADMIN.into());
     Ok(names)
@@ -82,6 +84,7 @@ pub async fn cookie(a:&App,user:&str)->Response{
     response
 }
 pub async fn registration_enabled(a:&App)->Result<bool,ApiError>{
+    if !crate::features::enabled("accounts")||!crate::features::enabled("registration"){return Ok(false)}
     let enabled:i64=sqlx::query_scalar("SELECT registration_enabled FROM account_settings WHERE id=1").fetch_one(&a.bootstrap).await?;
     Ok(enabled!=0)
 }
@@ -89,6 +92,7 @@ pub async fn registration_enabled(a:&App)->Result<bool,ApiError>{
 pub struct Login{#[serde(default="default_username")]username:String,password:String}
 async fn stored_hash(a:&App,user:&str)->Result<Option<String>,ApiError>{
     if user==ADMIN{Ok(sqlx::query_scalar("SELECT password_hash FROM installation WHERE id=1").fetch_optional(&a.bootstrap).await?)}else{
+        if !crate::features::enabled("accounts"){return Ok(None)}
         Ok(sqlx::query_scalar("SELECT password_hash FROM accounts WHERE username=? AND enabled=1").bind(user).fetch_optional(&a.bootstrap).await?)
     }
 }

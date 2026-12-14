@@ -55,6 +55,8 @@ struct ScheduleCache {
 pub struct Schedule {
     pub id: String,
     pub owner: String,
+    pub mode: Mode,
+    pub origin_mode: OriginMode,
     pub enabled: bool,
     pub interval: u64,
     pub last_cycle: i64,
@@ -108,7 +110,7 @@ async fn migrate(pool:&AnyPool,kind:&str)->Result<()> {
             if cfg.provider!=crate::model::Provider::CloudflareDns{continue;}
             let owner:String=row.try_get("username")?;
             let key=cfg.resource_key();
-            let key=if owner=="admin"||cfg.mode==Mode::Automatic{key}else{format!("user:{owner}:{key}")};
+            let key=if owner=="admin"||matches!(cfg.mode,Mode::Automatic|Mode::Ddns){key}else{format!("user:{owner}:{key}")};
             sqlx::query("UPDATE op_sites SET resource_key=$1 WHERE id=$2").bind(key).bind(row.try_get::<String,_>("id")?).execute(&mut *tx).await?;
         }
     }
@@ -188,7 +190,7 @@ impl Db {
             return Ok(current.sites.values().cloned().collect());
         }
         #[derive(serde::Deserialize)]
-        struct Timing { enabled:bool, interval:u64 }
+        struct Timing { enabled:bool, interval:u64, mode:Mode, #[serde(default)] origin_mode:OriginMode }
         #[derive(Default,serde::Deserialize)]
         #[serde(default)]
         struct Progress { last_cycle:i64, last_cloud_attempt:i64, pending:Option<serde::de::IgnoredAny> }
@@ -200,7 +202,7 @@ impl Db {
             let cfg:Timing=serde_json::from_str(r.try_get("config")?)?;
             let rt:Progress=serde_json::from_str(r.try_get("runtime")?)?;
             sites.insert(id.clone(),Schedule {
-                id, owner:r.try_get("username")?, updated_at:r.try_get("updated_at")?, enabled:cfg.enabled, interval:cfg.interval,
+                id, owner:r.try_get("username")?, updated_at:r.try_get("updated_at")?, enabled:cfg.enabled, interval:cfg.interval,mode:cfg.mode,origin_mode:cfg.origin_mode,
                 last_cycle:rt.last_cycle, last_cloud_attempt:rt.last_cloud_attempt, pending:rt.pending.is_some(),
             });
         }
@@ -259,7 +261,7 @@ impl Db {
     }
     fn resource_key(site:&Site,username:&str)->String {
         let key=site.config.resource_key();
-        if username=="admin" || site.config.mode==Mode::Automatic {key} else {format!("user:{username}:{key}")}
+        if username=="admin" || matches!(site.config.mode,Mode::Automatic|Mode::Ddns) {key} else {format!("user:{username}:{key}")}
     }
     #[cfg(test)]
     pub async fn create(&self,site:&Site,secret:&str)->Result<()> {

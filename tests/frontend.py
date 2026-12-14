@@ -9,13 +9,19 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
 def main():
     server=http.server.ThreadingHTTPServer(('127.0.0.1',0),Handler);threading.Thread(target=server.serve_forever,daemon=True).start()
-    base=f'http://127.0.0.1:{server.server_port}';sites=[];events=[];state={'init':False,'auth':False,'environment_database':os.getenv('TEST_ENV_DB')};saved=[];errors=[];smtp={'enabled':False,'host':'','port':587,'security':'starttls','username':'','sender':'','recipients':[],'event_types':['origin_down','public_down'],'window_seconds':60};smtp_test=[];smtp_saved=[]
+    base=f'http://127.0.0.1:{server.server_port}';sites=[];events=[];state={'init':False,'auth':False,'environment_database':os.getenv('TEST_ENV_DB')};saved=[];errors=[];smtp={'enabled':False,'host':'','port':587,'security':'starttls','username':'','sender':'','recipients':[],'event_types':['origin_down','public_down'],'window_seconds':60};smtp_test=[];smtp_saved=[];feature_names='monitor simulation automatic ddns public_monitor origin_groups manual_checks cloud_verify discovery reports notifications accounts registration'.split();environment={k:True for k in feature_names};configured=environment.copy();environment['registration']=False
+    def features():
+        effective={k:environment[k] and configured[k] for k in feature_names};effective['registration'] &= effective['accounts'];return {'environment':environment,'configured':configured,'effective':effective}
     def handler(route):
         req=route.request;path=req.url.split('/api',1)[1];method=req.method
         if path=='/status':res={'initialized':state['init'],'authenticated':state['auth'],'version':'0.5.1','environment_database':state['environment_database']}
         elif path=='/setup':state.update(init=True,auth=True);saved.append(req.post_data_json);res={'ok':True}
         elif path=='/login':state['auth']=True;res={'ok':True}
         elif path=='/logout':state['auth']=False;res={'ok':True}
+        elif path=='/features':
+            if method=='PUT':
+                for k in configured:configured[k]=k not in req.post_data_json['disabled']
+            res=features()
         elif path=='/notifications' and method=='GET':res={'config':smtp,'has_password':False,'last_sent':0,'last_error':'','retry_at':0,'pending':0,'event_types':[{'id':'origin_down','label':'源站故障'},{'id':'public_down','label':'公网不可用'},{'id':'origin_up','label':'源站恢复'},{'id':'switch_confirmed','label':'云端切换确认'}]}
         elif path=='/notifications' and method=='PUT':smtp_saved.append(req.post_data_json.copy());smtp.update({k:v for k,v in req.post_data_json.items() if k in smtp});res={'ok':True}
         elif path=='/notifications/test':smtp_test.append(True);res={'ok':True}
@@ -31,11 +37,11 @@ def main():
                     res={'kind':'domains','items':[{'domain':'dns.example.com','zone_id':zone,'record_id':ids[provider],'origin_type':'A','origin':'192.0.2.10','ttl':120,'status':'DNS only'}],'groups':[],'next':None,'group_next':None}
             elif not reqdata.get('scope'):res={'kind':'scopes','items':[{'id':'zone-demo','name':'Example zone'}],'groups':[],'next':None,'group_next':None}
             else:res={'kind':'domains','items':[{'domain':'group.example.com','zone_id':'zone-demo','record_id':'','cname':'cdn.example.net','status':'online','origin_type':'ORIGIN_GROUP','origin':'origin-primary'}],'groups':[{'id':'origin-primary','name':'Primary cluster','members':[{'target':'192.0.2.10','weight':100},{'target':'192.0.2.11','weight':0}],'host_header':''},{'id':'origin-backup','name':'Backup cluster','members':[{'target':'192.0.2.20','weight':50},{'target':'192.0.2.21','weight':50}],'host_header':''}],'next':None,'group_next':None}
-        elif path=='/overview':res={'sites':sites,'metrics':[],'events':events,'database':'postgresql','environment_database':bool(state['environment_database']),'retention_days':30}
+        elif path=='/overview':res={'sites':sites,'metrics':[],'events':events,'database':'postgresql','environment_database':bool(state['environment_database']),'retention_days':30,'features':features()['effective']}
         elif path=='/sites' and method=='POST':
-            cfg=req.post_data_json;saved.append(cfg);now=int(time.time());p=cfg['origins'][0]['id'];health={};assert len({o['id'] for o in cfg['origins']})==len(cfg['origins'])
+            cfg=req.post_data_json;saved.append(cfg);now=int(time.time());p=cfg['origins'][0]['id'] if cfg['origins'] else None;health={};assert len({o['id'] for o in cfg['origins']})==len(cfg['origins'])
             for i,o in enumerate(cfg['origins']):health[o['id']]={'status':'suppressed' if i==0 else 'healthy','successes':0 if i==0 else 3,'failures':0,'last':{'ok':i!=0,'eligible':False,'conditions':[True,False] if i==0 else [False],'latency':54,'detail':'HTTP 503；切换条件未全部满足' if i==0 else 'HTTP 200','ts':now}}
-            site_id=f'test-{len(sites)+1}';sites.append({'id':site_id,'config':cfg,'runtime':{'active':p,'status':'primary','health':health,'last_cycle':now,'public':{'ok':False,'eligible':True,'latency':51,'detail':'HTTP 503'}},'has_credentials':False});res={'id':site_id}
+            site_id=f'test-{len(sites)+1}';sites.append({'id':site_id,'config':cfg,'runtime':{'active':p,'status':'ddns_synced' if cfg['mode']=='ddns' else 'primary','observed_target':'2606:4700::1111' if cfg['mode']=='ddns' else '', 'health':health,'last_cycle':now,'public':None if cfg['mode']=='ddns' else {'ok':False,'eligible':True,'latency':51,'detail':'HTTP 503'}},'has_credentials':False});res={'id':site_id}
         elif path.endswith('/enable') and method=='PUT':
             site=next(s for s in sites if s['id']==path.split('/')[2]);site['config']['enabled']=req.post_data_json['enabled'];res={'enabled':site['config']['enabled']}
         elif path.startswith('/sites/') and method=='PUT' and path.count('/')==2:
@@ -290,6 +296,53 @@ def main():
         expect(form.locator('[name=upstream_http_port]')).to_have_count(0)
         expect(form.locator('[name=dns_record_type]')).to_be_visible()
         page.locator('#modal').get_by_role('button',name='关闭',exact=True).click()
+        page.get_by_role('button',name='＋ 添加站点').click();form=page.locator('#editor')
+        form.locator('[name=mode]').select_option('ddns')
+        form.locator('[name=provider]').select_option('route53')
+        form.locator('input[name=name]').fill('Home IPv6')
+        form.locator('[name=domain]').fill('home.example.com')
+        form.locator('[name=zone_id]').fill('Z123ABC')
+        form.locator('[name=ddns_family]').select_option('ipv6')
+        form.locator('[name=ddns_source]').select_option('interface')
+        form.locator('[name=ddns_interface]').fill('pppoe-wan')
+        form.locator('[name=ddns_pattern]').fill('^2[0-9a-f:]+$')
+        form.locator('[name=access_id]').fill('fixture-access')
+        form.locator('[name=secret_key]').fill('fixture-secret')
+        capture_modal(page,'editor-ddns-ipv6.png')
+        page.once('dialog',lambda dialog:dialog.accept())
+        form.get_by_role('button',name='保存配置').click()
+        expect(page.get_by_role('heading',name='Home IPv6',exact=True)).to_be_visible()
+        assert saved[-1]['mode']=='ddns' and saved[-1]['record_id']=='AAAA' and saved[-1]['origins']==[]
+        assert saved[-1]['ddns']['family']=='ipv6' and saved[-1]['ddns']['interface']=='pppoe-wan'
+        assert saved[-1]['ddns']['pattern']=='^2[0-9a-f:]+$'
+        expect(page.locator('.site').filter(has_text='Home IPv6')).to_contain_text('2606:4700::1111')
+        page.get_by_role('button',name='＋ 添加站点').click();form=page.locator('#editor')
+        form.locator('[name=mode]').select_option('ddns')
+        form.locator('[name=provider]').select_option('cloudflare_dns')
+        expect(form.locator('[name=allow_overwrite]')).not_to_be_checked()
+        form.locator('[name=allow_overwrite]').check()
+        form.locator('[name=provider]').select_option('route53')
+        expect(form.locator('[name=allow_overwrite]')).to_have_count(0)
+        form.locator('[name=provider]').select_option('cloudflare_dns')
+        expect(form.locator('[name=allow_overwrite]')).not_to_be_checked()
+        page.locator('#modal').get_by_role('button',name='关闭',exact=True).click()
+        page.get_by_role('button',name='设置',exact=True).click()
+        panel=page.locator('#feature-form')
+        expect(panel).to_be_visible()
+        expect(panel.locator('label').filter(has_text='公开注册')).to_contain_text('环境变量：禁用')
+        panel.locator('input[value=ddns]').uncheck()
+        panel.get_by_role('button',name='保存功能设置').click()
+        expect(page.locator('#modal')).not_to_be_visible()
+        expect(page.locator('.site').filter(has_text='Home IPv6')).to_contain_text('功能已禁用')
+        assert configured['ddns'] is False and features()['effective']['registration'] is False
+        page.get_by_role('button',name='设置',exact=True).click()
+        panel=page.locator('#feature-form')
+        expect(panel.locator('input[value=ddns]')).not_to_be_checked()
+        panel.locator('input[value=ddns]').check()
+        panel.get_by_role('button',name='保存功能设置').click()
+        expect(page.locator('#modal')).not_to_be_visible()
+        expect(page.locator('.site').filter(has_text='Home IPv6')).not_to_contain_text('功能已禁用')
+
         page.get_by_role('button',name='退出',exact=True).click();expect(page.get_by_role('heading',name='用户登录')).to_be_visible();assert not page.locator('#toast').evaluate("el=>el.classList.contains('visible')");assert page.evaluate("document.body.getBoundingClientRect().height>=innerHeight");capture_page(page,'login-desktop.png');page.set_viewport_size({'width':390,'height':844});capture_page(page,'login-mobile.png');assert not errors,errors;browser.close()
     server.shutdown();print('Chromium UI: initialization, eight CDN and four DNS providers, cloud resource discovery, native group editing, SMTP settings, two website groups, clone, filter, AND conditions, pause/resume, independent check, CSV export, charts and mobile layout passed')
 if __name__=='__main__':main()

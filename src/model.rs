@@ -18,9 +18,9 @@ impl Provider {
 fn cloud_identifier(s:&str,max:usize)->bool {
     !s.is_empty() && s.len()<=max && s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')
 }
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum Mode { Monitor, Simulation, Automatic }
+pub enum Mode { #[default] Monitor, Simulation, Automatic, Ddns }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -103,6 +103,8 @@ pub struct Config {
     pub domain: String,
     pub provider: Provider,
     pub mode: Mode,
+    #[serde(default, skip_serializing_if="Option::is_none")] pub ddns: Option<crate::ddns::Settings>,
+    #[serde(default)] pub allow_overwrite: bool,
     #[serde(default)] pub origin_mode: OriginMode,
     #[serde(default)] pub origin_group_id: String,
     pub enabled: bool,
@@ -251,7 +253,16 @@ impl Config {
         self.zone_id = self.zone_id.trim().to_owned();
         self.record_id = self.record_id.trim().to_owned();
         self.dns_record_type=self.dns_record_type.trim().to_ascii_uppercase();
-        if !self.provider.dns_only(){self.dns_record_type.clear();}
+        if !self.provider.dns_only(){self.dns_record_type.clear();self.allow_overwrite=false;}
+        if self.mode==Mode::Ddns{
+            ensure!(self.provider.dns_only(),"DDNS 仅支持普通 DNS 供应商");
+            let ddns=self.ddns.as_mut().ok_or_else(||anyhow::anyhow!("请配置 DDNS 地址来源"))?;
+            ddns.validate()?;
+            let typ=ddns.family.record_type();
+            ensure!(self.dns_record_type.is_empty()||self.dns_record_type==typ,"DDNS 地址类型与 DNS 记录类型不一致");
+            self.dns_record_type=typ.into();
+            self.origin_mode=OriginMode::Direct;self.origins.clear();self.public_url.clear();self.public_target.clear();
+        }else{self.ddns=None;}
         self.origin_group_id=self.origin_group_id.trim().to_owned();
         ensure!(!self.origin_mode.native()||self.provider==Provider::Edgeone,"此供应商尚不支持原生源站组模式");
         if self.origin_mode==OriginMode::GroupMembers {ensure!(valid_group_id(&self.origin_group_id),"请选择有效的源站组");}else{self.origin_group_id.clear();}
@@ -265,7 +276,7 @@ impl Config {
         ensure!(self.recovery_seconds <= 86400 && self.dwell_seconds <= 86400, "恢复确认和回切等待不得超过 86400 秒");
         ensure!((10..=3600).contains(&self.retry_seconds), "API 重试间隔应为 10–3600 秒");
         ensure!((15..=3600).contains(&self.confirm_seconds), "配置确认等待应为 15–3600 秒");
-        ensure!((2..=16).contains(&self.origins.len()), "请配置 2–16 个源站，顺序代表优先级");
+        if self.mode!=Mode::Ddns{ensure!((2..=16).contains(&self.origins.len()), "请配置 2–16 个源站，顺序代表优先级");}
         ensure!(self.origin_host.is_empty() || valid_target(&self.origin_host), "回源 Host 必须为域名或 IP");
         match self.provider {
             Provider::Edgeone => ensure!(self.zone_id.starts_with("zone-") && self.zone_id.len() <= 100 && self.zone_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'), "请输入 EO ZoneId"),
@@ -315,8 +326,12 @@ impl Config {
                 self.record_id=id.to_string();
             }
         }
-        if self.mode == Mode::Automatic || !credentials.secret_key.is_empty() || !credentials.access_id.is_empty() {
+        if matches!(self.mode,Mode::Automatic|Mode::Ddns) || !credentials.secret_key.is_empty() || !credentials.access_id.is_empty() {
             credentials.validate_for(self.provider)?;
+        }
+        if self.mode==Mode::Ddns{
+            self.validate_overwrite()?;
+            return Ok(());
         }
         if !self.public_url.is_empty() { valid_url(&self.public_url)?; }
         if !self.public_target.is_empty() {
@@ -385,12 +400,21 @@ impl Config {
                 ensure!(self.managed_origins().all(|o|o.target.parse::<IpAddr>().is_ok_and(|ip|ip.is_ipv4()==ipv4)),"同一代理 DNS 记录的源站不能混用 IPv4 和 IPv6 地址");
             }
         }
+        self.validate_overwrite()?;
         self.validate_upstream_ports()?;
         Ok(())
+    }
+    fn validate_overwrite(&self)->Result<()>{
+        ensure!(!self.allow_overwrite||self.overwrites_selected_dns(),"仅 Cloudflare DNS、DNSPod 和阿里云 DNS 的 A/AAAA 记录支持按记录 ID 覆写");
+        Ok(())
+    }
+    pub fn overwrites_selected_dns(&self)->bool{
+        self.allow_overwrite&&matches!(self.provider,Provider::CloudflareDns|Provider::Dnspod|Provider::AlibabaDns)&&matches!(self.dns_type(),Some("A"|"AAAA"))
     }
     // Old configurations omitted the DNS record type; derive it from their existing candidates.
     pub fn dns_type(&self)->Option<&str>{
         if !self.provider.dns_only(){return None}
+        if self.mode==Mode::Ddns{return self.ddns.as_ref().map(|d|d.family.record_type())}
         if !self.dns_record_type.is_empty(){return Some(self.dns_record_type.as_str())}
         if self.provider==Provider::Route53&&!self.record_id.is_empty(){return Some(self.record_id.as_str())}
         self.managed_origins().next().and_then(|o|dns_target_type(&o.target))

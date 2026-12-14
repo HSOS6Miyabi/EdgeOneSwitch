@@ -2,7 +2,7 @@ use super::*;
 use reqwest::header::{HeaderMap,HeaderValue};
 use std::sync::atomic::{AtomicUsize,Ordering};
 fn condition(kind:ConditionKind)->Condition{Condition{kind,name:"x-maintenance".into(),value:"true".into(),min:500,max:599,milliseconds:1000}}
-pub(crate) fn config()->Config {Config {name:"test".into(),website:String::new(),domain:"www.example.com".into(),provider:Provider::Edgeone,mode:Mode::Simulation,origin_mode:OriginMode::Direct,origin_group_id:String::new(),enabled:true,zone_id:"zone-test".into(),record_id:String::new(),dns_record_type:String::new(),region:"cn-hangzhou".into(),origin_host:String::new(),public_url:String::new(),public_target:String::new(),interval:5,timeout:2,failure_count:2,recovery_count:2,recovery_seconds:10,dwell_seconds:10,retry_seconds:10,confirm_seconds:30,origins:(0..3).map(|i|Origin{id:id(),name:format!("P{}",i+1),target:format!("192.0.2.{}",i+1),upstream_ports:UpstreamPorts::default(),health_url:"http://127.0.0.1:1/health".into(),members:vec![],min_healthy:1,priority:None,connect_mode:ConnectionMode::Direct,connect_ip:String::new(),host_header:String::new(),status_min:200,status_max:299,body_contains:String::new(),failure_conditions:vec![condition(ConditionKind::HttpStatusOrTransport),condition(ConditionKind::HeaderNotEqualsOrNoResponse)]}).collect()}}
+pub(crate) fn config()->Config {Config {name:"test".into(),website:String::new(),domain:"www.example.com".into(),provider:Provider::Edgeone,mode:Mode::Simulation,ddns:None,allow_overwrite:false,origin_mode:OriginMode::Direct,origin_group_id:String::new(),enabled:true,zone_id:"zone-test".into(),record_id:String::new(),dns_record_type:String::new(),region:"cn-hangzhou".into(),origin_host:String::new(),public_url:String::new(),public_target:String::new(),interval:5,timeout:2,failure_count:2,recovery_count:2,recovery_seconds:10,dwell_seconds:10,retry_seconds:10,confirm_seconds:30,origins:(0..3).map(|i|Origin{id:id(),name:format!("P{}",i+1),target:format!("192.0.2.{}",i+1),upstream_ports:UpstreamPorts::default(),health_url:"http://127.0.0.1:1/health".into(),members:vec![],min_healthy:1,priority:None,connect_mode:ConnectionMode::Direct,connect_ip:String::new(),host_header:String::new(),status_min:200,status_max:299,body_contains:String::new(),failure_conditions:vec![condition(ConditionKind::HttpStatusOrTransport),condition(ConditionKind::HeaderNotEqualsOrNoResponse)]}).collect()}}
 fn sample(ts:i64,ok:bool,eligible:bool)->Sample{Sample{ts,ok,eligible,latency:12,status_code:if ok{200}else{503},detail:String::new(),conditions:vec![]}}
 fn update(rt:&mut Runtime,cfg:&Config,i:usize,ts:i64,ok:bool,eligible:bool){rt.health.entry(cfg.origins[i].id.clone()).or_default().observe(sample(ts,ok,eligible),cfg);}
 #[test]fn all_conditions_are_required(){let c=config();let o=&c.origins[0];let mut h=HeaderMap::new();h.insert("x-maintenance",HeaderValue::from_static("true"));let result=engine::evaluate(o,503,Some(&h),b"",false,false,false,20,"503".into());assert!(!result.ok&&!result.eligible);assert_eq!(result.conditions,vec![true,false]);let result=engine::evaluate(o,503,Some(&HeaderMap::new()),b"",false,false,false,20,"503".into());assert!(!result.ok&&result.eligible);let result=engine::evaluate(o,0,None,b"",false,false,true,20,"timeout".into());assert!(result.eligible);let result=engine::evaluate(o,200,Some(&HeaderMap::new()),b"",false,false,false,20,"200".into());assert!(result.ok&&!result.eligible);}
@@ -465,4 +465,29 @@ fn explicit_record_type_and_provider_specific_ports(){
     for(i,o)in c.origins.iter_mut().enumerate(){o.target=format!("origin{i}.example.net");}
     assert!(c.validate(&ak).is_ok());c.origins[1].upstream_ports.http_port=Some(81);
     assert!(c.validate(&ak).is_err());
+}
+
+#[tokio::test]
+async fn cloudflare_record_identity_migration_preserves_existing_site(){
+    sqlx::any::install_default_drivers();
+    let dir=std::env::temp_dir().join(format!("originpilot-migration-{}",id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let url=format!("sqlite://{}/db.sqlite?mode=rwc",dir.display());
+    let db=Db::connect("sqlite",&url).await.unwrap();
+    let mut c=config();c.provider=Provider::CloudflareDns;c.zone_id="a".repeat(32);c.record_id="b".repeat(32);
+    let site=Site{id:id(),config:c.clone(),runtime:Runtime::default(),has_credentials:false};
+    db.create(&site,"").await.unwrap();
+    sqlx::query("UPDATE op_sites SET resource_key=$1 WHERE id=$2").bind(format!("cloudflare:{}:{}",c.zone_id,c.domain)).bind(&site.id).execute(&db.pool).await.unwrap();
+    sqlx::query("UPDATE op_schema_version SET version=6 WHERE id=1").execute(&db.pool).await.unwrap();
+    db.pool.close().await;
+    let db=Db::connect("sqlite",&url).await.unwrap();
+    let key:String=sqlx::query_scalar("SELECT resource_key FROM op_sites WHERE id=$1").bind(&site.id).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(key,c.resource_key());
+    c.mode=Mode::Ddns;c.ddns=Some(crate::ddns::Settings{family:crate::ddns::Family::Ipv6,..Default::default()});c.origins.clear();c.record_id="c".repeat(32);
+    let ipv6=Site{id:id(),config:c,runtime:Runtime::default(),has_credentials:false};
+    db.create(&ipv6,"").await.unwrap();
+    assert!(db.get(&site.id).await.unwrap().is_some());
+    assert!(db.get(&ipv6.id).await.unwrap().is_some());
+    db.pool.close().await;
+    std::fs::remove_dir_all(dir).unwrap();
 }

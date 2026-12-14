@@ -57,6 +57,7 @@ jobs:
           python3 tests/integration.py target/release/originpilot
           python3 tests/environment.py target/release/originpilot
           python3 tests/notifications.py target/release/originpilot
+          python3 tests/features.py target/release/originpilot
       - name: Prepare executable for publication
         run: |
           mkdir -p dist/linux-${{ matrix.arch }}
@@ -65,6 +66,52 @@ jobs:
         with:
           name: linux-${{ matrix.arch }}
           path: dist/linux-${{ matrix.arch }}/originpilot
+          if-no-files-found: error
+          retention-days: 7
+  router:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-unknown-linux-musl
+            emulator: ""
+          - arch: aarch64
+            target: aarch64-unknown-linux-musl
+            emulator: qemu-aarch64
+          - arch: armv7
+            target: armv7-unknown-linux-musleabihf
+            emulator: qemu-arm
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install cross-compilation and emulation tools
+        run: |
+          rustup update stable
+          cargo install cross --locked --version 0.2.5
+          sudo apt-get update
+          sudo apt-get install -y qemu-user
+      - name: Build static router executable
+        run: |
+          cargo generate-lockfile
+          cross build --release --locked --target ${{ matrix.target }}
+          file target/${{ matrix.target }}/release/originpilot
+          ! readelf -l target/${{ matrix.target }}/release/originpilot | grep -q INTERP
+          ! readelf -d target/${{ matrix.target }}/release/originpilot | grep -q NEEDED
+      - name: Test router service
+        run: |
+          sh -n packaging/openwrt/originpilot.init
+          python3 tests/features.py target/${{ matrix.target }}/release/originpilot ${{ matrix.emulator }}
+      - name: Prepare router distribution
+        run: |
+          mkdir -p dist/router-${{ matrix.arch }}/openwrt
+          cp target/${{ matrix.target }}/release/originpilot dist/router-${{ matrix.arch }}/originpilot
+          cp packaging/openwrt/originpilot.* dist/router-${{ matrix.arch }}/openwrt/
+          cp packaging/openwrt/README.md dist/router-${{ matrix.arch }}/README.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: router-${{ matrix.arch }}
+          path: dist/router-${{ matrix.arch }}/
           if-no-files-found: error
           retention-days: 7
   ui:
@@ -108,7 +155,7 @@ jobs:
           retention-days: 14
   publish:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    needs: [build, ui]
+    needs: [build, ui, router]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -118,6 +165,10 @@ jobs:
         with:
           path: dist
           pattern: linux-*
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: router-*
       - name: Compute release metadata and archives
         id: meta
         shell: bash
@@ -135,6 +186,10 @@ jobs:
           for arch in amd64 arm64; do
             chmod 755 "dist/linux-$arch/originpilot"
             tar -C "dist/linux-$arch" -czf "release/originpilot-linux-$arch.tar.gz" originpilot
+          done
+          for arch in x86_64 aarch64 armv7; do
+            chmod 755 "dist/router-$arch/originpilot" "dist/router-$arch/openwrt/originpilot.init"
+            tar -C "dist/router-$arch" -czf "release/originpilot-router-$arch.tar.gz" originpilot openwrt README.md
           done
           (cd release && sha256sum *.tar.gz > SHA256SUMS)
       - uses: docker/setup-qemu-action@v3
