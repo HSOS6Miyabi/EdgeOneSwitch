@@ -151,7 +151,7 @@ pub fn aggregate_group(members:&[Sample],minimum:usize)->Sample{
 pub fn evaluate(o:&Origin,code:u16,headers:Option<&reqwest::header::HeaderMap>,body:&[u8],body_read:bool,complete:bool,transport_error:bool,latency:i64,detail:String)->Sample {
     use ConditionKind::*;
     let contains=|needle:&str| !needle.is_empty() && body.windows(needle.len()).any(|w| w==needle.as_bytes());
-    let ok=!transport_error && (o.status_min..=o.status_max).contains(&code) && (o.body_contains.is_empty() || contains(&o.body_contains));
+    let ok=!transport_error && (200..=399).contains(&code) && (o.body_contains.is_empty() || contains(&o.body_contains));
     let conditions:Vec<bool>=o.failure_conditions.iter().map(|c| match c.kind {
         Unavailable=>!ok,
         TransportError=>transport_error,
@@ -856,6 +856,104 @@ mod tests {
         assert_eq!(rows[1].0.id,"@public");
         assert!(rows.iter().all(|(_,sample)|sample.ok));
         task.abort();
+    }
+    #[tokio::test]
+    async fn fixed_http_health_status_through_direct_and_public_wire_checks() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let redirected = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let trap = redirected.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let trap = trap.clone();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") && request.len() < 8192 {
+                        match socket.read_u8().await {
+                            Ok(byte) => request.push(byte),
+                            Err(_) => return,
+                        }
+                    }
+                    let Ok(request) = std::str::from_utf8(&request) else { return; };
+                    let Some(path) = request.split_whitespace().nth(1) else { return; };
+                    if path == "/disconnect" { return; }
+                    let code = if path == "/redirect-trap" {
+                        trap.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        500
+                    } else if let Some(code) = path.strip_prefix('/').and_then(|p| p.parse::<u16>().ok()) {
+                        code
+                    } else { return; };
+                    let is_informational = (100..200).contains(&code);
+                    let body = if code == 204 || is_informational { "" } else { "healthy endpoint" };
+                    let length = if code == 204 || is_informational {
+                        String::new()
+                    } else { format!("Content-Length: {}\r\n", body.len()) };
+                    let location = if code == 301 { "Location: /redirect-trap\r\n" } else { "" };
+                    let response = format!("HTTP/1.1 {code} Fixture\r\n{length}{location}Connection: close\r\n\r\n{body}");
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let mut cfg = crate::tests::config();
+        cfg.origins.truncate(1);
+        cfg.origins[0].target = addr.ip().to_string();
+        cfg.origins[0].failure_conditions = vec![Condition{
+            kind:ConditionKind::Unavailable, name:String::new(), value:String::new(),
+            min:0, max:0, milliseconds:0,
+        }];
+        let prober = Prober::new().unwrap();
+        for (path, status, ok) in [
+            ("199",0,false), // An interim response without a final response is a transport failure.
+            ("200",200,true), ("204",204,true), ("301",301,true), ("399",399,true),
+            ("400",400,false), ("404",404,false), ("429",429,false), ("500",500,false),
+            ("disconnect",0,false),
+        ] {
+            let origin = &mut cfg.origins[0];
+            origin.health_url = format!("http://probe.invalid:{}/{path}", addr.port());
+            // Neither a legacy 2xx-only range nor an explicit 4xx/5xx range can override policy.
+            (origin.status_min, origin.status_max) = if status >= 400 { (status as u16, status as u16) } else { (200, 299) };
+            cfg.public_url = format!("http://{addr}/{path}");
+            let samples = prober.check_site(&cfg).await;
+            assert_eq!(samples.len(), 2, "both direct and public probes");
+            assert_eq!(samples[1].0.id, "@public");
+            for (target, sample) in samples {
+                assert_eq!((sample.status_code, sample.ok, sample.eligible), (status, ok, !ok),
+                           "{path} on {}: {}", target.id, sample.detail);
+            }
+        }
+        assert_eq!(redirected.load(std::sync::atomic::Ordering::Relaxed), 0, "301 never followed");
+
+        let origin = &mut cfg.origins[0];
+        let interim = evaluate(origin,199,Some(&reqwest::header::HeaderMap::new()),&[],
+                               false,false,false,0,String::new());
+        assert_eq!((interim.status_code, interim.ok, interim.eligible), (199,false,true));
+        origin.body_contains = "expected text not present".into();
+        origin.health_url = format!("http://probe.invalid:{}/301", addr.port());
+        cfg.public_url = format!("http://{addr}/301");
+        let samples = prober.check_site(&cfg).await;
+        assert_eq!((samples[0].1.status_code,samples[0].1.ok,samples[0].1.eligible), (301,false,true));
+        assert_eq!((samples[1].1.status_code,samples[1].1.ok,samples[1].1.eligible), (301,true,false));
+        cfg.origins[0].body_contains.clear();
+        cfg.origins[0].failure_conditions[0].kind = ConditionKind::HttpStatus;
+        cfg.origins[0].failure_conditions[0].min = 500;
+        cfg.origins[0].failure_conditions[0].max = 599;
+        cfg.origins[0].health_url = format!("http://probe.invalid:{}/404", addr.port());
+        let suppressed = prober.check(&cfg.origins[0],2).await;
+        assert_eq!((suppressed.status_code,suppressed.ok,suppressed.eligible), (404,false,false));
+        cfg.origins[0].health_url = format!("http://probe.invalid:{}/500", addr.port());
+        let mut failed = prober.check(&cfg.origins[0],2).await;
+        assert_eq!((failed.status_code,failed.ok,failed.eligible), (500,false,true));
+        let mut health = Health{status:HealthStatus::Healthy,..Health::default()};
+        failed.ts = 100;
+        health.observe(failed.clone(),&cfg);
+        assert!(!health.failed(&cfg, 100));
+        failed.ts = 101;
+        health.observe(failed,&cfg);
+        assert!(health.failed(&cfg, 101), "requires the same consecutive-failure threshold");
+        server.abort();
     }
     #[tokio::test]
     async fn interrupted_chunked_response_fails_without_a_text_condition(){

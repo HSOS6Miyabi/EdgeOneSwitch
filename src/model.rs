@@ -59,6 +59,7 @@ pub struct Origin {
     #[serde(default)] pub connect_mode: ConnectionMode,
     #[serde(default)] pub connect_ip: String,
     #[serde(default)] pub host_header: String,
+    // Legacy config fields are retained for compatibility; the probe uses fixed HTTP 200–399.
     #[serde(default = "min_status")] pub status_min: u16,
     #[serde(default = "max_status")] pub status_max: u16,
     #[serde(default)] pub body_contains: String,
@@ -94,7 +95,7 @@ impl Condition {
     }
 }
 fn min_status() -> u16 { 200 }
-fn max_status() -> u16 { 299 }
+fn max_status() -> u16 { 399 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
@@ -545,7 +546,6 @@ fn validate_origin(o:&mut Origin,domain:&str,ids:&mut HashSet<String>,targets:&m
             ensure!(o.host_header.is_empty() || valid_target(&o.host_header), "检查 Host 必须为域名或 IP");
             let host=if o.host_header.is_empty(){&url[url::Position::BeforeHost..url::Position::AfterPort]}else{o.host_header.as_str()};
             ensure!(checks.insert((canonical_target(&target),url.to_string(),host.to_ascii_lowercase())), "不同源站不能使用完全相同的检查连接地址、URL 和 Host");
-            ensure!((100..=599).contains(&o.status_min) && (o.status_min..=599).contains(&o.status_max), "HTTP 状态码范围无效");
             ensure!(o.body_contains.len() <= 1024, "响应匹配文本过长");
             ensure!((1..=16).contains(&o.failure_conditions.len()),"每个源站需要 1–16 项切换条件");
             for c in &o.failure_conditions { c.validate()?; }
