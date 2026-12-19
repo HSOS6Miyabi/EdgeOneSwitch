@@ -215,14 +215,29 @@ def run(binary):
                         mail.locator("[name=window_seconds]").fill("30")
                         for cb in mail.locator("[name=event_types]").all():cb.uncheck()
                         mail.locator("[name=event_types][value=public_down]").check()
-                        mail.get_by_role("button",name="保存邮件设置").click()
-                        expect(page.locator("#modal")).not_to_be_visible()
+                        settings_modal=page.locator("#modal")
+                        retention_days=settings_modal.locator("#settings [name=days]")
+                        retention_before=retention_days.input_value()
+                        retention_draft="2" if retention_before=="1" else "1"
+                        retention_days.fill(retention_draft)
+                        with page.expect_response(lambda response:response.url==url+"/api/notifications"
+                                                  and response.request.method=="PUT") as saving_mail:
+                            mail.get_by_role("button",name="保存邮件设置").click()
+                        assert saving_mail.value.ok,saving_mail.value.status
+                        expect(mail.locator("#smtp-save-result")).to_have_text("已保存邮件通知设置")
+                        expect(settings_modal).to_be_visible()
+                        expect(retention_days).to_have_value(retention_draft)
                         cfg=api("/notifications")
+                        assert cfg["config"]["host"]=="127.0.0.1"
+                        assert cfg["config"]["port"]==relay.server_address[1] and cfg["config"]["security"]=="plain"
                         assert cfg["config"]["recipients"]==["ops@example.com"]
                         assert cfg["config"]["event_types"]==["public_down"]
                         assert cfg["config"]["window_seconds"]==30
                         assert "password" not in cfg["config"] and "secret" not in cfg
+                        settings_modal.get_by_role("button",name="关闭",exact=True).click()
+                        expect(settings_modal).not_to_be_visible()
                         page.get_by_role("button",name="设置",exact=True).click()
+                        expect(retention_days).to_have_value(retention_before)
                         expect(mail.locator("[name=recipients]")).to_have_value("ops@example.com")
                         page.locator("#smtp-test").click()
                         expect(page.locator("#smtp-result")).to_have_text("SMTP 已受理测试邮件",timeout=35000)
