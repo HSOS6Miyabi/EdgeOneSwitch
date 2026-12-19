@@ -33,6 +33,9 @@ pub async fn load(db:&sqlx::SqlitePool)->Result<()>{
     sqlx::query("INSERT INTO op_feature_settings(id,disabled) VALUES(1,'[]') ON CONFLICT(id) DO NOTHING").execute(db).await?;
     let value:String=sqlx::query_scalar("SELECT disabled FROM op_feature_settings WHERE id=1").fetch_one(db).await?;
     let disabled=validate(serde_json::from_str::<HashSet<String>>(&value)?)?;
+    if !effective("accounts",ENV_DISABLED.get(),&disabled){
+        sqlx::query("DELETE FROM auth_sessions WHERE username!='admin'").execute(db).await?;
+    }
     *admin_disabled().write().unwrap()=disabled;
     Ok(())
 }
@@ -77,11 +80,13 @@ pub async fn save_settings(State(a):State<Arc<App>>,h:HeaderMap,Json(input):Json
     if reset{db.reset_runtime().await?;}
     let mut disabled:Vec<_>=next.iter().collect();disabled.sort();
     let value=serde_json::to_string(&disabled).map_err(anyhow::Error::from)?;
-    sqlx::query("UPDATE op_feature_settings SET disabled=? WHERE id=1").bind(value).execute(&a.bootstrap).await?;
-    *admin_disabled().write().unwrap()=next;
-    if !enabled("accounts"){
-        a.sessions.lock().await.retain(|_,(user,_)|user=="admin");
+    let mut tx=a.bootstrap.begin().await?;
+    sqlx::query("UPDATE op_feature_settings SET disabled=? WHERE id=1").bind(value).execute(&mut *tx).await?;
+    if !effective("accounts",ENV_DISABLED.get(),&next){
+        sqlx::query("DELETE FROM auth_sessions WHERE username!='admin'").execute(&mut *tx).await?;
     }
+    tx.commit().await?;
+    *admin_disabled().write().unwrap()=next;
     Ok(Json(settings()))
 }
 fn mode_name(mode:Mode)->&'static str{

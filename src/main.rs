@@ -27,7 +27,7 @@ pub struct App {
     db:RwLock<Option<Db>>, bootstrap:SqlitePool, vault:Vault, data:PathBuf,
     env_db:Option<(String,String)>, prepared_db:Mutex<Option<Db>>,
     setup_token:Mutex<String>, setup_lock:Mutex<()>, password:RwLock<String>,
-    sessions:Mutex<HashMap<String,(String,i64)>>, login_attempts:Mutex<HashMap<String,(i64,u32)>>,
+    login_attempts:Mutex<HashMap<String,(i64,u32)>>,
     registration_attempts:Mutex<(i64,u32)>, account_lock:Mutex<()>, password_permits:Arc<Semaphore>, site_creation_lock:Mutex<()>, manual_probe_permits:Semaphore,
     locks:Mutex<HashMap<String,std::sync::Weak<Mutex<()>>>>, account_gates:Mutex<HashMap<String,std::sync::Weak<RwLock<()>>>>, prober:engine::Prober,
     cloud_client:reqwest::Client, cloud_permits:Semaphore,
@@ -62,7 +62,11 @@ fn csrf(h:&HeaderMap)->Result<(),ApiError>{if h.get("x-originpilot-request").and
 fn session_id(h:&HeaderMap)->Option<&str>{h.get("cookie")?.to_str().ok()?.split(';').find_map(|c|c.trim().strip_prefix("op_session="))}
 async fn status(State(a):State<Arc<App>>,h:HeaderMap)->Api {
     let initialized=a.db.read().await.is_some();
-    let user=auth(&a,&h).await.ok();
+    let user=match auth(&a,&h).await {
+        Ok(name)=>Some(name),
+        Err(ApiError(StatusCode::UNAUTHORIZED|StatusCode::FORBIDDEN,_))=>None,
+        Err(error)=>return Err(error),
+    };
     Ok(Json(json!({"initialized":initialized,"authenticated":user.is_some(),"username":user,"version":env!("CARGO_PKG_VERSION"),"environment_database":a.env_db.as_ref().map(|(kind,_)|kind),"registration_enabled":initialized&&accounts::registration_enabled(&a).await?,"features":features::snapshot()})))
 }
 #[derive(Deserialize)]struct Setup{token:String,password:String,#[serde(default)]db_kind:String,#[serde(default)]db_url:String}
@@ -90,9 +94,9 @@ async fn setup(State(a):State<Arc<App>>,h:HeaderMap,Json(i):Json<Setup>)->Result
     let hash=hash_password(i.password).await?;
     let encrypted=a.vault.seal("database",&url)?;sqlx::query("INSERT INTO installation(id,db_kind,db_url,password_hash) VALUES(1,?,?,?)").bind(&kind).bind(encrypted).bind(&hash).execute(&a.bootstrap).await?;
     *a.prepared_db.lock().await=None;
-    *a.password.write().await=hash;*a.db.write().await=Some(db);a.setup_token.lock().await.clear();let _=fs::remove_file(a.data.join("setup-token"));Ok(cookie(&a,"admin").await)
+    *a.password.write().await=hash.clone();*a.db.write().await=Some(db);a.setup_token.lock().await.clear();let _=fs::remove_file(a.data.join("setup-token"));
+    cookie(&a,&h,"admin",&hash,false).await
 }
-async fn logout(State(a):State<Arc<App>>,h:HeaderMap)->Result<Response,ApiError>{csrf(&h)?;if let Some(id)=session_id(&h){a.sessions.lock().await.remove(id);}let mut r=Json(json!({"ok":true})).into_response();r.headers_mut().insert("set-cookie",accounts::session_cookie("",0));Ok(r)}
 async fn overview(State(a):State<Arc<App>>,h:HeaderMap)->Api {
     let (user,_account)=authorize(&a,&h).await?;let d=a.database().await?;
     Ok(Json(json!({"sites":d.list_owned(&user).await?,"metrics":d.metrics_owned(&user).await?,"events":d.events_owned(&user,now()-86400,50).await?,"database":d.kind,"environment_database":a.env_db.is_some(),"retention_days":d.retention().await?,"username":user,"is_admin":user=="admin","features":features::snapshot()})))
@@ -220,8 +224,8 @@ fn private_file(path:&std::path::Path,bytes:&[u8])->Result<()> {use std::io::Wri
             let t=fs::read_to_string(p)?;tracing::info!("首次初始化令牌：{t}");(None,String::new(),t)
         }
     };
-    let app=Arc::new(App{db:RwLock::new(database),bootstrap,vault,data,env_db,prepared_db:Mutex::new(prepared_db),setup_token:Mutex::new(setup_token),setup_lock:Mutex::new(()),password:RwLock::new(password),sessions:Mutex::new(HashMap::new()),login_attempts:Mutex::new(HashMap::new()),registration_attempts:Mutex::new((0,0)),account_lock:Mutex::new(()),password_permits:Arc::new(Semaphore::new(4)),site_creation_lock:Mutex::new(()),manual_probe_permits:Semaphore::new(2),locks:Mutex::new(HashMap::new()),account_gates:Mutex::new(HashMap::new()),prober:engine::Prober::new()?,cloud_client:engine::client_builder().timeout(Duration::from_secs(12)).build()?,cloud_permits:Semaphore::new(4),notification_lock:Mutex::new(())});
-    let router=Router::new().route("/",get(home)).route("/theme.js",get(theme_js)).route("/app.js",get(js)).route("/style.css",get(css)).route("/healthz",get(||async{"ok"})).route("/api/status",get(status)).route("/api/setup",post(setup)).route("/api/login",post(accounts::login)).route("/api/register",post(accounts::register)).route("/api/accounts",get(accounts::list).post(accounts::create)).route("/api/accounts/{username}",put(accounts::set_enabled).delete(accounts::delete_account)).route("/api/accounts/{username}/password",put(accounts::reset_password)).route("/api/registration",put(accounts::set_registration)).route("/api/password",put(accounts::change_password)).route("/api/logout",post(logout)).route("/api/overview",get(overview)).route("/api/sites",post(save_new)).route("/api/sites/{id}",put(save_existing).delete(remove)).route("/api/sites/{id}/verify",post(verify)).route("/api/sites/{id}/enable",put(enable)).route("/api/sites/{id}/probe",post(probe_now)).route("/api/sites/{id}/report",get(report)).route("/api/retention",put(retention)).route("/api/features",get(features::get_settings).put(features::save_settings)).route("/api/discover",post(discover)).route("/api/notifications",get(notifications::get_settings).put(notifications::save_settings)).route("/api/notifications/test",post(notifications::test_mail)).layer(DefaultBodyLimit::max(128*1024)).layer(axum::middleware::from_fn(features::middleware)).layer(axum::middleware::from_fn(headers)).with_state(app.clone());
+    let app=Arc::new(App{db:RwLock::new(database),bootstrap,vault,data,env_db,prepared_db:Mutex::new(prepared_db),setup_token:Mutex::new(setup_token),setup_lock:Mutex::new(()),password:RwLock::new(password),login_attempts:Mutex::new(HashMap::new()),registration_attempts:Mutex::new((0,0)),account_lock:Mutex::new(()),password_permits:Arc::new(Semaphore::new(4)),site_creation_lock:Mutex::new(()),manual_probe_permits:Semaphore::new(2),locks:Mutex::new(HashMap::new()),account_gates:Mutex::new(HashMap::new()),prober:engine::Prober::new()?,cloud_client:engine::client_builder().timeout(Duration::from_secs(12)).build()?,cloud_permits:Semaphore::new(4),notification_lock:Mutex::new(())});
+    let router=Router::new().route("/",get(home)).route("/theme.js",get(theme_js)).route("/app.js",get(js)).route("/style.css",get(css)).route("/healthz",get(||async{"ok"})).route("/api/status",get(status)).route("/api/setup",post(setup)).route("/api/login",post(accounts::login)).route("/api/register",post(accounts::register)).route("/api/accounts",get(accounts::list).post(accounts::create)).route("/api/accounts/{username}",put(accounts::set_enabled).delete(accounts::delete_account)).route("/api/accounts/{username}/password",put(accounts::reset_password)).route("/api/registration",put(accounts::set_registration)).route("/api/password",put(accounts::change_password)).route("/api/logout",post(accounts::logout)).route("/api/overview",get(overview)).route("/api/sites",post(save_new)).route("/api/sites/{id}",put(save_existing).delete(remove)).route("/api/sites/{id}/verify",post(verify)).route("/api/sites/{id}/enable",put(enable)).route("/api/sites/{id}/probe",post(probe_now)).route("/api/sites/{id}/report",get(report)).route("/api/retention",put(retention)).route("/api/features",get(features::get_settings).put(features::save_settings)).route("/api/discover",post(discover)).route("/api/notifications",get(notifications::get_settings).put(notifications::save_settings)).route("/api/notifications/test",post(notifications::test_mail)).layer(DefaultBodyLimit::max(128*1024)).layer(axum::middleware::from_fn(features::middleware)).layer(axum::middleware::from_fn(headers)).with_state(app.clone());
     let mail_worker=tokio::spawn(notifications::run(app.clone()));let scheduler=tokio::spawn(engine::run(app));let addr=std::env::var("ORIGINPILOT_LISTEN").unwrap_or_else(|_|"0.0.0.0:8080".into());let listener=tokio::net::TcpListener::bind(&addr).await?;tracing::info!("OriginPilot listening on {addr}");axum::serve(listener,router).with_graceful_shutdown(shutdown()).await?;scheduler.abort();mail_worker.abort();drop(lock);Ok(())
 }
 

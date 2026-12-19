@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""Real application restarts against fresh auth volumes, with no cloud calls."""
+import argparse
+import hashlib
+import http.cookiejar
+import json
+import os
+import pathlib
+import socket
+import sqlite3
+import subprocess
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+ADMIN = 'test-admin-password-1'
+ADMIN_NEW = 'test-admin-password-2'
+USER = 'test-member-password-1'
+USER_NEW = 'test-member-password-2'
+
+
+def test(binary, kind, postgres_url='', previous_binary=None):
+    with tempfile.TemporaryDirectory(prefix='originpilot-session-test-') as work, socket.socket() as port_socket:
+        port_socket.bind(('127.0.0.1', 0))
+        port = port_socket.getsockname()[1]
+        port_socket.close()
+        root = pathlib.Path(work)
+        url = f'http://127.0.0.1:{port}'
+        env = {k: v for k, v in os.environ.items() if not k.startswith('ORIGINPILOT_')}
+        env.update(ORIGINPILOT_DATA=str(root), ORIGINPILOT_LISTEN=f'127.0.0.1:{port}', RUST_LOG='error')
+        unset = object()
+
+        def client(jar=None):
+            if jar is None:
+                jar = http.cookiejar.CookieJar()
+            return urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                               urllib.request.HTTPCookieProcessor(jar))
+
+        anonymous = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        process = None
+        with (root / 'run.log').open('w+') as log:
+            def api(path, method='GET', data=None, *_, browser=None, expected=200,
+                    cookie=unset, csrf=True):
+                headers = {'Content-Type': 'application/json'}
+                if csrf:
+                    headers['X-OriginPilot-Request'] = '1'
+                if cookie is not unset:
+                    headers['Cookie'] = 'op_session=' + cookie
+                req = urllib.request.Request(
+                    url + '/api' + path, method=method, headers=headers,
+                    data=json.dumps(data).encode() if data is not None else None)
+                try:
+                    response = (browser or anonymous).open(req, timeout=8)
+                except urllib.error.HTTPError as error:
+                    response = error
+                with response as result:
+                    payload = json.load(result)
+                    assert result.code == expected, (kind, path, result.code, expected)
+                    return payload, result.headers
+
+            def start(secure=False, executable=binary):
+                nonlocal process
+                server_env = env | ({'ORIGINPILOT_SECURE_COOKIE': '1'} if secure else {})
+                process = subprocess.Popen([executable], env=server_env, stdout=log, stderr=log)
+                until = time.monotonic() + 20
+                while time.monotonic() < until:
+                    if process.poll() is not None:
+                        raise AssertionError(f'{kind}: application exited ({process.returncode})')
+                    try:
+                        return api('/status')[0]
+                    except (OSError, urllib.error.URLError):
+                        time.sleep(.1)
+                raise AssertionError(f'{kind}: app startup deadline hit')
+
+            def stop(force=False):
+                nonlocal process
+                if process is not None and process.poll() is None:
+                    if force:
+                        process.kill()
+                    else:
+                        process.terminate()
+                    process.wait(timeout=8)
+                process = None
+
+            def login(user, password, remember=unset, **kwargs):
+                data = {'username': user, 'password': password}
+                if remember is not unset:
+                    data['remember'] = remember
+                payload, headers = api('/login', 'POST', data, **kwargs)
+                if 'Set-Cookie' not in headers:
+                    return payload
+                header = headers['Set-Cookie']
+                return header.split(';', 1)[0].split('=', 1)[1], header
+
+            def active(raw, user=None):
+                value, _ = api('/status', cookie=raw)
+                assert value['authenticated'] == (user is not None), (kind, value)
+                assert value.get('username') == user, (kind, value)
+
+            def database():
+                return sqlite3.connect(root / 'installation.sqlite', timeout=5)
+
+            def stored(raw):
+                with database() as db:
+                    return db.execute('SELECT expires_at FROM auth_sessions WHERE token_digest=?',
+                                      (hashlib.sha256(raw.encode()).digest(),)).fetchone()
+
+            def cookie_attributes(header, age=None, secure=False):
+                attributes = {v.strip().lower() for v in header.split(';')[1:]}
+                assert {'path=/', 'httponly', 'samesite=strict'} <= attributes, attributes
+                assert ('secure' in attributes) == secure
+                if age is None:
+                    assert not any(v.startswith(('max-age=', 'expires=')) for v in attributes)
+                else:
+                    assert f'max-age={age}' in attributes
+
+            try:
+                assert not start(executable=previous_binary or binary)['initialized']
+                setup_jar = http.cookiejar.CookieJar()
+                setup = client(setup_jar)
+                token = (root / 'setup-token').read_text()
+                _, setup_headers = api('/setup', 'POST', {
+                    'token': token, 'password': ADMIN, 'db_kind': kind, 'db_url': postgres_url,
+                }, browser=setup)
+                if previous_binary:
+                    old_cookie = setup_headers['Set-Cookie'].split(';',1)[0].split('=',1)[1]
+                    cookie_attributes(setup_headers['Set-Cookie'], age=86400)
+                    active(old_cookie, 'admin')
+                    with database() as db:
+                        assert db.execute("SELECT count(*) FROM sqlite_master WHERE name='auth_sessions'").fetchone()[0] == 0
+                    stop()
+                    assert start()['initialized']  # upgraded without a new setup or credentials
+                    active(old_cookie)            # old RAM-only sessions cannot be migrated
+                else:
+                    cookie_attributes(setup_headers['Set-Cookie'])
+                ordinary_jar = http.cookiejar.MozillaCookieJar(str(root / 'ordinary.cookies'))
+                remembered_jar = http.cookiejar.MozillaCookieJar(str(root / 'remembered.cookies'))
+                ordinary = client(ordinary_jar)
+                remembered = client(remembered_jar)
+                before = int(time.time())
+                regular, regular_header = login('admin', ADMIN, browser=ordinary)
+                long, long_header = login('admin', ADMIN, True, browser=remembered)
+                cookie_attributes(regular_header)
+                cookie_attributes(long_header, age=2592000)
+                assert before + 86400 <= stored(regular)[0] <= int(time.time()) + 86400
+                assert before + 2592000 <= stored(long)[0] <= int(time.time()) + 2592000
+                assert len(regular) == len(long) == 64 and regular != long
+                with database() as db:
+                    for digest, in db.execute('SELECT token_digest FROM auth_sessions'):
+                        assert isinstance(digest, bytes) and len(digest) == 32
+
+                # Abrupt process replacement, same persisted data and address.
+                old_pid = process.pid
+                before_restart_expiry = (stored(regular)[0], stored(long)[0])
+                stop(force=True)
+                time.sleep(1.05)  # cross a whole-second expiry clock tick
+                assert start()['initialized'] and process.pid != old_pid
+                assert api('/overview', browser=ordinary)[0]['database'] in {'sqlite','postgresql'}
+                assert api('/overview', browser=remembered)[0]['database'] in {'sqlite','postgresql'}
+                active(regular, 'admin')
+                active(long, 'admin')
+                assert before_restart_expiry == (stored(regular)[0], stored(long)[0])
+                ordinary_jar.save()
+                remembered_jar.save()
+                reopened_ordinary = http.cookiejar.MozillaCookieJar(str(root/'ordinary.cookies'))
+                reopened_remembered = http.cookiejar.MozillaCookieJar(str(root/'remembered.cookies'))
+                reopened_ordinary.load()
+                reopened_remembered.load()
+                assert not api('/status', browser=client(reopened_ordinary))[0]['authenticated']
+                reopened = client(reopened_remembered)
+                assert api('/status', browser=reopened)[0]['authenticated']
+
+                # A failed CSRF check cannot revoke an authenticated cookie.
+                api('/logout', 'POST', {}, cookie=long, csrf=False, expected=403)
+                active(long, 'admin')
+                _, cleared = api('/logout', 'POST', {}, browser=reopened)
+                cookie_attributes(cleared['Set-Cookie'], age=0)
+                active(long)
+                active(regular, 'admin')
+
+                api('/accounts', 'POST', {'username':'member','password':USER}, cookie=regular)
+                member, _ = login('member', USER, True)
+                api('/accounts/member', 'PUT', {'enabled':False}, cookie=regular)
+                active(member)
+                api('/accounts/member', 'PUT', {'enabled':True}, cookie=regular)
+                active(member)
+                new_member, _ = login('member', USER, True)
+                api('/features','PUT',{'disabled':['accounts']},cookie=regular)
+                active(new_member)
+                api('/features','PUT',{'disabled':[]},cookie=regular)
+                active(new_member)
+                again, _ = login('member', USER, True)
+                api('/accounts/member/password','PUT',{'new_password':USER_NEW},cookie=regular)
+                active(again)
+                deleted, _ = login('member', USER_NEW, True)
+                api('/accounts/member','DELETE',cookie=regular)
+                active(deleted)
+
+                alpha, _ = login('admin', ADMIN, True)
+                fresh, _ = login('admin', ADMIN, False, cookie=alpha)
+                active(alpha)
+                active(fresh, 'admin')
+                api('/password','PUT',{'current_password':ADMIN,'new_password':ADMIN_NEW},cookie=fresh)
+                active(fresh)
+                active(regular)
+                login('admin', ADMIN, expected=401)
+                privileged, _ = login('admin', ADMIN_NEW, True)
+                with database() as db:
+                    db.execute('UPDATE auth_sessions SET expires_at=? WHERE token_digest=?',
+                               (int(time.time())-1,hashlib.sha256(privileged.encode()).digest()))
+                active(privileged)
+                latest, _ = login('admin', ADMIN_NEW)
+                assert stored(privileged) is None
+                active(latest, 'admin')
+
+                # Count/ordering cap across fixed and browser-session cookie modes.
+                issued = [login('admin', ADMIN_NEW, i%2==0)[0] for i in range(17)]
+                with database() as db:
+                    assert db.execute('SELECT count(*) FROM auth_sessions WHERE username=?',
+                                      ('admin',)).fetchone()[0] == 16
+                active(latest)
+                active(issued[0])
+                active(issued[-1], 'admin')
+
+                stop()
+                assert start(secure=True)['initialized']
+                # On HTTPS deployment the configured Secure attribute is set.
+                # The fixture uses loopback HTTP, so exact header values and
+                # server revocation are verified without disabling that flag.
+                secure, secure_header = login('admin', ADMIN_NEW, True)
+                cookie_attributes(secure_header, age=2592000, secure=True)
+                _, clear_secure = api('/logout','POST',{},cookie=secure)
+                cookie_attributes(clear_secure['Set-Cookie'], age=0, secure=True)
+                active(secure)
+                active(issued[-1], 'admin')
+                # Database failure is a service error, never "not signed in".
+                with database() as db:
+                    db.execute('DROP TABLE auth_sessions')
+                api('/status',cookie=issued[-1],expected=500)
+                print(f'{kind}: real process replacement, cookie policy, expiry, cap and revocations passed', flush=True)
+            finally:
+                stop()
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('binary', type=lambda p: str(pathlib.Path(p).resolve(strict=True)))
+    parser.add_argument('--postgres-url')
+    parser.add_argument('--previous-binary', type=lambda p: str(pathlib.Path(p).resolve(strict=True)),
+                        help='optional previous RAM-only build for a real in-place upgrade test')
+    args = parser.parse_args()
+    test(args.binary, 'sqlite', previous_binary=args.previous_binary)
+    if args.postgres_url:
+        parsed = urllib.parse.urlparse(args.postgres_url)
+        if parsed.scheme not in ('postgres', 'postgresql') or parsed.hostname not in ('127.0.0.1','::1','localhost'):
+            parser.error('use a disposable loopback PostgreSQL database')
+        test(args.binary, 'postgresql', args.postgres_url, args.previous_binary)

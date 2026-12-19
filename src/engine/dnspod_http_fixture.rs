@@ -117,7 +117,7 @@ async fn make_app(db:Db)->Arc<App> {
     Arc::new(App{
         db:RwLock::new(Some(db)),bootstrap,vault:crate::db::Vault::new(&[17;32]).unwrap(),data:std::env::temp_dir(),
         env_db:None,prepared_db:Mutex::new(None),setup_token:Mutex::new(String::new()),setup_lock:Mutex::new(()),
-        password:RwLock::new(String::new()),sessions:Mutex::new(HashMap::new()),login_attempts:Mutex::new(HashMap::new()),
+        password:RwLock::new(String::new()),login_attempts:Mutex::new(HashMap::new()),
         registration_attempts:Mutex::new((0,0)),account_lock:Mutex::new(()),password_permits:Arc::new(Semaphore::new(1)),
         site_creation_lock:Mutex::new(()),manual_probe_permits:Semaphore::new(1),locks:Mutex::new(HashMap::new()),account_gates:Mutex::new(HashMap::new()),
         prober:Prober::new().unwrap(),cloud_client:client_builder().timeout(Duration::from_secs(3)).build().unwrap(),

@@ -281,5 +281,9 @@ def run(binary, kind, db_url=''):
                 except subprocess.TimeoutExpired: process.kill();process.wait()
                 for server in [*origins,public_edge]:server.shutdown();server.server_close()
 if __name__=='__main__':
-    run(sys.argv[1],'sqlite')
-    if os.environ.get('TEST_POSTGRES_URL'): run(sys.argv[1],'postgresql',os.environ['TEST_POSTGRES_URL'])
+    from session_persistence import test as test_sessions
+
+    binary=str(pathlib.Path(sys.argv[1]).resolve(strict=True))
+    test_sessions(binary,'sqlite')
+    run(binary,'sqlite')
+    if os.environ.get('TEST_POSTGRES_URL'): run(binary,'postgresql',os.environ['TEST_POSTGRES_URL'])

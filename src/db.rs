@@ -37,6 +37,10 @@ pub async fn bootstrap(path: &Path) -> Result<SqlitePool> {
     sqlx::query("CREATE TABLE IF NOT EXISTS retired_accounts (username TEXT PRIMARY KEY)").execute(&pool).await?;
     sqlx::query("CREATE TABLE IF NOT EXISTS account_settings (id INTEGER PRIMARY KEY CHECK(id=1), registration_enabled INTEGER NOT NULL CHECK(registration_enabled IN (0,1)))").execute(&pool).await?;
     sqlx::query("INSERT INTO account_settings(id,registration_enabled) VALUES(1,0) ON CONFLICT(id) DO NOTHING").execute(&pool).await?;
+    let mut tx=pool.begin().await?;
+    sqlx::raw_sql(include_str!("bootstrap_sessions.sql")).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM auth_sessions WHERE expires_at<=?").bind(crate::model::now()).execute(&mut *tx).await?;
+    tx.commit().await?;
     Ok(pool)
 }
 #[derive(Clone)]
