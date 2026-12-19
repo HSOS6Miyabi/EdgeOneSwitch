@@ -26,6 +26,7 @@ def main():
         elif path=='/notifications' and method=='GET':res={'config':smtp,'has_password':False,'last_sent':0,'last_error':'','retry_at':0,'pending':0,'event_types':[{'id':'origin_down','label':'源站故障'},{'id':'public_down','label':'公网不可用'},{'id':'origin_up','label':'源站恢复'},{'id':'switch_confirmed','label':'云端切换确认'}]}
         elif path=='/notifications' and method=='PUT':smtp_saved.append(req.post_data_json.copy());smtp.update({k:v for k,v in req.post_data_json.items() if k in smtp});res={'ok':True}
         elif path=='/notifications/test':smtp_test.append(True);res={'ok':True}
+        elif path=='/ddns/interfaces':res={'scope':'process','interfaces':[{'name':'fixture-wan','ipv4':['192.0.2.10'],'ipv6':['2001:db8::10']}]}
         elif path=='/discover':
             reqdata=req.post_data_json
             if reqdata['provider'] in ('cloudflare_dns','dnspod','alibaba_dns','route53'):
@@ -351,6 +352,7 @@ def main():
         form.locator('[name=ddns_family]').select_option('ipv6')
         form.locator('[name=ddns_source]').select_option('interface')
         form.locator('[name=ddns_interface]').fill('pppoe-wan')
+        form.locator('.ddns-advanced summary').click()
         form.locator('[name=ddns_pattern]').fill('^2[0-9a-f:]+$')
         form.locator('[name=access_id]').fill('fixture-access')
         form.locator('[name=secret_key]').fill('fixture-secret')
@@ -449,4 +451,7 @@ def main():
 
         page.get_by_role('button',name='退出',exact=True).click();expect(page.get_by_role('heading',name='用户登录')).to_be_visible();assert not page.locator('#toast').evaluate("el=>el.classList.contains('visible')");assert page.evaluate("document.body.getBoundingClientRect().height>=innerHeight");capture_page(page,'login-desktop.png');page.set_viewport_size({'width':390,'height':844});capture_page(page,'login-mobile.png');assert not errors,errors;browser.close()
     server.shutdown();print('Chromium UI: initialization, eight CDN and four DNS providers, cloud resource discovery, native group editing, SMTP settings, two website groups, clone, filter, AND conditions, pause/resume, independent check, CSV export, charts and mobile layout passed')
-if __name__=='__main__':main()
+if __name__=='__main__':
+    from ddns_frontend import main as test_ddns_frontend
+    main()
+    test_ddns_frontend()

@@ -101,6 +101,19 @@ async fn overview(State(a):State<Arc<App>>,h:HeaderMap)->Api {
     let (user,_account)=authorize(&a,&h).await?;let d=a.database().await?;
     Ok(Json(json!({"sites":d.list_owned(&user).await?,"metrics":d.metrics_owned(&user).await?,"events":d.events_owned(&user,now()-86400,50).await?,"database":d.kind,"environment_database":a.env_db.is_some(),"retention_days":d.retention().await?,"username":user,"is_admin":user=="admin","features":features::snapshot()})))
 }
+async fn ddns_interfaces(State(a): State<Arc<App>>, h: HeaderMap) -> Result<Response, ApiError> {
+    require_admin(&a, &h).await?;
+    if !features::enabled("ddns") {
+        return Err(ApiError(StatusCode::FORBIDDEN, "动态 DNS 功能已禁用".into()));
+    }
+    let unavailable = || ApiError(StatusCode::SERVICE_UNAVAILABLE, "暂时无法读取本地网卡地址".into());
+    let interfaces = tokio::task::spawn_blocking(ddns::local_interfaces).await
+        .map_err(|_| unavailable())?.map_err(|_| unavailable())?;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"))],
+        Json(json!({"scope": "process", "interfaces": interfaces})),
+    ).into_response())
+}
 fn site_not_found()->ApiError {ApiError(StatusCode::NOT_FOUND,"站点不存在".into())}
 async fn owned_site(d:&Db,id:&str,user:&str)->Result<(Site,String),ApiError>{
     d.get_owned(id,user).await?.ok_or_else(site_not_found)
@@ -225,7 +238,7 @@ fn private_file(path:&std::path::Path,bytes:&[u8])->Result<()> {use std::io::Wri
         }
     };
     let app=Arc::new(App{db:RwLock::new(database),bootstrap,vault,data,env_db,prepared_db:Mutex::new(prepared_db),setup_token:Mutex::new(setup_token),setup_lock:Mutex::new(()),password:RwLock::new(password),login_attempts:Mutex::new(HashMap::new()),registration_attempts:Mutex::new((0,0)),account_lock:Mutex::new(()),password_permits:Arc::new(Semaphore::new(4)),site_creation_lock:Mutex::new(()),manual_probe_permits:Semaphore::new(2),locks:Mutex::new(HashMap::new()),account_gates:Mutex::new(HashMap::new()),prober:engine::Prober::new()?,cloud_client:engine::client_builder().timeout(Duration::from_secs(12)).build()?,cloud_permits:Semaphore::new(4),notification_lock:Mutex::new(())});
-    let router=Router::new().route("/",get(home)).route("/theme.js",get(theme_js)).route("/app.js",get(js)).route("/style.css",get(css)).route("/healthz",get(||async{"ok"})).route("/api/status",get(status)).route("/api/setup",post(setup)).route("/api/login",post(accounts::login)).route("/api/register",post(accounts::register)).route("/api/accounts",get(accounts::list).post(accounts::create)).route("/api/accounts/{username}",put(accounts::set_enabled).delete(accounts::delete_account)).route("/api/accounts/{username}/password",put(accounts::reset_password)).route("/api/registration",put(accounts::set_registration)).route("/api/password",put(accounts::change_password)).route("/api/logout",post(accounts::logout)).route("/api/overview",get(overview)).route("/api/sites",post(save_new)).route("/api/sites/{id}",put(save_existing).delete(remove)).route("/api/sites/{id}/verify",post(verify)).route("/api/sites/{id}/enable",put(enable)).route("/api/sites/{id}/probe",post(probe_now)).route("/api/sites/{id}/report",get(report)).route("/api/retention",put(retention)).route("/api/features",get(features::get_settings).put(features::save_settings)).route("/api/discover",post(discover)).route("/api/notifications",get(notifications::get_settings).put(notifications::save_settings)).route("/api/notifications/test",post(notifications::test_mail)).layer(DefaultBodyLimit::max(128*1024)).layer(axum::middleware::from_fn(features::middleware)).layer(axum::middleware::from_fn(headers)).with_state(app.clone());
+    let router=Router::new().route("/",get(home)).route("/theme.js",get(theme_js)).route("/app.js",get(js)).route("/style.css",get(css)).route("/healthz",get(||async{"ok"})).route("/api/status",get(status)).route("/api/setup",post(setup)).route("/api/login",post(accounts::login)).route("/api/register",post(accounts::register)).route("/api/accounts",get(accounts::list).post(accounts::create)).route("/api/accounts/{username}",put(accounts::set_enabled).delete(accounts::delete_account)).route("/api/accounts/{username}/password",put(accounts::reset_password)).route("/api/registration",put(accounts::set_registration)).route("/api/password",put(accounts::change_password)).route("/api/logout",post(accounts::logout)).route("/api/overview",get(overview)).route("/api/sites",post(save_new)).route("/api/sites/{id}",put(save_existing).delete(remove)).route("/api/sites/{id}/verify",post(verify)).route("/api/sites/{id}/enable",put(enable)).route("/api/sites/{id}/probe",post(probe_now)).route("/api/sites/{id}/report",get(report)).route("/api/retention",put(retention)).route("/api/features",get(features::get_settings).put(features::save_settings)).route("/api/discover",post(discover)).route("/api/ddns/interfaces",get(ddns_interfaces)).route("/api/notifications",get(notifications::get_settings).put(notifications::save_settings)).route("/api/notifications/test",post(notifications::test_mail)).layer(DefaultBodyLimit::max(128*1024)).layer(axum::middleware::from_fn(features::middleware)).layer(axum::middleware::from_fn(headers)).with_state(app.clone());
     let mail_worker=tokio::spawn(notifications::run(app.clone()));let scheduler=tokio::spawn(engine::run(app));let addr=std::env::var("ORIGINPILOT_LISTEN").unwrap_or_else(|_|"0.0.0.0:8080".into());let listener=tokio::net::TcpListener::bind(&addr).await?;tracing::info!("OriginPilot listening on {addr}");axum::serve(listener,router).with_graceful_shutdown(shutdown()).await?;scheduler.abort();mail_worker.abort();drop(lock);Ok(())
 }
 

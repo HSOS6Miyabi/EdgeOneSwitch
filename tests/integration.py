@@ -282,8 +282,10 @@ def run(binary, kind, db_url=''):
                 for server in [*origins,public_edge]:server.shutdown();server.server_close()
 if __name__=='__main__':
     from session_persistence import test as test_sessions
+    from ddns_interfaces import test as test_ddns_interfaces
 
     binary=str(pathlib.Path(sys.argv[1]).resolve(strict=True))
     test_sessions(binary,'sqlite')
+    test_ddns_interfaces(binary)
     run(binary,'sqlite')
     if os.environ.get('TEST_POSTGRES_URL'): run(binary,'postgresql',os.environ['TEST_POSTGRES_URL'])

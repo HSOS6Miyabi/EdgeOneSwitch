@@ -104,3 +104,41 @@ header{height:auto;min-height:68px}header .row{justify-content:flex-end;flex-wra
   header .theme-control{margin-inline:2px}
   .theme-control select{min-height:42px;font-size:16px}
 }
+
+/* DDNS has its own scroll region, so the title, errors and controls stay visible. */
+dialog.ddns-dialog[open]{display:grid;grid-template-rows:auto minmax(0,1fr);width:min(760px,calc(100vw - 24px));max-width:none;height:min(820px,calc(100dvh - 24px));max-height:none;padding:0;overflow:hidden}
+.ddns-dialog .ddns-dialog-head{position:static;padding:12px 20px;border-bottom:1px solid var(--border);min-width:0}
+.ddns-dialog .ddns-dialog-head button,.ddns-editor-actions button,.ddns-interface-controls button{min-height:42px}
+.ddns-editor{display:grid;grid-template-rows:minmax(0,1fr) auto auto;gap:0;min-height:0;min-width:0}
+.ddns-editor-body{overflow-y:auto;min-height:0;display:grid;align-content:start;gap:12px;padding:16px 20px;scroll-padding:12px}
+.ddns-step,.ddns-meta{display:grid;gap:12px;padding:14px;border:1px solid var(--border);background:var(--surface);border-radius:12px;min-width:0}
+.ddns-step h3{display:flex;align-items:center;gap:9px;min-width:0}
+.ddns-step h3 span{display:inline-grid;place-items:center;width:23px;height:23px;border-radius:7px;background:var(--selected);color:var(--text);font-size:12px}
+.ddns-step .fields{gap:11px}
+.ddns-step .hint{margin:0;overflow-wrap:anywhere}
+.ddns-step .discover-panel{padding:11px;background:var(--inset);gap:8px}
+.ddns-step .discover-panel .error:empty,.ddns-step #discover-results:empty{display:none}
+.ddns-credentials{border-top:1px solid var(--border);padding-top:11px;display:grid;gap:6px}
+.ddns-overwrite .checkline{margin:0}
+.ddns-source-fields>label:has([name=ddns_source]){align-self:start}
+.ddns-interface-picker{grid-column:1/-1;display:grid;gap:8px;min-width:0}
+.ddns-interface-controls{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:10px}
+.ddns-interface-status{min-height:1.4em}
+.ddns-advanced{min-width:0;border-top:1px solid var(--border);padding-top:10px}
+.ddns-advanced summary,.ddns-meta summary{cursor:pointer;color:var(--text);font-weight:650;overflow-wrap:anywhere}
+.ddns-advanced summary span,.ddns-meta summary span{color:var(--muted);font-size:12px;font-weight:400;margin-inline-start:6px}
+.ddns-details-body{padding-top:11px}
+.ddns-step summary:focus-visible,.ddns-meta summary:focus-visible,.ddns-editor-error:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.ddns-editor-error{padding:7px 20px 2px;max-height:104px;overflow:auto;overflow-wrap:anywhere}
+.ddns-editor-error:empty{display:none}
+.ddns-editor-actions{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:12px 20px;border-top:1px solid var(--border)}
+.ddns-editor-actions>div{display:flex;gap:8px;margin-inline-start:auto}
+@media(max-width:560px){
+  dialog.ddns-dialog[open]{width:calc(100vw - 12px);height:calc(100dvh - 12px);border-radius:12px}
+  .ddns-dialog .ddns-dialog-head,.ddns-editor-body,.ddns-editor-actions{padding:10px 12px}
+  .ddns-step,.ddns-meta{padding:11px}
+  .ddns-step .discover-panel>.row{display:grid;grid-template-columns:minmax(0,1fr)}
+  .ddns-step .discover-panel>.row>button{justify-self:start}
+  .ddns-editor-error{padding-inline:12px}
+  .ddns-dialog .ddns-dialog-head button,.ddns-editor-actions button,.ddns-interface-controls button{min-height:44px}
+}

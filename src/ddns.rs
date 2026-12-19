@@ -2,7 +2,7 @@
 use crate::{App,db::Db,engine,model::{self,Config,Credentials,Pending,Runtime,Event},providers};
 use anyhow::{anyhow,ensure,Result};
 use serde::{Deserialize,Serialize};
-use std::{collections::BTreeSet,future::Future,net::{IpAddr,SocketAddr},time::{Duration,Instant}};
+use std::{collections::{BTreeMap,BTreeSet},future::Future,net::{IpAddr,Ipv4Addr,Ipv6Addr,SocketAddr},time::{Duration,Instant}};
 use url::Url;
 
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq,Serialize,Deserialize)]
@@ -25,6 +25,64 @@ pub struct Settings{
 impl Default for Settings{
     fn default()->Self{Self{family:Family::Ipv4,source:Source::Preset,interface:String::new(),preset:"ipify".into(),url:String::new(),pattern:String::new(),allow_private:false}}
 }
+/// Local discovery only: these addresses belong to this process's network namespace.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct InterfaceCandidate {
+    name: String,
+    ipv4: Vec<Ipv4Addr>,
+    ipv6: Vec<Ipv6Addr>,
+}
+
+fn candidates(rows: impl IntoIterator<Item = (String, IpAddr)>) -> Vec<InterfaceCandidate> {
+    let mut grouped = BTreeMap::<_, (BTreeSet<Ipv4Addr>, BTreeSet<Ipv6Addr>)>::new();
+    for (name, address) in rows {
+        // Only offer names accepted by the existing DDNS configuration validator.
+        if name.is_empty() || name.len() > 256 || name.trim() != name || name.chars().any(char::is_control) {
+            continue;
+        }
+        let (ipv4, ipv6) = grouped.entry(name).or_default();
+        match address {
+            IpAddr::V4(ip) => { ipv4.insert(ip); }
+            IpAddr::V6(ip) => { ipv6.insert(ip); }
+        }
+    }
+    grouped.into_iter().map(|(name, (v4, v6))| InterfaceCandidate {
+        name, ipv4: v4.into_iter().collect(), ipv6: v6.into_iter().collect(),
+    }).collect()
+}
+
+pub(crate) fn local_interfaces() -> std::io::Result<Vec<InterfaceCandidate>> {
+    Ok(candidates(if_addrs::get_if_addrs()?.into_iter().map(|entry| {
+        let address = entry.ip();
+        (entry.name, address)
+    })))
+}
+
+#[cfg(test)]
+mod interface_tests {
+    use super::*;
+    #[test]
+    fn candidates_are_sorted_and_deduplicated_without_altering_names() {
+        let address = |s: &str| s.parse::<IpAddr>().unwrap();
+        let rows = candidates([
+            ("wan0".into(), address("2001:db8::10")),
+            ("lan<&>".into(), address("192.0.2.10")),
+            ("lan<&>".into(), address("192.0.2.2")),
+            ("lan<&>".into(), address("192.0.2.2")),
+            ("lan<&>".into(), address("2001:db8::1")),
+            (" invalid".into(), address("127.0.0.1")),
+            ("bad\nlabel".into(), address("127.0.0.1")),
+        ]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, "lan<&>");
+        assert_eq!(rows[0].ipv4, vec![Ipv4Addr::new(192,0,2,2), Ipv4Addr::new(192,0,2,10)]);
+        assert_eq!(rows[0].ipv6[0].to_string(), "2001:db8::1");
+        assert_eq!(rows[1].name, "wan0");
+        assert!(rows[1].ipv4.is_empty());
+        assert!(candidates([]).is_empty());
+    }
+}
+
 fn preset_url(preset:&str,family:Family)->Option<&'static str>{
     match (preset,family){
         ("ipify",Family::Ipv4)=>Some("https://api.ipify.org"),
