@@ -2,6 +2,7 @@
 """Browser tests with a deterministic API fixture; no real cloud configuration is changed."""
 import json, threading, http.server, pathlib, time, os, uuid, math
 from playwright.sync_api import sync_playwright, expect
+from theme_frontend import verify_theme
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 class Handler(http.server.SimpleHTTPRequestHandler):
     def __init__(self,*args,**kwargs):super().__init__(*args,directory=str(ROOT/'web'),**kwargs)
@@ -74,11 +75,12 @@ def main():
     with sync_playwright() as p:
         exe=os.getenv('CHROMIUM_PATH') or ('/usr/bin/chromium' if pathlib.Path('/usr/bin/chromium').exists() else None)
         browser=p.chromium.launch(executable_path=exe,headless=True,args=['--no-sandbox'])
+        verify_theme(browser, base, os.getenv('THEME_SCREENSHOT_DIR'))
         page=browser.new_page(viewport={'width':1440,'height':1000});page.on('pageerror',lambda e:errors.append(str(e)))
         # Run an isolated page with local source and a fixture fetch implementation.
         # No navigation or actual network request is required.
         page.set_content('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"></head><body><div id="app"></div><dialog id="modal"></dialog><div id="toast"></div></body></html>')
-        page.add_style_tag(content=(ROOT/'web/style.css').read_text())
+        page.add_style_tag(content=(ROOT/'web/style.css').read_text(encoding='utf-8'))
         class FixtureRequest:
             def __init__(self,path,method,body): self.url=base+path;self.method=method;self.post_data_json=body
         class FixtureRoute:
@@ -88,7 +90,7 @@ def main():
             route=FixtureRoute(path,method,body);handler(route);return route.result
         page.expose_function('fixture',fixture)
         page.evaluate("""() => { window.fetch=async(path,options={})=>({ok:true,status:200,json:()=>window.fixture(path,options.method||'GET',options.body?JSON.parse(options.body):null)}); }""")
-        page.add_script_tag(content=(ROOT/'web/app.js').read_text())
+        page.add_script_tag(content=(ROOT/'web/app.js').read_text(encoding='utf-8'))
         expect(page.get_by_role('heading',name='初始化服务')).to_be_visible();capture_page(page,'setup.png');page.locator('[name=token]').fill('test-token');page.locator('[name=password]').fill('long-test-password')
         if state['environment_database']:
             expect(page.locator('[name=db_kind]')).to_have_count(0)

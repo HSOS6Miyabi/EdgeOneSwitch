@@ -6,6 +6,8 @@
 
 OriginPilot 提供站点分组、实时源站状态、可用性时间轴、响应时间趋势、故障条件配置及自适应移动端界面。以下为 Chromium 浏览器中实际渲染的示例界面。
 
+登录页和管理界面均可通过「外观」选择跟随系统、浅色或深色。默认跟随设备的系统设置，手动选择保存在当前浏览器中，不会更改账户或服务器配置。
+
 | 源站运行总览 | 监控报告 |
 | --- | --- |
 | [![源站运行总览](docs/screenshots/overview-desktop.png)](docs/screenshots/overview-desktop.png) | [![监控报告](docs/screenshots/report-desktop.png)](docs/screenshots/report-desktop.png) |
