@@ -46,12 +46,12 @@ function renderDdnsEditor(){
         select('运行模式','mode',modeOptions(c.mode),c.mode)+select('DNS 供应商','provider',Object.fromEntries(Object.entries(providers).filter(([k])=>dnsProviders.has(k))),c.provider)+
         providerFields(c)+credentialFields(c)+ddnsFields(c)+overwriteField(c)+
         '<label class="checkline"><input name="enabled" type="checkbox" '+(c.enabled?'checked':'')+'> 启用 DDNS</label></div>'+
-        '<p class="hint">请选择已有的 A 或 AAAA 记录。内置网站按地址类型获取 IP，并自带纯文本或 JSON 提取规则；自定义网站和网卡支持正则表达式。正则优先读取名为 ip 的捕获组，其次读取第一个捕获组或整个匹配。获取到多个不同地址时，任务将停止本次更新。</p>'+
+        '<p class="hint">请选择 A 或 AAAA 记录类型。内置网站按地址类型获取 IP，并自带纯文本或 JSON 提取规则；自定义网站和网卡支持正则表达式。正则优先读取名为 ip 的捕获组，其次读取第一个捕获组或整个匹配。获取到多个不同地址时，任务将停止本次更新。</p>'+
         (editing.hasCredentials&&editing.storedProvider===c.provider?'<p class="hint">凭据留空将保留已有凭据。</p>':'')+discoveryPanel()+
         '<div class="fields">'+[['检查间隔 (s)','interval',5,3600],['请求超时 (s)','timeout',1,30],['API 重试间隔 (s)','retry_seconds',10,3600],['云端确认期限 (s)','confirm_seconds',15,3600]].map(([l,n,min,max])=>input(l,n,c[n],'number','min="'+min+'" max="'+max+'" required')).join('')+'</div>'+
         '<div class="error"></div><div class="row between editor-actions">'+(editing.id?'<button type="button" data-action="remove" class="danger">删除站点与历史</button>':'<span></span>')+'<button type="submit" class="primary" '+(configEnabled(c)?'':'disabled')+'>保存配置</button></div></form>';
     const f=$('#editor');
-    f.addEventListener('input',e=>{if(['access_id','secret_key','zone_id','allow_overwrite'].includes(e.target.name))invalidateDiscovery()});
+    f.addEventListener('input',e=>{if(e.target.name==='allow_overwrite')refreshDnsRecordIdField(f,c);if(['access_id','secret_key','zone_id','allow_overwrite'].includes(e.target.name))invalidateDiscovery()});
     f.addEventListener('change',e=>{
         if(!['mode','provider','ddns_family','ddns_source'].includes(e.target.name))return;
         const old=c.provider,oldFamily=c.ddns.family;syncEditor();
@@ -87,7 +87,10 @@ function featurePanel(f){
 
 const dnsProviders=new Set(['cloudflare_dns','dnspod','alibaba_dns','route53']);
 const dnsProvider=c=>dnsProviders.has(c.provider);
+const dnsRecordIdProviders=new Set(['cloudflare_dns','dnspod','alibaba_dns']);
 const dnsTypes={A:'A · IPv4',AAAA:'AAAA · IPv6',CNAME:'CNAME · 域名'};
+const ipv4OrDomainCdn=new Set(['tencent_cdn','alibaba_cdn','huawei_cdn']);
+const proxiedDnsCdn=new Set(['cloudflare','esa']);
 const candidates=c=>c.origin_mode==='local_group'?c.origins.flatMap(g=>g.members||[]):c.origins;
 function targetType(raw){
     const s=String(raw||'').trim().replace(/\.$/,'');
@@ -102,6 +105,34 @@ function validateDnsForm(c){
     if(!dnsProvider(c)||c.mode==='ddns')return;
     const typ=dnsType(c);
     for(const o of candidates(c))if(targetType(o.target)!==typ)throw Error('源站 '+o.name+' 的地址与 '+typ+' 记录类型不符');
+}
+// Validate the literal values entered for origins, never the CDN ingress or
+// health-check address. The provider still verifies the installed record type.
+function validateCdnAddressFields(form,c){
+    if(!ipv4OrDomainCdn.has(c.provider)&&!proxiedDnsCdn.has(c.provider)&&c.provider!=='cloudfront')return null;
+    const fields=[...form.querySelectorAll('[data-cdn-origin-address]')];
+    const types=fields.map(field=>targetType(field.value));
+    const firstType=types.find(Boolean);
+    let firstError=null;
+    fields.forEach((field,i)=>{
+        const kind=types[i],provider=providers[c.provider];
+        let message='';
+        if(kind==='AAAA'&&ipv4OrDomainCdn.has(c.provider)){
+            message=c.provider==='alibaba_cdn'?'阿里云 CDN 的单源站模式不支持仅 IPv6 IP；请填写 IPv4 地址或域名。':provider+' 不支持 IPv6 IP 源站，请填写 IPv4 地址或域名。';
+        }else if(kind&&kind!=='CNAME'&&c.provider==='cloudfront'){
+            message='CloudFront 自定义源站必须填写域名，不能使用 IP 地址。';
+        }else if(kind&&proxiedDnsCdn.has(c.provider)&&kind!==firstType){
+            message=provider+' 的所有候选源站须匹配同一记录类型（'+dnsTypes[firstType]+'）。不能混用 IPv4、IPv6 和域名。';
+        }
+        field.setCustomValidity(message);
+        if(message)field.setAttribute('aria-invalid','true');
+        else field.removeAttribute('aria-invalid');
+        const feedback=field.nextElementSibling;
+        feedback.textContent=message;
+        feedback.hidden=!message;
+        if(message&&!firstError)firstError=field;
+    });
+    return firstError;
 }
 function portFields(c,o){
     if(['group_members','group_switch'].includes(c.origin_mode))return '';
@@ -118,9 +149,33 @@ function portSummary(o){
 function originAddress(c,o){
     const label=dnsProvider(c)?({'A':'IPv4 地址','AAAA':'IPv6 地址','CNAME':'目标域名'}[dnsType(c)]):'实际回源地址（IP 或域名）';
     const placeholder=dnsProvider(c)?({A:'192.0.2.10',AAAA:'2001:db8::10',CNAME:'origin.example.net'}[dnsType(c)]):'';
-    return input(label,'target',o.target,'text','required'+(placeholder?' placeholder="'+placeholder+'"':''));
+    if(dnsProvider(c))return input(label,'target',o.target,'text','required'+(placeholder?' placeholder="'+placeholder+'"':''));
+    const feedbackId='cdn-origin-address-'+o.id;
+    return `<label>${esc(label)}<input name="target" type="text" value="${esc(o.target)}" required data-cdn-origin-address aria-describedby="${esc(feedbackId)}"><small id="${esc(feedbackId)}" class="origin-address-error error" aria-live="polite" hidden></small></label>`;
 }
-function overwriteSupported(c){return ['cloudflare_dns','dnspod','alibaba_dns'].includes(c.provider)&&['A','AAAA'].includes(dnsType(c));}
+function overwriteSupported(c){return dnsRecordIdProviders.has(c.provider)&&['A','AAAA'].includes(dnsType(c));}
+function mayResolveDnsRecordId(c,overwriting=c.allow_overwrite){
+    return dnsRecordIdProviders.has(c.provider)&&['automatic','ddns'].includes(c.mode)&&!overwriting;
+}
+function dnsRecordIdNote(c,overwriting){
+    if(overwriting)return '覆写仅限此处指定的已有记录 ID，不会修改同名的其他记录。';
+    if(mayResolveDnsRecordId(c,overwriting))return '留空时按区域、完整域名和记录类型查找；仅确认缺失才创建，并保留核实的记录 ID。';
+    return '当前模式需填写已有记录 ID，不会创建记录。';
+}
+function dnsRecordIdField(c,label,attrs=''){
+    const optional=mayResolveDnsRecordId(c),id='dns-record-id-note';
+    return `<label><span data-dns-id-label="${esc(label)}">${esc(label)}${optional?'（可留空）':''}</span><input name="record_id" data-dns-record-id aria-describedby="${id}" value="${esc(c.record_id||'')}" ${optional?'':'required'} ${attrs}><small id="${id}">${esc(dnsRecordIdNote(c,c.allow_overwrite))}</small></label>`;
+}
+function refreshDnsRecordIdField(form,c){
+    const field=form.querySelector('[data-dns-record-id]');
+    if(!field)return;
+    const overwriting=form.elements.allow_overwrite?.checked??false;
+    const optional=mayResolveDnsRecordId(c,overwriting);
+    field.required=!optional;
+    const label=form.querySelector('[data-dns-id-label]');
+    label.textContent=label.dataset.dnsIdLabel+(optional?'（可留空）':'');
+    form.querySelector('#dns-record-id-note').textContent=dnsRecordIdNote(c,overwriting);
+}
 function overwriteField(c){return overwriteSupported(c)?'<label class="checkline"><input name="allow_overwrite" type="checkbox" '+(c.allow_overwrite?'checked':'')+'> 允许覆写指定同名记录（保留其他记录）</label>':'';}
 function clearPorts(c){for(const o of c.origins){o.upstream_ports={};for(const m of o.members||[])m.upstream_ports={};}}
 const originModeOptions=c=>{const o=c.provider==='edgeone'?originModes:{direct:dnsProvider(c)?'直接修改 DNS 记录':originModes.direct,local_group:originModes.local_group};return hasFeature('origin_groups')?o:Object.fromEntries(Object.entries(o).filter(([k])=>k==='direct'||k===c.origin_mode))};
@@ -128,16 +183,16 @@ const providers={edgeone:'腾讯云 EdgeOne',esa:'阿里云 ESA',tencent_cdn:'�
 const tokenProviders=new Set(['cloudflare','cloudflare_dns','bunny']);
 const providerHints={
     edgeone:'支持直接源站、组内权重及整组切换；请填写或选择 ZoneId。',
-    esa:'已开启代理加速的单条源站记录；请填写 RecordId。',
+    esa:'管理已开启代理的单条源站记录，需填写 RecordId。所有候选必须与现有记录同类型；若已是 CNAME，可填写分别解析到 IPv4 或 IPv6 的源站域名，切换不会改变记录类型。',
     tencent_cdn:'普通 IPv4 或域名源站。IPv4 源站可单独配置回源端口，要求云端使用固定 HTTP 或 HTTPS 协议。',
-    alibaba_cdn:'普通 IP 或域名源站。可为每个源站配置端口；须关闭云端独立回源协议及端口规则。',
-    cloudflare:'同一域名仅配置一条已代理的 A、AAAA 或 CNAME 记录；所有候选源站必须与记录类型一致。API Token 需要目标 Zone 的 DNS Write 权限。',
+    alibaba_cdn:'单源站模式支持 IPv4 或域名，不支持单个 IPv6 IP 源站。可为每个源站配置端口；须关闭云端独立回源协议及端口规则。',
+    cloudflare:'同一域名只管理一条已代理的 A、AAAA 或 CNAME 记录，切换不改变记录类型。若已是 CNAME，可填写分别解析到 IPv4 或 IPv6 的源站域名。API Token 需要目标 Zone 的 DNS Write 权限。',
     cloudfront:'使用绑定了本站自定义域名的 Distribution，且只有一个普通自定义源站。候选源站必须是域名；回源端口支持 80、443、1024–65535。使用具有 GetDistributionConfig 和 UpdateDistribution 权限的 AWS IAM Access Key。',
     huawei_cdn:'普通 IPv4 或域名源站；企业项目 ID 可留空。不修改缓存配置。',
     bunny:'普通 HTTP/HTTPS Pull Zone。可为每个源站配置回源端口，保留原协议和路径。',
     cloudflare_dns:'管理未开启代理的单条 A、AAAA 或 CNAME 记录；同名 A 与 AAAA 可分别配置。使用有目标 Zone DNS Write 权限的 API Token。',
-    dnspod:'填写主域名和 RecordId，支持默认解析线路中的单条 A、AAAA 或 CNAME 记录。仅修改记录值。',
-    alibaba_dns:'填写主域名和 RecordId，支持默认解析线路中的单条普通 A、AAAA 或 CNAME 记录，保留原 TTL。',
+    dnspod:'填写主域名。支持默认解析线路中的单条 A、AAAA 或 CNAME 记录；更新已有记录只改值。',
+    alibaba_dns:'填写主域名。支持默认解析线路中的单条普通 A、AAAA 或 CNAME 记录；更新时保留原 TTL。',
     route53:'填写公网 Hosted Zone ID 和记录类型。支持简单路由、单值 A、AAAA 或 CNAME；保留原 TTL。'
 };
 const websiteOf=c=>c.website?.trim()||c.domain;
@@ -260,9 +315,9 @@ function providerFields(c){
         case 'esa':return key('RecordId','record_id',c.record_id,'required inputmode="numeric"')+select('ESA 区域','region',{'cn-hangzhou':'中国内地','ap-southeast-1':'国际站'},c.region)+key('SiteId（可选，用于资源发现及站点校验）','zone_id',c.zone_id,'inputmode="numeric"');
         case 'tencent_cdn':return host();
         case 'cloudflare':return key('Cloudflare Zone ID','zone_id',c.zone_id,'required pattern="[0-9A-Fa-f]{32}" placeholder="32 位十六进制"');
-        case 'cloudflare_dns':return key('Cloudflare Zone ID','zone_id',c.zone_id,'required pattern="[0-9A-Fa-f]{32}" placeholder="32 位十六进制"')+key('DNS 记录 ID','record_id',c.record_id,'required pattern="[0-9A-Fa-f]{32}" placeholder="32 位十六进制"');
-        case 'dnspod':return key('主域名','zone_id',c.zone_id,'required placeholder="example.com"')+key('RecordId','record_id',c.record_id,'required inputmode="numeric" pattern="[0-9]+"');
-        case 'alibaba_dns':return key('主域名','zone_id',c.zone_id,'required placeholder="example.com"')+key('RecordId','record_id',c.record_id,'required');
+        case 'cloudflare_dns':return key('Cloudflare Zone ID','zone_id',c.zone_id,'required pattern="[0-9A-Fa-f]{32}" placeholder="32 位十六进制"')+dnsRecordIdField(c,'DNS 记录 ID','pattern="[0-9A-Fa-f]{32}" placeholder="32 位十六进制"');
+        case 'dnspod':return key('主域名','zone_id',c.zone_id,'required placeholder="example.com"')+dnsRecordIdField(c,'RecordId','inputmode="numeric" pattern="[0-9]+"');
+        case 'alibaba_dns':return key('主域名','zone_id',c.zone_id,'required placeholder="example.com"')+dnsRecordIdField(c,'RecordId');
         case 'route53':return key('Hosted Zone ID','zone_id',c.zone_id,'required placeholder="Z…"');
         case 'cloudfront':return key('Distribution ID','zone_id',c.zone_id,'required placeholder="E…"');
         case 'huawei_cdn':return key('企业项目 ID（可选）','zone_id',c.zone_id,'placeholder="0 或项目 ID"')+host();
@@ -371,7 +426,7 @@ function useDiscoveredGroup(asGroup){
     }
     d.context=discoveryContext(c);renderEditor();
 }
-function renderEditor(){let c=editing.config;if(c.mode==='ddns'){renderDdnsEditor();return}sortGroups(c);if(!overwriteSupported(c))c.allow_overwrite=false;modal.innerHTML=`<div class="dialog-head"><h2>${editing.id?'编辑站点':'添加站点'}</h2><button data-action="close" type="button">关闭</button></div><form id="editor"><div class="fields">${input(dnsProvider(c)?'DNS 实例名称':'加速实例名称','name',c.name,'text','required')}${input('网站分组（可选）','website',c.website||'','text','placeholder="默认使用加速域名；同组实例可并列管理"')}${input(dnsProvider(c)?'解析域名':'加速域名','domain',c.domain,'text','required placeholder="www.example.com"')}${select('云平台','provider',providers,c.provider)}${select('运行模式','mode',modeOptions(c.mode),c.mode)}${select('源站管理模式','origin_mode',originModeOptions(c),c.origin_mode||'direct')}${c.origin_mode==='group_members'?input('源站组 ID','origin_group_id',c.origin_group_id,'text','required placeholder="origin-…"'):''}${providerFields(c)}${dnsProvider(c)?select('DNS 记录类型','dns_record_type',dnsTypes,dnsType(c)):''}${overwriteField(c)}${credentialFields(c)}${hasFeature('public_monitor')?input('公网监视 URL（建议填写）','public_url',c.public_url,'url','placeholder="https://www.example.com/healthz"'):''}${!hasFeature('public_monitor')||dnsProvider(c)?'':input('CDN 专用 CNAME 或 IP（可选）','public_target',c.public_target||'','text','placeholder="多 CDN 时指定当前实例的接入地址"')}<label class="checkline"><input name="enabled" type="checkbox" ${c.enabled?'checked':''}> 启用监视</label></div><p class="hint">${editing.hasCredentials&&editing.storedProvider===c.provider?'凭据字段留空将保留已有的加密凭据。':'模拟模式和仅监视模式不修改云端。自动切换模式需要有效凭据。'} ${dnsProvider(c)?'DNS 切换保留原记录类型和 TTL；公网监视按实际 DNS 解析访问，可能受到缓存及传播延迟影响。各候选源站仍独立检查。':'公网监视独立于源站判定。使用 CDN 专用接入地址时，仍保留公网 URL 的 Host 和 TLS SNI。'}</p><p class="hint">${esc(providerHints[c.provider]||'')}</p>${discoveryPanel()}<details class="origin-editor advanced"><summary>检查与回切策略 <small>间隔 ${c.interval}s · 连续故障 ${c.failure_count} 次 · 回切确认 ${c.recovery_seconds}s</small></summary><div class="fields three">${[['检查间隔 (s)','interval',data.is_admin===false?30:5,3600],['请求超时 (s)','timeout',1,30],['连续故障次数','failure_count',1,20],['连续健康次数','recovery_count',1,20],['回切健康确认 (s)','recovery_seconds',0,86400],['回切最小等待 (s)','dwell_seconds',0,86400],['API 重试间隔 (s)','retry_seconds',10,3600],['云端确认期限 (s)','confirm_seconds',15,3600]].map(([l,n,min,max])=>input(l,n,c[n],'number',`min="${min}" max="${max}" required`)).join('')}</div></details><h2>${grouped(c)?'源站组优先级':'源站优先级'}</h2><div class="hint">${grouped(c)?'优先选择已确认健康的最高优先级组；同级组随机选择，当前组健康时保持现有选择。':'按顺序选择首个已确认健康的源站。'} 更高优先级源站恢复并达到确认时间后自动回切。</div>${grouped(c)?priorityPanel(c):''}${c.origins.map((o,i)=>grouped(c)?groupEditor(o,i):originEditor(o,i)).join('')}<button data-action="origin-add" type="button">${grouped(c)?'＋ 添加备用源站组':'＋ 添加备用源站'}</button>${c.mode==='automatic'?'<div class="banner">'+(dnsProvider(c)?'自动模式将修改实际 DNS 记录。建议先完成模拟测试。':'自动模式将修改真实云端源站配置。建议先完成模拟测试。')+'</div>':''}<div class="error"></div><div class="row between editor-actions">${editing.id?'<button type="button" data-action="remove" class="danger">删除站点与历史</button>':'<span></span>'}<button type="submit" class="primary">保存配置</button></div></form>`;const f=$('#editor');bindPriorityDrag(f);f.addEventListener('input',e=>{if(['access_id','secret_key','zone_id','allow_overwrite'].includes(e.target.name))invalidateDiscovery();if(e.target.name==='name'&&grouped(c)&&!e.target.closest('[data-member]')){const g=e.target.closest('[data-origin]');if(g){const label=f.querySelector('[data-priority-name="'+c.origins[Number(g.dataset.origin)].id+'"]');if(label)label.textContent=e.target.value;}}});f.addEventListener('invalid',e=>{const d=e.target.closest('details');if(d)d.open=true},true);f.onsubmit=async e=>{e.preventDefault();syncEditor();try{validateDnsForm(editing.config)}catch(err){setError(f,err);return;}if(editing.config.mode==='automatic'&&!confirm(dnsProvider(editing.config)?'确认启用自动切换？服务将根据健康检查修改 DNS 记录。':'确认启用自动切换？服务将根据健康检查修改云端源站。'))return;const b=f.querySelector('button[type=submit]');b.disabled=true;try{await api(editing.id?'/sites/'+editing.id:'/sites',editing.id?'PUT':'POST',editing.config);modal.close();editing=null;toast('已保存站点配置');await refresh()}catch(e){setError(f,e)}finally{b.disabled=false}};f.addEventListener('change',e=>{if(e.target.hasAttribute('data-priority-value')){if(e.target.checkValidity()){syncEditor();renderEditor();}return;}if(e.target.name==='region'){syncEditor();invalidateDiscovery();return;}if(e.target.name==='provider'||e.target.name==='mode'||e.target.name==='origin_mode'||e.target.name==='connect_mode'||e.target.name==='dns_record_type'||e.target.dataset.field==='kind'){const old=editing.config.provider,oldMode=editing.config.origin_mode||'direct';syncEditor();const c=editing.config;if(c.mode==='ddns'){renderEditor();return}if(old!==c.provider){Object.assign(c,{zone_id:'',record_id:'',dns_record_type:'',allow_overwrite:false,public_target:'',origin_host:'',access_id:'',secret_key:'',origin_group_id:'',origin_mode:oldMode==='local_group'?'local_group':'direct'});clearPorts(c);invalidateDiscovery();}if(['group_members','group_switch'].includes(c.origin_mode)){c.origin_host='';clearPorts(c);}if(oldMode!==c.origin_mode){const wasGrouped=['group_switch','local_group'].includes(oldMode);if(grouped(c)&&wasGrouped){c.origins.forEach(g=>g.target='');}else if(c.origin_mode==='local_group'&&!wasGrouped){c.origins=c.origins.map((o,i)=>({...newGroup(i),members:[o]}));}else if(oldMode==='local_group'&&!grouped(c)){const members=c.origins.flatMap(g=>g.members);if(members.length>16){c.origin_mode=oldMode;toast('直接源站模式最多支持 16 个成员，请先减少组内成员。');}else c.origins=members;}else if(grouped(c)!==wasGrouped){c.origins=grouped(c)?[newGroup(0),newGroup(1)]:[newOrigin(0),newOrigin(1)];}}renderEditor()}})}
+function renderEditor(){let c=editing.config;if(c.mode==='ddns'){renderDdnsEditor();return}sortGroups(c);if(!overwriteSupported(c))c.allow_overwrite=false;modal.innerHTML=`<div class="dialog-head"><h2>${editing.id?'编辑站点':'添加站点'}</h2><button data-action="close" type="button">关闭</button></div><form id="editor"><div class="fields">${input(dnsProvider(c)?'DNS 实例名称':'加速实例名称','name',c.name,'text','required')}${input('网站分组（可选）','website',c.website||'','text','placeholder="默认使用加速域名；同组实例可并列管理"')}${input(dnsProvider(c)?'解析域名':'加速域名','domain',c.domain,'text','required placeholder="www.example.com"')}${select('云平台','provider',providers,c.provider)}${select('运行模式','mode',modeOptions(c.mode),c.mode)}${select('源站管理模式','origin_mode',originModeOptions(c),c.origin_mode||'direct')}${c.origin_mode==='group_members'?input('源站组 ID','origin_group_id',c.origin_group_id,'text','required placeholder="origin-…"'):''}${providerFields(c)}${dnsProvider(c)?select('DNS 记录类型','dns_record_type',dnsTypes,dnsType(c)):''}${overwriteField(c)}${credentialFields(c)}${hasFeature('public_monitor')?input('公网监视 URL（建议填写）','public_url',c.public_url,'url','placeholder="https://www.example.com/healthz"'):''}${!hasFeature('public_monitor')||dnsProvider(c)?'':input('CDN 专用 CNAME 或 IP（可选）','public_target',c.public_target||'','text','placeholder="多 CDN 时指定当前实例的接入地址"')}<label class="checkline"><input name="enabled" type="checkbox" ${c.enabled?'checked':''}> 启用监视</label></div><p class="hint">${editing.hasCredentials&&editing.storedProvider===c.provider?'凭据字段留空将保留已有的加密凭据。':'模拟模式和仅监视模式不修改云端。自动切换模式需要有效凭据。'} ${dnsProvider(c)?'DNS 切换保留原记录类型和 TTL；公网监视按实际 DNS 解析访问，可能受到缓存及传播延迟影响。各候选源站仍独立检查。':'CDN 接入地址和回源地址独立，IP 版本不必相同，具体回源能力以供应商为准。指定 CDN 接入地址时，仍保留公网 URL 的 Host 和 TLS SNI。'}</p><p class="hint">${esc(providerHints[c.provider]||'')}</p>${discoveryPanel()}<details class="origin-editor advanced"><summary>检查与回切策略 <small>间隔 ${c.interval}s · 连续故障 ${c.failure_count} 次 · 回切确认 ${c.recovery_seconds}s</small></summary><div class="fields three">${[['检查间隔 (s)','interval',data.is_admin===false?30:5,3600],['请求超时 (s)','timeout',1,30],['连续故障次数','failure_count',1,20],['连续健康次数','recovery_count',1,20],['回切健康确认 (s)','recovery_seconds',0,86400],['回切最小等待 (s)','dwell_seconds',0,86400],['API 重试间隔 (s)','retry_seconds',10,3600],['云端确认期限 (s)','confirm_seconds',15,3600]].map(([l,n,min,max])=>input(l,n,c[n],'number',`min="${min}" max="${max}" required`)).join('')}</div></details><h2>${grouped(c)?'源站组优先级':'源站优先级'}</h2><div class="hint">${grouped(c)?'优先选择已确认健康的最高优先级组；同级组随机选择，当前组健康时保持现有选择。':'按顺序选择首个已确认健康的源站。'} 更高优先级源站恢复并达到确认时间后自动回切。</div>${grouped(c)?priorityPanel(c):''}${c.origins.map((o,i)=>grouped(c)?groupEditor(o,i):originEditor(o,i)).join('')}<button data-action="origin-add" type="button">${grouped(c)?'＋ 添加备用源站组':'＋ 添加备用源站'}</button>${c.mode==='automatic'?'<div class="banner">'+(dnsProvider(c)?'自动模式将修改实际 DNS 记录。建议先完成模拟测试。':'自动模式将修改真实云端源站配置。建议先完成模拟测试。')+'</div>':''}<div class="error"></div><div class="row between editor-actions">${editing.id?'<button type="button" data-action="remove" class="danger">删除站点与历史</button>':'<span></span>'}<button type="submit" class="primary">保存配置</button></div></form>`;const f=$('#editor');bindPriorityDrag(f);validateCdnAddressFields(f,c);f.addEventListener('input',e=>{if(e.target.matches('[data-cdn-origin-address]'))validateCdnAddressFields(f,c);if(e.target.name==='allow_overwrite')refreshDnsRecordIdField(f,c);if(['access_id','secret_key','zone_id','allow_overwrite'].includes(e.target.name))invalidateDiscovery();if(e.target.name==='name'&&grouped(c)&&!e.target.closest('[data-member]')){const g=e.target.closest('[data-origin]');if(g){const label=f.querySelector('[data-priority-name="'+c.origins[Number(g.dataset.origin)].id+'"]');if(label)label.textContent=e.target.value;}}});f.addEventListener('invalid',e=>{const d=e.target.closest('details');if(d)d.open=true},true);f.onsubmit=async e=>{e.preventDefault();syncEditor();const invalidOrigin=validateCdnAddressFields(f,editing.config);if(invalidOrigin){invalidOrigin.reportValidity();return;}try{validateDnsForm(editing.config)}catch(err){setError(f,err);return;}if(editing.config.mode==='automatic'&&!confirm(dnsProvider(editing.config)?'确认启用自动切换？服务将根据健康检查修改 DNS 记录。':'确认启用自动切换？服务将根据健康检查修改云端源站。'))return;const b=f.querySelector('button[type=submit]');b.disabled=true;try{await api(editing.id?'/sites/'+editing.id:'/sites',editing.id?'PUT':'POST',editing.config);modal.close();editing=null;toast('已保存站点配置');await refresh()}catch(e){setError(f,e)}finally{b.disabled=false}};f.addEventListener('change',e=>{if(e.target.hasAttribute('data-priority-value')){if(e.target.checkValidity()){syncEditor();renderEditor();}return;}if(e.target.name==='region'){syncEditor();invalidateDiscovery();return;}if(e.target.name==='provider'||e.target.name==='mode'||e.target.name==='origin_mode'||e.target.name==='connect_mode'||e.target.name==='dns_record_type'||e.target.dataset.field==='kind'){const old=editing.config.provider,oldMode=editing.config.origin_mode||'direct';syncEditor();const c=editing.config;if(c.mode==='ddns'){renderEditor();return}if(old!==c.provider){Object.assign(c,{zone_id:'',record_id:'',dns_record_type:'',allow_overwrite:false,public_target:'',origin_host:'',access_id:'',secret_key:'',origin_group_id:'',origin_mode:oldMode==='local_group'?'local_group':'direct'});clearPorts(c);invalidateDiscovery();}if(['group_members','group_switch'].includes(c.origin_mode)){c.origin_host='';clearPorts(c);}if(oldMode!==c.origin_mode){const wasGrouped=['group_switch','local_group'].includes(oldMode);if(grouped(c)&&wasGrouped){c.origins.forEach(g=>g.target='');}else if(c.origin_mode==='local_group'&&!wasGrouped){c.origins=c.origins.map((o,i)=>({...newGroup(i),members:[o]}));}else if(oldMode==='local_group'&&!grouped(c)){const members=c.origins.flatMap(g=>g.members);if(members.length>16){c.origin_mode=oldMode;toast('直接源站模式最多支持 16 个成员，请先减少组内成员。');}else c.origins=members;}else if(grouped(c)!==wasGrouped){c.origins=grouped(c)?[newGroup(0),newGroup(1)]:[newOrigin(0),newOrigin(1)];}}renderEditor()}})}
 function syncEditor(){
     if(!editing||!$('#editor'))return;const c=editing.config,f=$('#editor');
     const val=el=>el.type==='checkbox'?el.checked:el.type==='number'?Number(el.value):el.value;

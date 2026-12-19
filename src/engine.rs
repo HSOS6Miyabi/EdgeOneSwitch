@@ -173,19 +173,87 @@ pub fn evaluate(o:&Origin,code:u16,headers:Option<&reqwest::header::HeaderMap>,b
 
 }
 
-pub async fn verify(app: &App, cfg: &Config, creds: &Credentials) -> Result<providers::Observed> {
-    let _permit = app.cloud_permits.acquire().await?;
-    providers::read(&app.cloud_client,cfg,creds).await
+pub enum VerifiedTarget {
+    Found { record_id: Option<String>, observed: providers::Observed },
+    DnsAbsent,
 }
+
+pub fn effective_config(cfg:&Config,rt:&Runtime)->Config {
+    let mut cfg=cfg.clone();
+    if cfg.provider.dns_only() {
+        if let Some(id)=rt.pending_dns_record_id.as_ref().or(rt.dns_record_id.as_ref()) {
+            cfg.record_id=id.clone();
+        }
+    }
+    cfg
+}
+
+async fn read_target(client:&reqwest::Client,cfg:&Config,creds:&Credentials)->Result<VerifiedTarget> {
+    if cfg.provider.dns_only() && matches!(cfg.mode,Mode::Automatic|Mode::Ddns) {
+        return match providers::lookup_dns(client,cfg,creds).await? {
+            providers::DnsLookup::Found{record_id,observed}=>Ok(VerifiedTarget::Found{record_id:Some(record_id),observed}),
+            providers::DnsLookup::Absent=>Ok(VerifiedTarget::DnsAbsent),
+        };
+    }
+    Ok(VerifiedTarget::Found{record_id:None,observed:providers::read(client,cfg,creds).await?})
+}
+
+pub async fn verify_target(app:&App,cfg:&Config,creds:&Credentials)->Result<VerifiedTarget> {
+    let _permit=app.cloud_permits.acquire().await?;
+    read_target(&app.cloud_client,cfg,creds).await
+}
+
+pub async fn verify_enrollment(app:&App,cfg:&Config,creds:&Credentials,prior:Option<(&Config,&Runtime)>)->Result<Runtime> {
+    let mut runtime=Runtime::default();
+    if let Some((previous,rt))=prior {
+        runtime.last_switch=rt.last_switch;
+        runtime.last_attempt=crate::ddns::retained_dns_attempt_on_edit(previous,cfg,rt);
+        if cfg.record_id==previous.record_id && cfg.dns_write_scope().is_some() &&
+            cfg.dns_write_scope()==previous.dns_write_scope() {
+            runtime.dns_record_id=rt.dns_record_id.clone();
+            runtime.dns_creation_target=rt.dns_creation_target.clone();
+            runtime.pending_dns_ttl=rt.pending_dns_ttl;
+            if runtime.dns_creation_target.is_some() {
+                runtime.pending_dns_record_id=rt.pending_dns_record_id.clone();
+            }
+        }
+    }
+    if matches!(cfg.mode,Mode::Automatic|Mode::Ddns) {
+        let effective=effective_config(cfg,&runtime);
+        if let VerifiedTarget::Found{record_id,observed}=verify_target(app,&effective,creds).await? {
+            anyhow::ensure!(cfg.mode!=Mode::Automatic||cfg.by_target(&observed.target).is_some(),
+                "The current provider origin is not in the configured priority list");
+            if runtime.dns_creation_target.is_none() && runtime.pending_dns_ttl.is_none() {
+                if let Some(id)=record_id {runtime.dns_record_id=Some(id);}
+            }
+        }
+        // Found and true absence are both valid enrollments. Mutation is
+        // deferred until the controller has fresh health data and rechecks.
+    }
+    Ok(runtime)
+}
+
+fn confirm_window(cfg:&Config,pending:&Pending)->i64 {
+    if cfg.automatic_dns() && cfg.provider==Provider::Dnspod && pending.from.is_empty() {
+        // A newly created DNSPod record can take 30 seconds to be listed.
+        return cfg.confirm_seconds.max(60) as i64;
+    }
+    cfg.confirm_seconds as i64
+}
+
 fn apply_observation(site: &str,cfg:&Config,rt:&mut Runtime,obs:&providers::Observed,events:&mut Vec<Event>) {
     let old = rt.active.clone(); let active = cfg.by_target(&obs.target).map(|o|o.id.clone());
-    rt.active=active.clone();rt.observed_target=obs.target.clone();rt.last_cloud=now();rt.cloud_error.clear();
+    rt.active=active.clone();rt.observed_target=obs.target.clone();rt.last_cloud=now();rt.cloud_error.clear();rt.dns_missing=false;
     if let Some(pending)=rt.pending.clone() {
         if active.as_deref()==Some(pending.to.as_str()) {
-            rt.last_switch=now();rt.pending=None;
+            rt.last_switch=now();rt.pending=None;rt.pending_dns_record_id=None;rt.pending_dns_ttl=None;
             events.push(Event::new(site,"switch_confirmed","云端已确认源站变更；公网状态另行监视").transition(&pending.from,&pending.to,&pending.request_id));
-        } else if now().saturating_sub(pending.since)>=cfg.confirm_seconds as i64 {
+        } else if now().saturating_sub(pending.since)>=confirm_window(cfg,&pending) {
             rt.pending=None;
+            // Reaching this path means identity and TTL were readable and still matched.
+            // The old target merely did not change before the deadline.
+            rt.pending_dns_ttl=None;
+            if rt.dns_creation_target.is_none() {rt.pending_dns_record_id=None;}
             events.push(Event::new(site,"switch_timeout","确认期限内未观察到目标源站，后续重新读取云端配置再决定是否切换").transition(&pending.from,&pending.to,&pending.request_id));
         }
     } else if old!=active {
@@ -201,20 +269,98 @@ fn cloud_error_key(message:&str)->&str{
 fn record_cloud_failure(site:&str,cfg:&Config,rt:&mut Runtime,events:&mut Vec<Event>,message:String,t:i64) {
     if cloud_error_key(&rt.cloud_error)!=cloud_error_key(&message) {events.push(Event::new(site,"cloud_error",message.clone()));}
     rt.cloud_error=message;
-    if rt.pending.as_ref().is_some_and(|p|t.saturating_sub(p.since)>=cfg.confirm_seconds as i64) {
+    if rt.pending.as_ref().is_some_and(|p|t.saturating_sub(p.since)>=confirm_window(cfg,p)) {
         if let Some(pending)=rt.pending.take(){
+            if rt.dns_creation_target.is_none() {rt.pending_dns_record_id=None;}
             events.push(Event::new(site,"switch_timeout","确认期限内无法读取云端配置；成功读取前暂停自动切换").transition(&pending.from,&pending.to,&pending.request_id));
         }
     }
 }
-async fn sync_cloud(app:&App,site:&str,cfg:&Config,rt:&mut Runtime,creds:&Credentials,events:&mut Vec<Event>)->Option<providers::Observed> {
-    rt.last_cloud_attempt=now();
-    match verify(app,cfg,creds).await {
-        Ok(obs)=>{apply_observation(site,cfg,rt,&obs,events);Some(obs)},
+fn cloudflare_dns_ttl(observed:&providers::Observed)->Option<u64> {
+    observed.metadata.get("ttl").and_then(serde_json::Value::as_u64).filter(|ttl|*ttl>0)
+}
+
+fn record_cloud_sync(site:&str,cfg:&Config,rt:&mut Runtime,events:&mut Vec<Event>,result:Result<VerifiedTarget>)->Option<VerifiedTarget> {
+    let t=now();
+    match result {
+        Ok(VerifiedTarget::Found{record_id,observed})=>{
+            if cfg.provider==Provider::CloudflareDns {
+                let ttl=cloudflare_dns_ttl(&observed);
+                let typed_identity=record_id.as_deref().is_some_and(|id|!id.is_empty())
+                    &&cfg.dns_type()==Some(observed.record_type.as_str());
+                let same_id=record_id.as_ref().zip(rt.dns_record_id.as_ref())
+                    .is_some_and(|(read,bound)|read.eq_ignore_ascii_case(bound));
+                let unpinned_legacy_update=rt.pending_dns_ttl.is_none()
+                    &&rt.pending.as_ref().is_some_and(|p|!p.from.is_empty());
+                if !typed_identity||ttl.is_none()||unpinned_legacy_update
+                    ||rt.pending_dns_ttl.is_some_and(|expected|!same_id||ttl!=Some(expected)) {
+                    rt.dns_missing=false;rt.active=None;rt.observed_target.clear();
+                    record_cloud_failure(site,cfg,rt,events,
+                        "Cloudflare DNS 记录 ID、类型或 TTL 未通过写后核对，保持只读，不自动改回 TTL".into(),t);
+                    return None;
+                }
+                if rt.pending.is_none() {
+                    // A restored, exact observation can lift quarantine without
+                    // inventing a 'switch confirmed' event for an expired intent.
+                    rt.pending_dns_ttl=None;
+                }
+            }
+            if let Some(expected)=rt.dns_creation_target.as_ref() {
+                let matches_issued_id=rt.pending_dns_record_id.as_ref().is_some_and(|issued|record_id.as_ref()==Some(issued));
+                if !matches_issued_id || cfg.by_target(&observed.target).is_none_or(|o|&o.id!=expected) {
+                    rt.dns_missing=false;rt.active=None;rt.observed_target.clear();
+                    record_cloud_failure(site,cfg,rt,events,"DNS creation has no matching issued record ID; choose the verified record explicitly before resuming automatic writes".into(),t);
+                    return None;
+                }
+                rt.dns_creation_target=None;
+                if rt.pending.is_none() {
+                    rt.pending_dns_record_id=None;
+                    events.push(Event::new(site,"switch_confirmed","DNS creation confirmed by its issued record ID after the original deadline"));
+                }
+            }
+            if let Some(active)=cfg.by_target(&observed.target) {
+                if rt.pending.as_ref().is_none_or(|p|active.id==p.to) {
+                    if let Some(id)=&record_id {rt.dns_record_id=Some(id.clone());}
+                }
+            }
+            apply_observation(site,cfg,rt,&observed,events);
+            Some(VerifiedTarget::Found{record_id,observed})
+        },
+        Ok(VerifiedTarget::DnsAbsent)=>{
+            if rt.pending_dns_ttl.is_some() {
+                rt.active=None;rt.observed_target.clear();rt.dns_missing=false;
+                record_cloud_failure(site,cfg,rt,events,
+                    "Cloudflare DNS 写后记录缺失，无法核对原 ID 和 TTL，不自动新建".into(),t);
+                return None;
+            }
+            if rt.dns_creation_target.is_some() {
+                rt.active=None;rt.observed_target.clear();rt.dns_missing=false;
+                record_cloud_failure(site,cfg,rt,events,"DNS creation still unconfirmed; not sending a second request".into(),t);
+                return None;
+            }
+            if !rt.dns_missing {
+                events.push(Event::new(site,"cloud_observed","DNS record not found in its configured zone, name, and type"));
+            }
+            rt.dns_missing=true;rt.observed_target.clear();rt.active=None;rt.last_cloud=t;rt.cloud_error.clear();
+            if rt.pending.as_ref().is_some_and(|p|t.saturating_sub(p.since)>=confirm_window(cfg,p)) {
+                if let Some(p)=rt.pending.take() {
+                    rt.pending_dns_record_id=None;
+                    events.push(Event::new(site,"switch_timeout","DNS record was still absent at the confirmation deadline").transition(&p.from,&p.to,&p.request_id));
+                }
+            }
+            Some(VerifiedTarget::DnsAbsent)
+        },
         Err(e)=>{
-            record_cloud_failure(site,cfg,rt,events,e.to_string(),now());None
+            rt.dns_missing=false;
+            record_cloud_failure(site,cfg,rt,events,e.to_string(),t);None
         }
     }
+}
+async fn sync_cloud(app:&App,site:&str,cfg:&Config,rt:&mut Runtime,creds:&Credentials,events:&mut Vec<Event>) {
+    let effective=effective_config(cfg,rt);
+    let result=verify_target(app,&effective,creds).await;
+    rt.last_cloud_attempt=now();
+    record_cloud_sync(site,cfg,rt,events,result);
 }
 
 const CONFIRM_POLL_SECONDS:i64=5;
@@ -239,6 +385,13 @@ fn assess(cfg:&Config,rt:&Runtime,t:i64)->(&'static str,Decision) {
     if cfg.mode==Mode::Monitor {return ("monitoring",Decision::Wait);}
     if rt.pending.is_some() {return ("switching",Decision::Wait);}
     if cfg.mode==Mode::Automatic && !rt.cloud_error.is_empty() {return ("cloud_error",Decision::Wait);}
+    if cfg.automatic_dns() && (rt.dns_creation_target.is_some()||rt.pending_dns_ttl.is_some()) {return ("cloud_error",Decision::Wait);}
+    if cfg.automatic_dns() && rt.dns_missing {
+        return match initial_healthy_origin(cfg,rt,t) {
+            Some(o)=>("waiting",Decision::Switch(o.id.clone())),
+            None=>("no_healthy",Decision::NoHealthy),
+        };
+    }
     let Some(active)=rt.active.as_deref() else {
         let status=if cfg.mode==Mode::Automatic && rt.last_cloud>0 {"unmanaged"}else{"waiting"};
         return (status,Decision::Wait);
@@ -253,6 +406,43 @@ fn assess(cfg:&Config,rt:&Runtime,t:i64)->(&'static str,Decision) {
     (status,decision)
 }
 
+fn automatic_switch_ready(cfg:&Config,rt:&Runtime,t:i64,allow_new:bool)->bool {
+    allow_new && cfg.mode==Mode::Automatic &&
+        t.saturating_sub(rt.last_attempt)>=cfg.retry_seconds as i64 &&
+        matches!(assess(cfg,rt,t).1,Decision::Switch(_))
+}
+
+async fn acquire_switch_slot<'a>(
+    permits:&'a tokio::sync::Semaphore,cfg:&Config,rt:&Runtime,allow_new:bool,clock:impl Fn()->i64,
+)->Result<Option<tokio::sync::SemaphorePermit<'a>>> {
+    if !automatic_switch_ready(cfg,rt,clock(),allow_new) {return Ok(None)}
+    let permit=permits.acquire().await?;
+    // The shared cloud queue may outlive either of the health samples.
+    Ok(automatic_switch_ready(cfg,rt,clock(),allow_new).then_some(permit))
+}
+
+async fn preflight_switch<'a>(
+    permits:&'a tokio::sync::Semaphore,site:&str,cfg:&Config,rt:&mut Runtime,events:&mut Vec<Event>,
+    allow_new:bool,clock:impl Fn()->i64,read:impl std::future::Future<Output=Result<VerifiedTarget>>,
+)->Result<Option<(tokio::sync::SemaphorePermit<'a>,VerifiedTarget)>> {
+    let Some(permit)=acquire_switch_slot(permits,cfg,rt,allow_new,&clock).await? else{return Ok(None)};
+    // Keep the same permit for the final read and write: do not queue again
+    // after observing the provider or durably recording the pending request.
+    let result=read.await;
+    rt.last_cloud_attempt=clock();
+    let obs=record_cloud_sync(site,cfg,rt,events,result);
+    Ok(obs.map(|obs|(permit,obs)))
+}
+
+async fn persist_then_write<T>(
+    _permit:tokio::sync::SemaphorePermit<'_>,
+    persist:impl std::future::Future<Output=Result<()>>,
+    write:impl std::future::Future<Output=Result<T>>,
+)->Result<Result<T>> {
+    persist.await?;
+    Ok(write.await)
+}
+
 async fn cycle(app:Arc<App>,db:Db,site_id:String,owner:String,kind:CycleKind)->Result<()> {
     let _features=crate::features::read_guard().await;
     let Ok(_account)=app.account_gate(&owner).await.try_read_owned() else{return Ok(())};
@@ -260,10 +450,16 @@ async fn cycle(app:Arc<App>,db:Db,site_id:String,owner:String,kind:CycleKind)->R
     let lock=app.site_lock(&site_id).await;let _guard=lock.lock().await;
     let Some((site,secret))=db.get(&site_id).await? else{return Ok(())};
     let cfg=&site.config;let mut rt=site.runtime;let mut events=Vec::new();let mut samples=Vec::new();
+    let scope_lock=match cfg.dns_write_scope() {
+        Some(scope)=>Some(app.site_lock(&format!("dns-scope:{scope}")).await),
+        None=>None,
+    };
+    let _scope=match &scope_lock {Some(lock)=>Some(lock.lock().await),None=>None};
     let check_health=cfg.enabled&&kind==CycleKind::Health&&crate::features::allows(cfg.mode,cfg.origin_mode);
     if cfg.mode==Mode::Ddns{return crate::ddns::cycle(&app,&db,&site_id,cfg,&mut rt,&secret,check_health).await;}
     if !check_health&&rt.pending.is_none(){return Ok(())}
-    let use_cloud=cfg.mode==Mode::Automatic || rt.pending.is_some();
+    let confirming_at_start=rt.pending.is_some();
+    let use_cloud=cfg.mode==Mode::Automatic || confirming_at_start;
     let creds=if use_cloud && !secret.is_empty(){app.vault.decode_credentials(&site_id,&secret)?}else{Credentials::default()};
     if check_health {
         let prober=app.prober.for_owner(&owner);let rows=prober.check_site(cfg).await;
@@ -279,20 +475,25 @@ async fn cycle(app:Arc<App>,db:Db,site_id:String,owner:String,kind:CycleKind)->R
         }
         rt.last_cycle=now();
     }
-    let t=now();let mut observed=None;
+    let t=now();
     if use_cloud {
         let refresh=if rt.pending.is_some(){CONFIRM_POLL_SECONDS}else{30};
-        if rt.last_cloud_attempt==0 || t.saturating_sub(rt.last_cloud_attempt)>=refresh {observed=sync_cloud(&app,&site_id,cfg,&mut rt,&creds,&mut events).await;}
+        if rt.last_cloud_attempt==0 || t.saturating_sub(rt.last_cloud_attempt)>=refresh {sync_cloud(&app,&site_id,cfg,&mut rt,&creds,&mut events).await;}
     }else if cfg.mode==Mode::Simulation && rt.active.is_none(){if let Some(o)=cfg.initial_origin(){rt.active=Some(o.id.clone());rt.observed_target=o.target.clone();}}
     else if cfg.mode==Mode::Monitor{rt.active=None;rt.observed_target.clear();}
-    let mut assessment=assess(cfg,&rt,now());
-    let can_write=check_health && cfg.mode==Mode::Automatic && now().saturating_sub(rt.last_attempt)>=cfg.retry_seconds as i64;
-    if can_write && observed.is_none() && matches!(assessment.1,Decision::Switch(_)) {
-        // A separate operator may have changed the active origin since the last cloud refresh.
-        observed=sync_cloud(&app,&site_id,cfg,&mut rt,&creds,&mut events).await;
-        assessment=assess(cfg,&rt,now());
-    }
-    let (status,decision)=assessment;
+    // A tick that started with a pending request only resolves that request.
+    let effective=effective_config(cfg,&rt);
+    let guarded_observation=preflight_switch(
+        &app.cloud_permits,&site_id,cfg,&mut rt,&mut events,check_health&&!confirming_at_start,now,
+        async {
+            let result=read_target(&app.cloud_client,&effective,&creds).await?;
+            if matches!(result,VerifiedTarget::DnsAbsent) {
+                db.ensure_dns_can_provision(&site_id,cfg).await?;
+            }
+            Ok(result)
+        },
+    ).await?;
+    let (status,decision)=assess(cfg,&rt,now());
     if status=="no_healthy" && rt.status!=status {
         events.push(Event::new(&site_id,"all_down","当前源站故障，暂无已确认健康的备用源站；保持现有云端配置"));
     }
@@ -304,13 +505,42 @@ async fn cycle(app:Arc<App>,db:Db,site_id:String,owner:String,kind:CycleKind)->R
             rt.active=Some(to.clone());rt.observed_target=target;rt.last_switch=now();
             rt.status=if cfg.is_primary(&to){"primary"}else{"fallback"}.into();
             events.push(Event::new(&site_id,"switch_simulated","模拟切换完成，未调用云 API").transition(&from,&to,""));
-        }else if let (true,Some(obs))=(can_write,observed.as_ref()) {
-            rt.last_attempt=now();rt.pending=Some(Pending{from:from.clone(),to:to.clone(),since:now(),request_id:String::new()});rt.status="switching".into();
+        }else if let Some((permit,obs))=guarded_observation {
+            if matches!(obs,VerifiedTarget::DnsAbsent) {rt.dns_creation_target=Some(to.clone());}
+            if let VerifiedTarget::Found{observed,..}=&obs {
+                if cfg.provider==Provider::CloudflareDns {
+                    // record_cloud_sync already required this TTL and the exact
+                    // scoped ID. Store the value in the same commit as intent.
+                    rt.pending_dns_ttl=cloudflare_dns_ttl(observed);
+                }
+            }
+            rt.last_attempt=now();rt.pending=Some(Pending{from:from.clone(),to:to.clone(),since:now(),request_id:String::new()});rt.pending_dns_record_id=None;rt.status="switching".into();
             events.push(Event::new(&site_id,"switch_requested","已记录切换请求，即将修改云端源站").transition(&from,&to,""));
-            db.commit(&site_id,&rt,&samples,&events).await?;samples.clear();events.clear();
-            let result={let _permit=app.cloud_permits.acquire().await?;providers::write(&app.cloud_client,cfg,&creds,&target,obs).await};
+            let result=persist_then_write(
+                permit,db.commit(&site_id,&rt,&samples,&events),
+                async {
+                    match obs {
+                        VerifiedTarget::DnsAbsent=>{
+                            let created=providers::create_dns_if(&app.cloud_client,&effective,&creds,&target,
+                                ||ready_for_dns_creation(cfg,&rt,&to,now())).await?;
+                            Ok(created.map(|created|(created.request_id,Some(created.record_id))))
+                        },
+                        VerifiedTarget::Found{record_id,observed}=>{
+                            let mut cfg=effective;
+                            if let Some(record_id)=record_id {cfg.record_id=record_id;}
+                            let request_id=providers::write(&app.cloud_client,&cfg,&creds,&target,&observed).await?;
+                            Ok(Some((request_id,None)))
+                        },
+                    }
+                },
+            ).await?;
+            samples.clear();events.clear();
             match result {
-                Ok(request_id)=>{if let Some(p)=rt.pending.as_mut(){p.request_id=request_id.clone();}events.push(Event::new(&site_id,"switch_accepted","云 API 已受理，等待读取云端配置确认").transition(&from,&to,&request_id));},
+                Ok(Some((request_id,created_id)))=>{rt.pending_dns_record_id=created_id;if let Some(p)=rt.pending.as_mut(){p.request_id=request_id.clone();}events.push(Event::new(&site_id,"switch_accepted","云 API 已受理，等待读取云端配置确认").transition(&from,&to,&request_id));},
+                Ok(None)=>{
+                    rt.pending=None;rt.dns_creation_target=None;rt.pending_dns_record_id=None;rt.status="waiting".into();
+                    events.push(Event::new(&site_id,"switch_deferred","Health sample expired before sending DNS Create; no mutation sent").transition(&from,&to,""));
+                },
                 Err(e)=>{events.push(Event::new(&site_id,"switch_error",format!("{}；将先查询云端配置，避免重复提交",e)).transition(&from,&to,""));}
             }
         }
@@ -395,6 +625,217 @@ pub async fn run(app:Arc<App>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn switchable_runtime(t:i64)->(Config,Runtime) {
+        let mut cfg=crate::tests::config();
+        cfg.mode=Mode::Automatic;
+        cfg.failure_count=1;
+        cfg.recovery_count=1;
+        let (primary,backup)=(&cfg.origins[0],&cfg.origins[1]);
+        let mut rt=Runtime{active:Some(primary.id.clone()),..Default::default()};
+        rt.health.entry(primary.id.clone()).or_default().observe(Sample{ts:t,eligible:true,..Default::default()},&cfg);
+        rt.health.entry(backup.id.clone()).or_default().observe(Sample{ts:t,ok:true,..Default::default()},&cfg);
+        (cfg,rt)
+    }
+
+    #[tokio::test]
+    async fn switch_slot_rechecks_both_health_samples_after_waiting_for_capacity() {
+        use std::{future::{Future,poll_fn},sync::atomic::{AtomicI64,Ordering},task::Poll};
+        let (cfg,rt)=switchable_runtime(100);
+        let permits=tokio::sync::Semaphore::new(0);
+        let clock=AtomicI64::new(105);
+        let waiting=acquire_switch_slot(&permits,&cfg,&rt,true,||clock.load(Ordering::Relaxed));
+        tokio::pin!(waiting);
+        poll_fn(|cx| {
+            assert!(waiting.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        }).await;
+
+        clock.store(200,Ordering::Relaxed);
+        permits.add_permits(1);
+        assert!(waiting.await.unwrap().is_none());
+        assert_eq!(permits.available_permits(),1);
+
+        let (cfg,rt)=switchable_runtime(200);
+        let permit=acquire_switch_slot(&permits,&cfg,&rt,true,||200).await.unwrap().unwrap();
+        assert_eq!(permits.available_permits(),0);
+        drop(permit);
+        assert_eq!(permits.available_permits(),1);
+    }
+
+    #[tokio::test]
+    async fn confirmation_tick_cannot_start_another_switch_even_after_timeout() {
+        let (cfg,mut rt)=switchable_runtime(100);
+        let permits=tokio::sync::Semaphore::new(1);
+        let primary=&cfg.origins[0];
+        let backup=&cfg.origins[1];
+        rt.pending=Some(Pending{from:primary.id.clone(),to:backup.id.clone(),since:100-cfg.confirm_seconds as i64,request_id:"previous".into()});
+        let confirming_at_start=rt.pending.is_some();
+        assert!(acquire_switch_slot(&permits,&cfg,&rt,true,||100).await.unwrap().is_none());
+
+        let still_primary=providers::Observed{target:primary.target.clone(),record_type:String::new(),request_id:String::new(),metadata:serde_json::Value::Null};
+        let mut events=Vec::new();
+        apply_observation("site",&cfg,&mut rt,&still_primary,&mut events);
+        assert!(rt.pending.is_none());
+        assert_eq!(events[0].kind,"switch_timeout");
+        assert!(acquire_switch_slot(&permits,&cfg,&rt,!confirming_at_start,||100).await.unwrap().is_none());
+
+        let permit=acquire_switch_slot(&permits,&cfg,&rt,true,||105).await.unwrap().unwrap();
+        drop(permit);
+        assert_eq!(permits.available_permits(),1);
+    }
+
+    #[test]
+    fn confirmed_dns_absence_can_select_a_healthy_candidate_but_lookup_error_cannot() {
+        let t=now();
+        let (mut cfg,mut rt)=switchable_runtime(t);
+        cfg.provider=Provider::Dnspod;
+        let backup=&cfg.origins[1];
+        let mut events=Vec::new();
+        record_cloud_sync("site",&cfg,&mut rt,&mut events,Ok(VerifiedTarget::DnsAbsent));
+        assert_eq!(assess(&cfg,&rt,t).1,Decision::Switch(backup.id.clone()));
+        assert!(rt.active.is_none());
+        assert_eq!(assess(&cfg,&rt,t+30).1,Decision::NoHealthy);
+        record_cloud_sync("site",&cfg,&mut rt,&mut events,Err(anyhow!("synthetic provider timeout")));
+        assert_eq!(assess(&cfg,&rt,t),("cloud_error",Decision::Wait));
+        assert!(!rt.dns_missing);
+    }
+
+    fn pending_cloudflare_update(t:i64)->(Config,Runtime) {
+        let (mut cfg,mut rt)=switchable_runtime(t);
+        cfg.provider=Provider::CloudflareDns;
+        cfg.dns_record_type="A".into();
+        let from=cfg.origins[0].id.clone();
+        let to=cfg.origins[1].id.clone();
+        rt.dns_record_id=Some("a".repeat(32));
+        rt.pending_dns_ttl=Some(1);
+        rt.pending=Some(Pending {from,to,since:t,request_id:"cloudflare-fixture".into()});
+        (cfg,rt)
+    }
+
+    fn cloudflare_readback(cfg:&Config,id:&str,ttl:serde_json::Value,typ:&str)->Result<VerifiedTarget> {
+        Ok(VerifiedTarget::Found{record_id:Some(id.repeat(32)),observed:providers::Observed{
+            target:cfg.origins[1].target.clone(),record_type:typ.into(),request_id:"read".into(),metadata:serde_json::json!({"ttl":ttl}),
+        }})
+    }
+
+    #[test]
+    fn cloudflare_update_requires_exact_identity_and_auto_ttl_before_confirmation() {
+        let t=now();
+        let (cfg,mut rt)=pending_cloudflare_update(t);
+        let mut events=Vec::new();
+        for result in [
+            cloudflare_readback(&cfg,"a",serde_json::json!(300),"A"),
+            cloudflare_readback(&cfg,"b",serde_json::json!(1),"A"),
+            cloudflare_readback(&cfg,"a",serde_json::json!(1),"AAAA"),
+            cloudflare_readback(&cfg,"a",serde_json::Value::Null,"A"),
+            Ok(VerifiedTarget::DnsAbsent),
+        ] {
+            assert!(record_cloud_sync("site",&cfg,&mut rt,&mut events,result).is_none());
+            assert!(rt.pending.is_some()&&rt.pending_dns_ttl==Some(1));
+            assert!(!events.iter().any(|e|e.kind=="switch_confirmed"));
+        }
+        let exact=cloudflare_readback(&cfg,"a",serde_json::json!(1),"A");
+        assert!(record_cloud_sync("site",&cfg,&mut rt,&mut events,exact).is_some());
+        assert!(rt.pending.is_none()&&rt.pending_dns_ttl.is_none());
+        assert_eq!(events.iter().filter(|e|e.kind=="switch_confirmed").count(),1);
+    }
+
+    #[test]
+    fn cloudflare_ttl_mismatch_stays_read_only_past_confirmation_timeout() {
+        let t=now();
+        let (cfg,mut rt)=pending_cloudflare_update(t-60);
+        let mut events=Vec::new();
+        let raised_ttl=cloudflare_readback(&cfg,"a",serde_json::json!(300),"A");
+        assert!(record_cloud_sync("site",&cfg,&mut rt,&mut events,raised_ttl).is_none());
+        assert!(rt.pending.is_none()&&rt.pending_dns_ttl==Some(1));
+        rt.reset_observations();
+        assert_eq!(assess(&cfg,&rt,t),("cloud_error",Decision::Wait));
+        assert!(record_cloud_sync("site",&cfg,&mut rt,&mut events,Ok(VerifiedTarget::DnsAbsent)).is_none());
+        assert_eq!(rt.pending_dns_ttl,Some(1));
+        let restored=cloudflare_readback(&cfg,"a",serde_json::json!(1),"A");
+        assert!(record_cloud_sync("site",&cfg,&mut rt,&mut events,restored).is_some());
+        assert!(rt.pending_dns_ttl.is_none());
+        assert!(!events.iter().any(|e|e.kind=="switch_confirmed"));
+    }
+
+    #[test]
+    fn created_dns_id_is_used_only_for_confirmation_before_binding() {
+        let t=now();
+        let (mut cfg,mut rt)=switchable_runtime(t);
+        cfg.provider=Provider::Dnspod;
+        cfg.record_id="old".into();
+        let backup=&cfg.origins[1];
+        rt.dns_record_id=Some("old".into());
+        rt.pending_dns_record_id=Some("created".into());
+        rt.dns_creation_target=Some(backup.id.clone());
+        rt.pending=Some(Pending{from:String::new(),to:backup.id.clone(),since:t,request_id:"mock".into()});
+        assert_eq!(effective_config(&cfg,&rt).record_id,"created");
+        assert_eq!(assess(&cfg,&rt,t).1,Decision::Wait);
+        let mut events=Vec::new();
+        let observed=providers::Observed{target:backup.target.clone(),record_type:"A".into(),request_id:"read".into(),metadata:serde_json::Value::Null};
+        record_cloud_sync("site",&cfg,&mut rt,&mut events,Ok(VerifiedTarget::Found{record_id:Some("created".into()),observed}));
+        assert_eq!(rt.active.as_deref(),Some(backup.id.as_str()));
+        assert!(rt.pending.is_none()&&rt.pending_dns_record_id.is_none()&&rt.dns_creation_target.is_none());
+        assert_eq!(rt.dns_record_id.as_deref(),Some("created"));
+        assert_eq!(effective_config(&cfg,&rt).record_id,"created");
+        assert_eq!(cfg.record_id,"old");
+    }
+
+    #[tokio::test]
+    async fn mock_failover_orders_read_commit_write_and_accounts_for_delay() {
+        use std::{cell::{Cell,RefCell},future::{Future,poll_fn},task::Poll};
+        // Logical milliseconds; no wall-clock sleeps, network, or service credentials.
+        for (queue,read,db_ok,expect_events,expected_ms) in [
+            (0,120,true,vec!["read","commit","write"],340),
+            (8000,120,true,vec!["read","commit","write"],8340),
+            (20000,120,true,vec![],20000),
+            (15000,3500,true,vec!["read"],18500),
+            (0,120,false,vec!["read","commit"],160),
+        ] {
+            let (cfg,mut rt)=switchable_runtime(100);
+            let provider=providers::Observed{target:cfg.origins[0].target.clone(),record_type:String::new(),request_id:"read".into(),metadata:serde_json::Value::Null};
+            let permits=tokio::sync::Semaphore::new(0);
+            let trace=RefCell::new(Vec::new());
+            let ms=Cell::new(0i64);
+            let mut events=Vec::new();
+            let result={
+                let preflight=preflight_switch(&permits,"site",&cfg,&mut rt,&mut events,true,||100+ms.get()/1000,async{
+                    assert_eq!(permits.available_permits(),0);
+                    trace.borrow_mut().push("read");
+                    ms.set(ms.get()+read);
+                    Ok(VerifiedTarget::Found{record_id:None,observed:provider})
+                });
+                tokio::pin!(preflight);
+                poll_fn(|cx| {
+                    assert!(preflight.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                }).await;
+                ms.set(queue);
+                permits.add_permits(1);
+                preflight.await.unwrap()
+            };
+            if let (Some((permit,_)),Decision::Switch(_))=(result,assess(&cfg,&rt,100+ms.get()/1000).1) {
+                let result=persist_then_write(permit,async{
+                    assert_eq!(permits.available_permits(),0);
+                    trace.borrow_mut().push("commit");
+                    ms.set(ms.get()+40);
+                    anyhow::ensure!(db_ok,"mock DB persistence failure");
+                    Ok(())
+                },async{
+                    assert_eq!(permits.available_permits(),0);
+                    trace.borrow_mut().push("write");
+                    ms.set(ms.get()+180);
+                    Ok(())
+                }).await;
+                assert_eq!(result.is_ok(),db_ok);
+            }
+            assert_eq!(*trace.borrow(),expect_events);
+            assert_eq!(ms.get(),expected_ms);
+            assert_eq!(permits.available_permits(),1);
+            eprintln!("queue={queue}ms read={read}ms db_ok={db_ok} elapsed={}ms phases={:?}",ms.get(),trace.borrow());
+        }
+    }
+
     #[tokio::test]
     async fn public_and_origin_checks_run_concurrently(){
         let barrier=std::sync::Arc::new(tokio::sync::Barrier::new(2));
@@ -540,3 +981,6 @@ mod tests {
         assert_ne!(cloud_error_key("腾讯云 API 错误：Unauthorized（RequestId: first）"),cloud_error_key("腾讯云 API 错误：LimitExceeded（RequestId: first）"));
     }
 }
+
+#[cfg(test)]
+mod dnspod_http_fixture;

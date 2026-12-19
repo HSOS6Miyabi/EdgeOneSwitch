@@ -37,8 +37,6 @@ jobs:
       CARGO_INCREMENTAL: 0
     steps:
       - uses: actions/checkout@v4
-      - name: Resolve dependencies
-        run: cargo generate-lockfile
       - name: Cache Rust dependencies and compiled artifacts
         uses: Swatinem/rust-cache@v2
         with:
@@ -93,7 +91,6 @@ jobs:
           sudo apt-get install -y qemu-user
       - name: Build static router executable
         run: |
-          cargo generate-lockfile
           cross build --release --locked --target ${{ matrix.target }}
           file target/${{ matrix.target }}/release/originpilot
           ! readelf -l target/${{ matrix.target }}/release/originpilot | grep -q INTERP
@@ -101,17 +98,60 @@ jobs:
       - name: Test router service
         run: |
           sh -n packaging/openwrt/originpilot.init
+          python3 tests/openwrt_luci.py
+          node --test tests/openwrt_luci_ui.cjs
           python3 tests/features.py target/${{ matrix.target }}/release/originpilot ${{ matrix.emulator }}
       - name: Prepare router distribution
         run: |
           mkdir -p dist/router-${{ matrix.arch }}/openwrt
           cp target/${{ matrix.target }}/release/originpilot dist/router-${{ matrix.arch }}/originpilot
           cp packaging/openwrt/originpilot.* dist/router-${{ matrix.arch }}/openwrt/
+          cp -R packaging/openwrt/luci-app-originpilot dist/router-${{ matrix.arch }}/openwrt/
           cp packaging/openwrt/README.md dist/router-${{ matrix.arch }}/README.md
       - uses: actions/upload-artifact@v4
         with:
           name: router-${{ matrix.arch }}
           path: dist/router-${{ matrix.arch }}/
+          if-no-files-found: error
+          retention-days: 7
+  luci:
+    runs-on: ubuntu-24.04
+    env:
+      SDK_NAME: openwrt-sdk-24.10.5-x86-64_gcc-13.3.0_musl.Linux-x86_64
+      SDK_SHA256: d3e8ea62fc1c12f93a9c808c2ef4c01b6e149ee240bcd5a74d15bebcbc385bdd
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OpenWrt SDK host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential gawk libncurses-dev rsync zstd
+      - name: Build and verify the architecture-independent LuCI IPK
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d "$RUNNER_TEMP/originpilot-luci.XXXXXXXX")"
+          archive="$work/$SDK_NAME.tar.zst"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://downloads.openwrt.org/releases/24.10.5/targets/x86/64/$SDK_NAME.tar.zst" -o "$archive"
+          printf '%s  %s\n' "$SDK_SHA256" "$archive" | sha256sum --check -
+          tar --zstd -xf "$archive" -C "$work"
+          sdk="$work/$SDK_NAME"
+          cp -a packaging/openwrt/luci-app-originpilot "$sdk/package/"
+          (
+            cd "$sdk"
+            printf 'CONFIG_PACKAGE_luci-app-originpilot=m\n' > .config
+            make defconfig
+            make package/luci-app-originpilot/compile V=s
+          )
+          mapfile -t packages < <(find "$sdk/bin/packages" -type f -name 'luci-app-originpilot_*_all.ipk')
+          test "${#packages[@]}" -eq 1
+          python3 tests/verify_openwrt_ipk.py "${packages[0]}"
+          mkdir -p dist/luci-ipk
+          cp "${packages[0]}" dist/luci-ipk/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-luci-ipk
+          path: dist/luci-ipk/*.ipk
           if-no-files-found: error
           retention-days: 7
   ui:
@@ -155,7 +195,7 @@ jobs:
           retention-days: 14
   publish:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    needs: [build, ui, router]
+    needs: [build, ui, router, luci]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -169,6 +209,10 @@ jobs:
         with:
           path: dist
           pattern: router-*
+      - uses: actions/download-artifact@v4
+        with:
+          name: openwrt-luci-ipk
+          path: dist/openwrt-luci-ipk
       - name: Compute release metadata and archives
         id: meta
         shell: bash
@@ -191,7 +235,11 @@ jobs:
             chmod 755 "dist/router-$arch/originpilot" "dist/router-$arch/openwrt/originpilot.init"
             tar -C "dist/router-$arch" -czf "release/originpilot-router-$arch.tar.gz" originpilot openwrt README.md
           done
-          (cd release && sha256sum *.tar.gz > SHA256SUMS)
+          mapfile -t packages < <(find dist/openwrt-luci-ipk -type f -name 'luci-app-originpilot_*_all.ipk')
+          test "${#packages[@]}" -eq 1
+          python3 tests/verify_openwrt_ipk.py "${packages[0]}"
+          cp "${packages[0]}" release/
+          (cd release && sha256sum *.tar.gz *.ipk > SHA256SUMS)
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3

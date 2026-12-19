@@ -211,7 +211,7 @@ GitHub Actions 在 `main` 分支提交和手动触发时构建 Linux amd64、arm
 
 ## DDNS 与功能开关
 
-在站点编辑器中选择“动态 DNS”，配置已有的 Cloudflare DNS、DNSPod、阿里云 DNS 或 Route 53 A/AAAA 记录。IPv4 和 IPv6 各使用一个独立管理实例，同一域名可以同时维护两种记录。DDNS 仅供管理员使用，地址变化时更新已有记录的值，保留记录类型及其他属性。
+在站点编辑器中选择“动态 DNS”，配置 Cloudflare DNS、DNSPod、阿里云 DNS 或 Route 53 A/AAAA 记录。IPv4 和 IPv6 各使用一个独立管理实例。DDNS 仅供管理员使用，地址变化时更新现有值；只有明确缺失才新建。权限、升级及确认超时处置见 [普通 DNS 与 DDNS 运维说明](docs/dns-rollout.md)。
 
 对于 Cloudflare DNS、DNSPod 和阿里云 DNS，可以按实例开启 `allow_overwrite`，使同名同类型的多条 A/AAAA 记录中，仅指定记录 ID 对应的普通记录被更新，其他记录保持不变。默认关闭。Route 53 的多值记录集、代理记录及特殊路由配置仍不支持覆写。
 

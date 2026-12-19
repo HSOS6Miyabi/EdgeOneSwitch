@@ -80,6 +80,30 @@ fn decode_site(row: &AnyRow) -> Result<(Site, String)> {
 fn event_row(r: &AnyRow) -> Result<Event> {
     Ok(Event { id: r.try_get("id")?, site_id: r.try_get("site_id")?, ts: r.try_get("ts")?, kind: r.try_get("kind")?, message: r.try_get("message")?, from_origin: r.try_get("from_origin")?, to_origin: r.try_get("to_origin")?, request_id: r.try_get("request_id")? })
 }
+pub(crate) fn sqlite_setup_url(path:&Path)->Result<String> {
+    let filename=path.to_str().context("SQLite 数据库路径必须为 UTF-8")?;
+    // Keep the path opaque to SQLx Any's URL parser, then SQLx SQLite
+    // percent-decodes it back to the native filename (including a Windows
+    // verbatim prefix, backslashes, and any literal query/fragment characters).
+    let encoded=percent_encoding::utf8_percent_encode(filename,percent_encoding::NON_ALPHANUMERIC);
+    Ok(format!("sqlite:{encoded}?mode=rwc"))
+}
+
+#[cfg(test)]
+#[test]
+fn sqlite_setup_url_roundtrips_portable_filenames() {
+    for filename in ["/tmp/data ? # % 測試/monitor.sqlite", r"\\?\C:\Data with spaces#100%\monitor.sqlite"] {
+        let path=Path::new(filename);
+        let url=sqlite_setup_url(path).unwrap();
+        let any:url::Url=url.parse().unwrap();
+        assert_eq!(any.scheme(),"sqlite");
+        assert_eq!(any.query(),Some("mode=rwc"));
+        assert_eq!(any.fragment(),None);
+        let sqlite:SqliteConnectOptions=any.as_str().parse().unwrap();
+        assert_eq!(sqlite.get_filename(),path);
+    }
+}
+
 pub fn database_kind(url:&str)->Result<&'static str> {
     if url.starts_with("sqlite:") { Ok("sqlite") }
     else if url.starts_with("postgres://") || url.starts_with("postgresql://") { Ok("postgresql") }
@@ -263,12 +287,43 @@ impl Db {
         let key=site.config.resource_key();
         if username=="admin" || matches!(site.config.mode,Mode::Automatic|Mode::Ddns) {key} else {format!("user:{username}:{key}")}
     }
+    pub async fn ensure_dns_can_provision(&self,site_id:&str,config:&Config)->Result<()> {
+        let Some(scope)=config.dns_write_scope() else{return Ok(())};
+        let rows=sqlx::query("SELECT config FROM op_sites WHERE id<>$1").bind(site_id).fetch_all(&self.pool).await?;
+        for row in rows {
+            let other:Config=serde_json::from_str(&row.try_get::<String,_>("config")?)?;
+            ensure!(other.dns_write_scope().as_deref()!=Some(scope.as_str()),
+                "Cannot create a missing DNS record while another writer is configured for this zone/name/type");
+        }
+        Ok(())
+    }
+    async fn guard_dns_write_scope(tx:&mut sqlx::Transaction<'_,sqlx::Any>,site:&Site)->Result<()> {
+        let Some(scope)=site.config.dns_write_scope() else{return Ok(())};
+        // Serialize configuration claims without replacing legacy explicit
+        // record IDs. This lock is only for saving site configurations, not polling.
+        sqlx::query("UPDATE op_schema_version SET version=version WHERE id=1").execute(&mut **tx).await?;
+        let rows=sqlx::query("SELECT config,runtime FROM op_sites WHERE id<>$1").bind(&site.id).fetch_all(&mut **tx).await?;
+        for row in rows {
+            let other:Config=serde_json::from_str(&row.try_get::<String,_>("config")?)?;
+            if other.dns_write_scope().as_deref()==Some(scope.as_str()) {
+                let rt:Runtime=serde_json::from_str(&row.try_get::<String,_>("runtime")?)?;
+                let candidate=[Some(&site.config.record_id),site.runtime.dns_record_id.as_ref(),site.runtime.pending_dns_record_id.as_ref()];
+                let occupied=[Some(&other.record_id),rt.dns_record_id.as_ref(),rt.pending_dns_record_id.as_ref()];
+                let shares_id=candidate.into_iter().flatten().filter(|id|!id.is_empty())
+                    .any(|id|occupied.into_iter().flatten().any(|existing|existing==id));
+                ensure!(site.config.permits_dns_overlap(&other)&&!shares_id,
+                    "This DNS zone/name/type already has a writer; only distinct, explicitly selected record IDs may coexist");
+            }
+        }
+        Ok(())
+    }
     #[cfg(test)]
     pub async fn create(&self,site:&Site,secret:&str)->Result<()> {
         self.create_owned(site,secret,"admin").await
     }
     pub async fn create_owned(&self, site: &Site, secret: &str, username:&str) -> Result<()> {
         let mut tx=self.pool.begin().await?;
+        Self::guard_dns_write_scope(&mut tx,site).await?;
         sqlx::query("INSERT INTO op_sites(id,resource_key,config,secret,runtime,updated_at) VALUES($1,$2,$3,$4,$5,$6)")
             .bind(&site.id).bind(Self::resource_key(site,username)).bind(serde_json::to_string(&site.config)?).bind(secret).bind(serde_json::to_string(&site.runtime)?).bind(now()).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO op_site_owners(site_id,username) VALUES($1,$2)").bind(&site.id).bind(username).execute(&mut *tx).await?;
@@ -278,8 +333,11 @@ impl Db {
     }
     pub async fn update(&self, site: &Site, secret: &str) -> Result<()> {
         let owner=self.owner(&site.id).await?.ok_or_else(||anyhow!("站点不存在"))?;
+        let mut tx=self.pool.begin().await?;
+        Self::guard_dns_write_scope(&mut tx,site).await?;
         sqlx::query("UPDATE op_sites SET resource_key=$1,config=$2,secret=$3,runtime=$4,updated_at=$5 WHERE id=$6")
-            .bind(Self::resource_key(site,&owner)).bind(serde_json::to_string(&site.config)?).bind(secret).bind(serde_json::to_string(&site.runtime)?).bind(now()).bind(&site.id).execute(&self.pool).await?;
+            .bind(Self::resource_key(site,&owner)).bind(serde_json::to_string(&site.config)?).bind(secret).bind(serde_json::to_string(&site.runtime)?).bind(now()).bind(&site.id).execute(&mut *tx).await?;
+        tx.commit().await?;
         *self.schedules.lock().await=None;
         Ok(())
     }

@@ -51,19 +51,47 @@ fn cloudflare_record(config:&Config,record:&Value,trace:String)->Result<Observed
     }
     ensure!(config.managed_origins().all(|o|record_matches(typ,&o.target)),"所有候选源站必须与 Cloudflare 现有 DNS 记录类型一致");
     ensure!(typ!="CNAME" || !config.managed_origins().any(|o|cloudflare_tunnel(&o.target)),"候选源站不能指向 Cloudflare Tunnel");
-    Ok(Observed{target:canonical_target(raw),record_type:typ.into(),request_id:trace,metadata:json!({"id":record["id"]})})
+    let metadata=if plain{json!({"id":record["id"],"ttl":record["ttl"]})}else{json!({"id":record["id"]})};
+    Ok(Observed{target:canonical_target(raw),record_type:typ.into(),request_id:trace,metadata})
+}
+fn cloudflare_optional_count(info:&Value,key:&str,ok:impl FnOnce(u64)->bool)->bool {
+    info.get(key).is_none_or(|v|v.as_u64().is_some_and(ok))
+}
+fn cloudflare_complete_dns_owner_list(value:&Value)->Result<&[Value]> {
+    ensure!(value["success"]==true,"Cloudflare DNS 精确查询未成功");
+    let rows=value["result"].as_array().ok_or_else(||anyhow!("Cloudflare 响应缺少 DNS 记录列表"))?;
+    let info=&value["result_info"];
+    // Known page 1 and exact total prove complete coverage even when the optional
+    // total_pages/count fields are omitted. Present but invalid fields do not.
+    ensure!(info["page"].as_u64()==Some(1)
+        && info["total_count"].as_u64()==Some(rows.len() as u64)
+        && cloudflare_optional_count(info,"total_pages",|n|n==1||(n==0&&rows.is_empty()))
+        && cloudflare_optional_count(info,"count",|n|n==rows.len() as u64)
+        && !nonempty(info.get("cursor")) && !nonempty(info.get("prev_cursor")),
+        "Cloudflare 同名 DNS 查询未读完或缺少分页证据");
+    Ok(rows)
 }
 fn cloudflare_list(config:&Config,value:&Value,trace:String)->Result<Observed>{
     ensure!(value.get("success").and_then(Value::as_bool)==Some(true),"Cloudflare API 查询未成功");
-    let rows=value.get("result").and_then(Value::as_array).ok_or_else(||anyhow!("Cloudflare 响应缺少 DNS 记录列表"))?;
-    ensure!(value.pointer("/result_info/total_pages").and_then(Value::as_u64).is_none_or(|n|n<=1)&&
-            value.pointer("/result_info/total_count").and_then(Value::as_u64).is_none_or(|n|n<=rows.len() as u64),"Cloudflare DNS 记录超过单页，拒绝修改");
     let plain=config.provider==Provider::CloudflareDns;
+    let rows=if plain{cloudflare_complete_dns_owner_list(value)?}else{
+        let rows=value.get("result").and_then(Value::as_array).ok_or_else(||anyhow!("Cloudflare 响应缺少 DNS 记录列表"))?;
+        ensure!(value.pointer("/result_info/total_pages").and_then(Value::as_u64).is_none_or(|n|n<=1)&&
+                value.pointer("/result_info/total_count").and_then(Value::as_u64).is_none_or(|n|n<=rows.len() as u64),"Cloudflare DNS 记录超过单页，拒绝修改");
+        rows
+    };
     let selected=config.dns_type();
     let mut matching=None;
     for record in rows {
-        if !record["name"].as_str().is_some_and(|name|canonical_target(name)==config.domain){continue;}
-        match record["type"].as_str() {
+        if !record["name"].as_str().is_some_and(|name|canonical_target(name)==config.domain){
+            ensure!(!plain,"Cloudflare 精确查询返回其它或无效名称");
+            continue;
+        }
+        let present=record["type"].as_str();
+        if plain{
+            ensure!(present.zip(selected).is_some_and(|(has,want)|compatible_dns_owner(want,has,false)),"Cloudflare 同名记录类型冲突或有特殊路由");
+        }
+        match present {
             Some("LB")=>bail!("Cloudflare 负载均衡记录优先于同名 DNS 记录，拒绝修改"),
             Some(typ @ ("A"|"AAAA"|"CNAME"))=>{
                 if plain{
@@ -85,10 +113,95 @@ fn cloudflare_list(config:&Config,value:&Value,trace:String)->Result<Observed>{
 fn cloudflare_url(config:&Config)->String{
     format!("https://api.cloudflare.com/client/v4/zones/{}/dns_records",config.zone_id)
 }
+fn cloudflare_provision_result(cfg:&Config,typ:&str,value:&Value,trace:String)->Result<DnsLookup>{
+    let rows=cloudflare_complete_dns_owner_list(value)?;
+    let mut found=Vec::new();
+    for row in rows{
+        ensure!(row["name"].as_str().is_some_and(|name|canonical_target(name)==cfg.domain),"Cloudflare 精确查询返回其它或无效名称");
+        let present=row["type"].as_str().ok_or_else(||anyhow!("Cloudflare 同名记录缺少类型"))?;
+        ensure!(compatible_dns_owner(typ,present,false),"Cloudflare 同名记录类型冲突或有负载均衡/委派");
+        ensure!(row.get("private_routing").and_then(Value::as_bool)!=Some(true)
+            && row.get("proxied").and_then(Value::as_bool)!=Some(true)
+            && !nonempty(row.pointer("/meta/shadowed_by"))
+            && row.pointer("/meta/is_glue").and_then(Value::as_bool)!=Some(true),"Cloudflare 同名记录存在代理或私有路由、委派配置");
+        if matches!(present,"A"|"AAAA"|"CNAME"){
+            cloudflare_target(row,false)?;
+        }
+        if present==typ {
+            let id=row["id"].as_str().expect("verified DNS record ID").to_ascii_lowercase();
+            let mut bound=cfg.clone();
+            bound.record_id=id.clone();
+            found.push((id,cloudflare_record(&bound,row,trace.clone())?));
+        }
+    }
+    scoped_dns_identity(cfg,found)
+}
+fn cloudflare_no_lb(cfg:&Config,value:&Value)->Result<()> {
+    ensure!(value["success"]==true,"Cloudflare 负载均衡查询未成功");
+    let rows=value["result"].as_array().ok_or_else(||anyhow!("Cloudflare 响应缺少负载均衡列表"))?;
+    // The zone endpoint without pagination lets the server return all rows.
+    // A provided result_info must not contradict that unpaginated contract.
+    if let Some(info)=value.get("result_info"){
+        ensure!(info.is_object()
+            && cloudflare_optional_count(info,"page",|n|n==1)
+            && cloudflare_optional_count(info,"total_pages",|n|n==1||(n==0&&rows.is_empty()))
+            && cloudflare_optional_count(info,"total_count",|n|n==rows.len() as u64)
+            && cloudflare_optional_count(info,"count",|n|n==rows.len() as u64)
+            && !nonempty(info.get("cursor")) && !nonempty(info.get("prev_cursor")),"Cloudflare 负载均衡列表未读完");
+    }
+    for row in rows{
+        let owner=row["name"].as_str().map(canonical_target).filter(|s|!s.is_empty()).ok_or_else(||anyhow!("Cloudflare 负载均衡缺少名称"))?;
+        ensure!(owner!=cfg.domain,"Cloudflare 存在同名负载均衡，不自动修改纯 DNS 记录");
+    }
+    Ok(())
+}
+async fn cloudflare_require_no_lb(client:&Client,cfg:&Config,creds:&Credentials)->Result<()> {
+    let url=format!("https://api.cloudflare.com/client/v4/zones/{}/load_balancers",cfg.zone_id);
+    let response=client.get(provider_transport_url(url)).bearer_auth(&creds.secret_key).send().await.map_err(transport_error)?;
+    cloudflare_no_lb(cfg,&json_response(response,"Cloudflare 负载均衡（目标 Zone 须有 Load Balancers Read 权限）").await?)
+}
+pub(super) async fn lookup_dns(client:&Client,cfg:&Config,creds:&Credentials,typ:&str)->Result<DnsLookup>{
+    ensure!(cfg.zone_id.len()==32&&cfg.zone_id.bytes().all(|b|b.is_ascii_hexdigit()),"Cloudflare Zone ID 无效");
+    let response=client.get(provider_transport_url(cloudflare_url(cfg)))
+        .query(&[("name.exact",cfg.domain.as_str()),("page","1"),("per_page","100"),("include_shadow_metadata","true")])
+        .bearer_auth(&creds.secret_key).send().await.map_err(transport_error)?;
+    let trace=header_value(&response,"cf-ray");
+    let state=cloudflare_provision_result(cfg,typ,&json_response(response,"Cloudflare DNS").await?,trace)?;
+    // An exact LB can take precedence whether an ordinary DNS row exists or not.
+    cloudflare_require_no_lb(client,cfg,creds).await?;
+    Ok(state)
+}
+fn cloudflare_create_body(cfg:&Config,typ:&str,target:&str)->Result<Value>{
+    ensure!(record_matches(typ,target)&&!(typ=="CNAME"&&cloudflare_tunnel(target)),"Cloudflare 新记录目标无效或为 Tunnel");
+    Ok(json!({"name":cfg.domain,"type":typ,"content":target,"ttl":NEW_DNS_TTL_SECONDS,"proxied":false}))
+}
+fn cloudflare_created(cfg:&Config,typ:&str,target:&str,value:&Value,trace:String)->Result<DnsCreated>{
+    ensure!(value["success"]==true,"Cloudflare 未确认 DNS 创建");
+    let row=value.get("result").ok_or_else(||anyhow!("Cloudflare 创建响应缺少记录"))?;
+    let record_id=row["id"].as_str().ok_or_else(||anyhow!("Cloudflare 创建未返回记录 ID，须核对云端状态"))?.to_ascii_lowercase();
+    let mut bound=cfg.clone();
+    bound.record_id=record_id.clone();
+    let observed=cloudflare_record(&bound,row,trace.clone())?;
+    ensure!(observed.record_type==typ&&observed.target==target&&row["ttl"].as_u64()==Some(NEW_DNS_TTL_SECONDS),
+        "Cloudflare 返回的 DNS 创建结果与请求不符，须核对云端状态");
+    Ok(DnsCreated{record_id,request_id:trace})
+}
+pub(super) async fn create_dns(client:&Client,cfg:&Config,creds:&Credentials,typ:&str,target:&str)->Result<DnsCreated>{
+    let body=cloudflare_create_body(cfg,typ,target)?;
+    let response=client.post(provider_transport_url(cloudflare_url(cfg))).bearer_auth(&creds.secret_key).json(&body).send().await.map_err(transport_error)?;
+    let trace=header_value(&response,"cf-ray");
+    cloudflare_created(cfg,typ,target,&json_response(response,"Cloudflare DNS").await?,trace)
+}
+
 async fn cloudflare_read(client:&Client,config:&Config,creds:&Credentials)->Result<Observed>{
-    let r=client.get(cloudflare_url(config)).query(&[("name.exact",config.domain.as_str()),("per_page","100"),("include_shadow_metadata","true")]).bearer_auth(&creds.secret_key).send().await.map_err(transport_error)?;
+    let plain=config.provider==Provider::CloudflareDns;
+    let mut request=client.get(provider_transport_url(cloudflare_url(config))).query(&[("name.exact",config.domain.as_str()),("per_page","100"),("include_shadow_metadata","true")]).bearer_auth(&creds.secret_key);
+    if plain{request=request.query(&[("page","1")]);}
+    let r=request.send().await.map_err(transport_error)?;
     let trace=header_value(&r,"cf-ray");
-    cloudflare_list(config,&json_response(r,"Cloudflare").await?,trace)
+    let observed=cloudflare_list(config,&json_response(r,"Cloudflare").await?,trace)?;
+    if plain{cloudflare_require_no_lb(client,config,creds).await?;}
+    Ok(observed)
 }
 fn cloudflare_payload(config:&Config,target:&str,old:&Observed)->Value{
     if config.provider==Provider::CloudflareDns{json!({"content":target})}else{json!({"type":old.record_type,"content":target,"proxied":true})}
@@ -98,13 +211,18 @@ async fn cloudflare_write(client:&Client,config:&Config,creds:&Credentials,targe
     ensure!(old.record_type!="CNAME" || !cloudflare_tunnel(target),"目标源站不能指向 Cloudflare Tunnel");
     let id=old.metadata.get("id").and_then(Value::as_str).ok_or_else(||anyhow!("缺少 Cloudflare 记录 ID"))?;
     ensure!(id.len()==32&&id.bytes().all(|b|b.is_ascii_hexdigit()),"Cloudflare DNS 记录 ID 无效");
+    let expected_ttl=if config.provider==Provider::CloudflareDns{
+        Some(old.metadata["ttl"].as_u64().filter(|n|*n==1||(30..=86_400).contains(n))
+            .ok_or_else(||anyhow!("Cloudflare 记录缺少有效的原 TTL，拒绝修改"))?)
+    }else{None};
     let body=cloudflare_payload(config,target,old);
-    let r=client.patch(format!("{}/{id}",cloudflare_url(config))).query(&[("include_shadow_metadata","true")]).bearer_auth(&creds.secret_key).json(&body).send().await.map_err(transport_error)?;
+    let r=client.patch(provider_transport_url(format!("{}/{id}",cloudflare_url(config)))).query(&[("include_shadow_metadata","true")]).bearer_auth(&creds.secret_key).json(&body).send().await.map_err(transport_error)?;
     let trace=header_value(&r,"cf-ray");
     let v=json_response(r,"Cloudflare").await?;
     ensure!(v.get("success").and_then(Value::as_bool)==Some(true),"Cloudflare API 修改未成功");
     let actual=cloudflare_record(config,v.get("result").ok_or_else(||anyhow!("Cloudflare 响应缺少修改后的记录"))?,trace.clone())?;
     ensure!(actual.target==canonical_target(target)&&actual.metadata.get("id")==old.metadata.get("id"),"Cloudflare 返回的记录与切换请求不符");
+    ensure!(expected_ttl.is_none_or(|ttl|actual.metadata["ttl"].as_u64()==Some(ttl)),"Cloudflare 修改返回的 TTL 与原 TTL 不符，须核对云端状态");
     Ok(trace)
 }
 
@@ -121,7 +239,7 @@ async fn huawei_request(client:&Client,config:&Config,creds:&Credentials,method:
     let auth=huawei_signature(method.as_str(),&path,&query,&body,creds,&date);
     let mut url=format!("https://{HUAWEI_HOST}{path}");
     if !query.is_empty(){url.push('?');url.push_str(&query);}
-    client.request(method,url).header("content-type","application/json").header("host",HUAWEI_HOST).header("x-sdk-date",date).header("authorization",auth).body(body).send().await.map_err(transport_error)
+    client.request(method,provider_transport_url(url)).header("content-type","application/json").header("host",HUAWEI_HOST).header("x-sdk-date",date).header("authorization",auth).body(body).send().await.map_err(transport_error)
 }
 fn huawei_origin(config:&Config,value:&Value,trace:String)->Result<Observed>{
     let cfg=value.get("configs").ok_or_else(||anyhow!("华为云 CDN 响应缺少 configs"))?;
@@ -235,19 +353,35 @@ fn bunny_payload(target:&str,old:&Observed,port:Option<u16>)->Result<Value>{
 }
 fn bunny_url(config:&Config)->String{format!("https://api.bunny.net/pullzone/{}",config.record_id)}
 async fn bunny_read(client:&Client,config:&Config,creds:&Credentials)->Result<Observed>{
-    let r=client.get(bunny_url(config)).header("AccessKey",&creds.secret_key).send().await.map_err(transport_error)?;
+    let r=client.get(provider_transport_url(bunny_url(config))).header("AccessKey",&creds.secret_key).send().await.map_err(transport_error)?;
     let trace=header_value(&r,"x-request-id");
     bunny_origin(config,&json_response(r,"bunny.net").await?,trace)
 }
+// Verify the whole route returned by Update Pull Zone. Merely seeing the
+// requested hostname is insufficient: an unexpected scheme, inherited port,
+// or encoded path can direct requests to a different origin resource.
+fn bunny_response_path(raw:&str)->Result<&str>{
+    let (_,authority_and_path)=raw.split_once("://").ok_or_else(||anyhow!("bunny.net 返回的源站 URL 格式无效"))?;
+    Ok(authority_and_path.find('/').map_or("/",|start|&authority_and_path[start..]))
+}
+fn bunny_confirm_update(config:&Config,expected:&Value,response:&Value,trace:String)->Result<String>{
+    let actual=bunny_origin(config,response,trace.clone())?;
+    let expected_raw=expected["OriginUrl"].as_str().ok_or_else(||anyhow!("缺少待确认的 bunny.net 源站 URL"))?;
+    let actual_raw=actual.metadata["OriginUrl"].as_str().ok_or_else(||anyhow!("缺少 bunny.net 返回的源站 URL"))?;
+    let want=bunny_origin_url(expected_raw)?;
+    let got=bunny_origin_url(actual_raw)?;
+    ensure!(actual.target==canonical_target(&url_host(&want)?),"bunny.net 返回的源站与请求不符");
+    ensure!(got.scheme()==want.scheme(),"bunny.net 返回的回源协议与请求不符");
+    ensure!(got.port_or_known_default()==want.port_or_known_default(),"bunny.net 返回的源站端口与请求不符");
+    ensure!(bunny_response_path(actual_raw)?==bunny_response_path(expected_raw)?,"bunny.net 返回的源站路径与请求不符");
+    Ok(trace)
+}
 async fn bunny_write(client:&Client,config:&Config,creds:&Credentials,target:&str,old:&Observed)->Result<String>{
     let port=config.by_target(target).and_then(|o|o.upstream_ports.port);
-    let r=client.post(bunny_url(config)).header("AccessKey",&creds.secret_key).json(&bunny_payload(target,old,port)?).send().await.map_err(transport_error)?;
+    let body=bunny_payload(target,old,port)?;
+    let r=client.post(provider_transport_url(bunny_url(config))).header("AccessKey",&creds.secret_key).json(&body).send().await.map_err(transport_error)?;
     let trace=header_value(&r,"x-request-id");
-    let v=json_response(r,"bunny.net").await?;
-    let actual=bunny_origin(config,&v,trace.clone())?;
-    ensure!(actual.target==canonical_target(target),"bunny.net 返回的源站与请求不符");
-    if let Some(port)=port{ensure!(bunny_observed_port(&actual)?==port,"bunny.net 返回的源站端口与请求不符");}
-    Ok(trace)
+    bunny_confirm_update(config,&body,&json_response(r,"bunny.net").await?,trace)
 }
 
 pub(super) const AWS_HOST:&str="cloudfront.amazonaws.com";
@@ -276,7 +410,7 @@ async fn aws_request(client:&Client,config:&Config,creds:&Credentials,method:Met
     if method==Method::PUT{headers.insert("content-type".into(),"application/xml".into());}
     if let Some(tag)=etag{headers.insert("if-match".into(),tag.into());}
     let auth=aws_sign(method.as_str(),&path,&headers,&body,creds,&date);
-    let mut req=client.request(method,format!("https://{AWS_HOST}{path}")).header("authorization",auth);
+    let mut req=client.request(method,provider_transport_url(format!("https://{AWS_HOST}{path}"))).header("authorization",auth);
     for (k,v) in headers {req=req.header(k.as_str(),v);}
     req.body(body).send().await.map_err(transport_error)
 }
@@ -388,8 +522,12 @@ mod tests{
     fn cloudflare_dns_only_preserves_record_attributes(){
         let mut c=crate::tests::config();c.provider=Provider::CloudflareDns;c.zone_id="a".repeat(32);c.record_id="b".repeat(32);
         let mut row=json!({"id":c.record_id,"name":c.domain,"type":"A","content":"192.0.2.1","proxied":false,"ttl":120,"comment":"keep","tags":["env:prod"]});
-        let old=cloudflare_list(&c,&json!({"success":true,"result":[row.clone()],"result_info":{"total_pages":1,"total_count":1}}),"req".into()).unwrap();
+        let old=cloudflare_list(&c,&json!({"success":true,"result":[row.clone()],"result_info":{"page":1,"total_pages":1,"total_count":1}}),"req".into()).unwrap();
         assert_eq!(old.target,"192.0.2.1");
+        assert_eq!(old.metadata["ttl"],120);
+        for bad in [json!(null),json!({"page":1,"total_count":"1"}),json!({"page":1,"total_count":1,"total_pages":2}),json!({"page":1,"total_count":1,"count":null})]{
+            assert!(cloudflare_list(&c,&json!({"success":true,"result":[row.clone()],"result_info":bad}),String::new()).is_err());
+        }
         assert_eq!(cloudflare_payload(&c,"192.0.2.2",&old),json!({"content":"192.0.2.2"}));
         row["proxied"]=json!(true);
         assert!(cloudflare_record(&c,&row,String::new()).is_err());
@@ -405,16 +543,16 @@ mod tests{
         let mut c=crate::tests::config();c.provider=Provider::CloudflareDns;c.zone_id="a".repeat(32);c.record_id="b".repeat(32);c.dns_record_type="A".into();
         let a=json!({"id":"b".repeat(32),"name":c.domain,"type":"A","content":"192.0.2.1","proxied":false});
         let aaaa=json!({"id":"c".repeat(32),"name":c.domain,"type":"AAAA","content":"2001:db8::1","proxied":false});
-        let rows=json!({"success":true,"result":[a.clone(),aaaa.clone()]});
+        let rows=json!({"success":true,"result_info":{"page":1,"total_count":2},"result":[a.clone(),aaaa.clone()]});
         assert_eq!(cloudflare_list(&c,&rows,String::new()).unwrap().record_type,"A");
         let mut proxied=rows.clone();proxied["result"][1]["proxied"]=json!(true);
         assert!(cloudflare_list(&c,&proxied,String::new()).is_err());
-        let dup=json!({"success":true,"result":[a.clone(),a.clone(),aaaa.clone()]});
+        let dup=json!({"success":true,"result_info":{"page":1,"total_count":3},"result":[a.clone(),a.clone(),aaaa.clone()]});
         assert!(cloudflare_list(&c,&dup,String::new()).is_err());
         c.record_id="c".repeat(32);c.dns_record_type="AAAA".into();
         for (i,o) in c.origins.iter_mut().enumerate(){o.target=format!("2001:db8::{}",i+1);}
         assert_eq!(cloudflare_list(&c,&rows,String::new()).unwrap().target,"2001:db8::1");
-        let conflict=json!({"success":true,"result":[a,aaaa,{"name":c.domain,"type":"CNAME","content":"other.example.net"}]});
+        let conflict=json!({"success":true,"result_info":{"page":1,"total_count":3},"result":[a,aaaa,{"name":c.domain,"type":"CNAME","content":"other.example.net"}]});
         assert!(cloudflare_list(&c,&conflict,String::new()).is_err());
     }
     #[test]
@@ -424,7 +562,7 @@ mod tests{
         let a=json!({"id":"b".repeat(32),"name":c.domain,"type":"A","content":"8.8.8.8","proxied":false,"ttl":120});
         let other=json!({"id":"d".repeat(32),"name":c.domain,"type":"A","content":"1.1.1.1","proxied":false,"ttl":300});
         let aaaa=json!({"id":"c".repeat(32),"name":c.domain,"type":"AAAA","content":"2606:4700::1111","proxied":false,"ttl":120});
-        let both=json!({"success":true,"result":[a.clone(),other.clone(),aaaa.clone()]});
+        let both=json!({"success":true,"result_info":{"page":1,"total_count":3},"result":[a.clone(),other.clone(),aaaa.clone()]});
         assert!(cloudflare_list(&c,&both,String::new()).is_err());
         c.allow_overwrite=true;
         let observed=cloudflare_list(&c,&both,String::new()).unwrap();
@@ -432,7 +570,7 @@ mod tests{
         assert_eq!(cloudflare_payload(&c,"8.8.4.4",&observed),json!({"content":"8.8.4.4"}));
         let mut proxied=both.clone();proxied["result"][1]["proxied"]=json!(true);
         assert!(cloudflare_list(&c,&proxied,String::new()).is_err());
-        let dup=json!({"success":true,"result":[a.clone(),a,other,aaaa.clone()]});
+        let dup=json!({"success":true,"result_info":{"page":1,"total_count":4},"result":[a.clone(),a,other,aaaa.clone()]});
         assert!(cloudflare_list(&c,&dup,String::new()).is_err());
         let key4=c.resource_key();c.record_id="c".repeat(32);c.ddns.as_mut().unwrap().family=crate::ddns::Family::Ipv6;
         assert_ne!(key4,c.resource_key());
@@ -545,6 +683,71 @@ mod tests{
             assert!(bunny_payload("127.1",&old,None).is_err());
         }
     }
+    #[test]
+    fn cloudflare_new_dns_absence_requires_exact_complete_list_and_no_conflicts(){
+        let mut c=crate::tests::config();c.provider=Provider::CloudflareDns;c.record_id.clear();
+        let lookup=|rows:Vec<Value>,total:u64|json!({"success":true,"result_info":{"page":1,"total_pages":1,"total_count":total},"result":rows});
+        assert!(matches!(cloudflare_provision_result(&c,"A",&lookup(vec![],0),String::new()).unwrap(),DnsLookup::Absent));
+        for malformed in [lookup(vec![],1),json!({"success":true,"result":[]}),json!({"success":false,"result":[]}),json!({"success":true,"result":[],"result_info":{"page":1,"total_count":0,"total_pages":2}})]{
+            assert!(cloudflare_provision_result(&c,"A",&malformed,String::new()).is_err());
+        }
+        let row=json!({"id":"a".repeat(32),"name":c.domain,"type":"A","content":"192.0.2.1","proxied":false,"ttl":180});
+        let state=cloudflare_provision_result(&c,"A",&lookup(vec![row.clone()],1),String::new()).unwrap();
+        assert!(matches!(state,DnsLookup::Found{record_id,..} if record_id=="a".repeat(32)));
+        let mut aaaa=row.clone();aaaa["id"]=json!("b".repeat(32));aaaa["type"]=json!("AAAA");aaaa["content"]=json!("2001:db8::1");
+        assert!(matches!(cloudflare_provision_result(&c,"A",&lookup(vec![aaaa.clone()],1),String::new()).unwrap(),DnsLookup::Absent));
+        aaaa["proxied"]=json!(true);
+        assert!(cloudflare_provision_result(&c,"A",&lookup(vec![aaaa],1),String::new()).is_err());
+        let mut cname=row.clone();cname["type"]=json!("CNAME");cname["content"]=json!("elsewhere.example.net");
+        assert!(cloudflare_provision_result(&c,"A",&lookup(vec![cname],1),String::new()).is_err());
+        assert!(cloudflare_no_lb(&c,&json!({"success":true,"result":[]})).is_ok());
+        assert!(cloudflare_no_lb(&c,&json!({"success":true,"result":[{"name":c.domain}]})).is_err());
+        assert!(cloudflare_no_lb(&c,&json!({"success":false,"result":[]})).is_err());
+        c.record_id="b".repeat(32);
+        assert!(cloudflare_provision_result(&c,"A",&lookup(vec![row],1),String::new()).is_err());
+    }
+    #[test]
+    fn cloudflare_create_returns_validated_identity_and_fixed_ttl(){
+        let mut c=crate::tests::config();c.provider=Provider::CloudflareDns;c.record_id="b".repeat(32);
+        let body=cloudflare_create_body(&c,"A","192.0.2.2").unwrap();
+        assert_eq!(body,json!({"name":c.domain,"type":"A","content":"192.0.2.2","ttl":600,"proxied":false}));
+        assert!(cloudflare_create_body(&c,"CNAME","app.cfargotunnel.com").is_err());
+        let mut ack=json!({"success":true,"result":{"id":"a".repeat(32),"name":c.domain,"type":"A","content":"192.0.2.2","ttl":600,"proxied":false}});
+        let created=cloudflare_created(&c,"A","192.0.2.2",&ack,"trace".into()).unwrap();
+        assert_eq!(created.record_id,"a".repeat(32));assert_eq!(created.request_id,"trace");
+        ack["result"]["ttl"]=json!(60);
+        assert!(cloudflare_created(&c,"A","192.0.2.2",&ack,String::new()).is_err());
+        ack["result"]["ttl"]=json!(600);ack["result"]["id"]=json!("");
+        assert!(cloudflare_created(&c,"A","192.0.2.2",&ack,String::new()).is_err());
+    }
+    #[test]
+    fn bunny_write_confirms_scheme_inherited_port_and_raw_path(){
+        let mut c=crate::tests::config();c.record_id="42".into();
+        let old=bunny_origin(&c,&json!({"Id":42,"OriginType":0,"Enabled":true,"Hostnames":[{"Value":c.domain}],"OriginUrl":"https://origin.example.net:8443/tenant/a%2Fb"}),String::new()).unwrap();
+        let body=bunny_payload("backup.example.net",&old,None).unwrap();
+        assert_eq!(body["OriginUrl"],"https://backup.example.net:8443/tenant/a%2Fb");
+        let response=|url:&str|json!({"Id":42,"OriginType":0,"Enabled":true,"Hostnames":[{"Value":c.domain}],"OriginUrl":url});
+        assert_eq!(bunny_confirm_update(&c,&body,&response("https://backup.example.net:8443/tenant/a%2Fb"),"fixture".into()).unwrap(),"fixture");
+        for url in [
+            "http://backup.example.net:8443/tenant/a%2Fb",
+            "https://backup.example.net/tenant/a%2Fb",
+            "https://backup.example.net:8443/tenant/a/b",
+            "https://backup.example.net:8443/other",
+        ]{
+            let replay=response(url);
+            assert_eq!(bunny_origin(&c,&replay,String::new()).unwrap().target,"backup.example.net");
+            assert!(bunny_confirm_update(&c,&body,&replay,String::new()).is_err(),"{url}");
+        }
+    }
+    #[test]
+    fn bunny_write_tolerates_only_semantically_equal_default_authority_formatting(){
+        let mut c=crate::tests::config();c.record_id="42".into();
+        let body=json!({"OriginUrl":"HTTPS://backup.example.net:443"});
+        let mut response=json!({"Id":42,"OriginType":0,"Enabled":true,"Hostnames":[{"Value":c.domain}],"OriginUrl":"https://backup.example.net/"});
+        assert!(bunny_confirm_update(&c,&body,&response,String::new()).is_ok());
+        response["OriginUrl"]=json!("https://backup.example.net:80/");
+        assert!(bunny_confirm_update(&c,&body,&response,String::new()).is_err());
+    }
     const CF_XML:&str=r#"<?xml version="1.0" encoding="UTF-8"?><DistributionConfig xmlns="http://cloudfront.amazonaws.com/doc/2020-05-31/"><CallerReference>original</CallerReference><Aliases><Quantity>1</Quantity><Items><CNAME>www.example.com</CNAME></Items></Aliases><Origins><Quantity>1</Quantity><Items><Origin><Id>backend</Id><DomainName>origin.example.net</DomainName><OriginPath>/content</OriginPath><CustomOriginConfig><HTTPPort>80</HTTPPort><HTTPSPort>443</HTTPSPort></CustomOriginConfig></Origin></Items></Origins><OriginGroups><Quantity>0</Quantity></OriginGroups><DefaultCacheBehavior><TargetOriginId>backend</TargetOriginId></DefaultCacheBehavior><Comment>origin.example.net</Comment><Enabled>true</Enabled></DistributionConfig>"#;
     #[test]
     fn cloudfront_preserves_every_other_xml_byte(){
@@ -614,3 +817,6 @@ mod tests{
         assert_eq!(put,"AWS4-HMAC-SHA256 Credential=example/20260101/us-east-1/cloudfront/aws4_request, SignedHeaders=content-type;host;if-match;x-amz-content-sha256;x-amz-date, Signature=5f437fda6cdc6bbeef3df2fa8158bd5eed946a6ac33a7053b3687f2eac2e73b3");
     }
 }
+
+#[cfg(test)]
+mod cloudflare_contract_test;

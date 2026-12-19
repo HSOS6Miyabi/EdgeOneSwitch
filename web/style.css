@@ -65,3 +65,5 @@ header{height:auto;min-height:68px}header .row{justify-content:flex-end;flex-wra
 }
 
 [hidden]{display:none!important}
+
+[data-cdn-origin-address][aria-invalid="true"]{border-color:var(--red)}.origin-address-error{margin:0;overflow-wrap:anywhere}

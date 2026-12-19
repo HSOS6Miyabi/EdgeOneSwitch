@@ -491,3 +491,97 @@ async fn cloudflare_record_identity_migration_preserves_existing_site(){
     db.pool.close().await;
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+// A replayed poll is not another independent observation or a reason to
+// extend the continuous recovery window.
+#[test]
+fn replayed_or_out_of_order_samples_do_not_advance_streaks() {
+    let c = config();
+    let mut healthy = Health::default();
+    healthy.observe(sample(100, true, false), &c);
+    assert!(!healthy.observe(sample(100, true, false), &c));
+    assert!(!healthy.observe(sample(99, false, true), &c));
+    assert_eq!((healthy.successes, healthy.failures, healthy.good_since), (1, 0, 100));
+    assert_eq!(healthy.last.as_ref().unwrap().ts, 100);
+    assert!(!healthy.ready(&c, 100, false));
+    healthy.observe(sample(105, true, false), &c);
+    assert!(healthy.ready(&c, 105, false));
+    assert!(!healthy.ready(&c, 105, true));
+    assert!(healthy.ready(&c, 110, true));
+
+    let mut failed = Health::default();
+    failed.observe(sample(100, false, true), &c);
+    assert!(!failed.observe(sample(100, false, true), &c));
+    assert!(!failed.failed(&c, 100));
+    failed.observe(sample(105, false, true), &c);
+    assert!(failed.failed(&c, 105));
+}
+
+#[test]
+fn future_samples_are_not_fresh_enough_to_switch() {
+    let c = config();
+    let mut r = Runtime { active: Some(c.origins[0].id.clone()), ..Runtime::default() };
+    for t in [90, 95] { update(&mut r, &c, 0, t, false, true); }
+    for t in [105, 110] { update(&mut r, &c, 1, t, true, false); }
+    assert_eq!(decide(&c, &r, 100), Decision::NoHealthy);
+    assert_eq!(decide(&c, &r, 110), Decision::Switch(c.origins[1].id.clone()));
+    let mut failed = Health::default();
+    for t in [105, 110] { failed.observe(sample(t, false, true), &c); }
+    assert!(!failed.failed(&c, 100));
+    assert!(failed.failed(&c, 110));
+}
+
+
+#[test]
+fn ordinary_dns_allows_name_resolution_but_not_ambiguous_explicit_overwrite() {
+    let mut c=config();
+    c.mode=Mode::Automatic;
+    c.provider=Provider::Dnspod;
+    c.zone_id="Example.COM.".into();
+    c.origins.iter_mut().for_each(|o|o.health_url="https://www.example.com/health".into());
+    let creds=Credentials{access_id:"FIXTURE".into(),secret_key:"fixture".into()};
+    c.validate(&creds).unwrap();
+    assert!(c.record_id.is_empty());
+    assert_eq!(c.dns_write_scope().as_deref(),Some("dnspod:example.com:www.example.com:A"));
+    c.allow_overwrite=true;
+    assert!(c.validate(&creds).is_err());
+    c.record_id="42".into();
+    assert!(c.validate(&creds).is_ok());
+}
+
+#[tokio::test]
+async fn dns_scope_serializes_name_claim_and_preserves_distinct_explicit_ids() {
+    sqlx::any::install_default_drivers();
+    let db=Db::connect("sqlite","sqlite::memory:").await.unwrap();
+    let mut cfg=config();
+    cfg.mode=Mode::Automatic;
+    cfg.provider=Provider::Dnspod;
+    cfg.zone_id="example.com".into();
+    cfg.dns_record_type="A".into();
+    let site=|config:Config|Site{id:id(),config,runtime:Runtime::default(),has_credentials:true};
+    let a=site(cfg.clone());
+    let b=site(cfg.clone());
+    let (a_result,b_result)=tokio::join!(db.create(&a,"fixture"),db.create(&b,"fixture"));
+    assert_ne!(a_result.is_ok(),b_result.is_ok());
+    let mut explicit=cfg.clone();
+    explicit.allow_overwrite=true;
+    explicit.record_id="42".into();
+    assert!(db.create(&site(explicit.clone()),"fixture").await.is_err());
+    let mut other=cfg.clone();
+    other.domain="sub.example.com".into();
+    other.allow_overwrite=true;
+    other.record_id="42".into();
+    let x=site(other.clone());
+    db.create(&x,"fixture").await.unwrap();
+    other.record_id="43".into();
+    let y=site(other.clone());
+    db.create(&y,"fixture").await.unwrap();
+    assert!(db.ensure_dns_can_provision(&x.id,&x.config).await.is_err());
+    assert!(db.ensure_dns_can_provision(&y.id,&y.config).await.is_err());
+    other.record_id.clear();
+    other.allow_overwrite=false;
+    assert!(db.create(&site(other),"fixture").await.is_err());
+    assert!(db.get(&x.id).await.unwrap().is_some()&&db.get(&y.id).await.unwrap().is_some());
+    cfg.dns_record_type="AAAA".into();
+    db.create(&site(cfg),"fixture").await.unwrap();
+}

@@ -13,6 +13,37 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
+// Tests exercise real HTTP paths and payloads on a loopback mock only.
+// No environment variable or persisting endpoint override exists in production.
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_PROVIDER_BASE: String;
+}
+#[cfg(test)]
+pub(crate) async fn with_test_provider_endpoint<T>(base: String, future: impl std::future::Future<Output=T>) -> T {
+    let endpoint=url::Url::parse(&base).expect("mock endpoint must be a URL");
+    assert!(endpoint.scheme()=="http" && endpoint.host_str()==Some("127.0.0.1")
+        && endpoint.port().is_some() && endpoint.path()=="/"
+        && endpoint.username().is_empty() && endpoint.password().is_none()
+        && endpoint.query().is_none() && endpoint.fragment().is_none(),
+        "provider test endpoint must be plain HTTP on 127.0.0.1 with an explicit port");
+    TEST_PROVIDER_BASE.scope(base.trim_end_matches('/').to_owned(),future).await
+}
+fn provider_transport_url(url: impl Into<String>) -> String {
+    let url=url.into();
+    #[cfg(test)]
+    {
+        return TEST_PROVIDER_BASE.try_with(|base| {
+            let parsed=url::Url::parse(&url).expect("valid provider endpoint");
+            let mut local=format!("{base}{}",parsed.path());
+            if let Some(query)=parsed.query(){local.push('?');local.push_str(query);}
+            local
+        }).unwrap_or_else(|_| "file:///provider-network-disabled-in-tests".to_owned());
+    }
+    #[cfg(not(test))]
+    { url }
+}
+
 const RFC3986: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'~');
 fn sha(data: &[u8]) -> String { hex::encode(Sha256::digest(data)) }
 fn mac(key: &[u8], data: &[u8]) -> Vec<u8> {
@@ -40,10 +71,10 @@ fn tc3_authorization(host: &str, action: &str, body: &str, creds: &Credentials, 
     format!("TC3-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed}, Signature={}",creds.access_id,hex::encode(mac(&secret_sign,to_sign.as_bytes())))
 }
 async fn tencent(client: &Client, creds: &Credentials, action: &str, body: Value) -> Result<Value> {
-    let (host,version)=if matches!(action,"DescribeDomainList"|"DescribeRecordList"|"ModifyRecordFields") {("dnspod.tencentcloudapi.com","2021-03-23")}else if matches!(action,"DescribeDomains"|"DescribeDomainsConfig"|"UpdateDomainConfig") {("cdn.tencentcloudapi.com","2018-06-06")}else{("teo.tencentcloudapi.com","2022-09-01")};
+    let (host,version)=if matches!(action,"DescribeDomainList"|"DescribeRecordList"|"ModifyRecordFields"|"CreateRecord") {("dnspod.tencentcloudapi.com","2021-03-23")}else if matches!(action,"DescribeDomains"|"DescribeDomainsConfig"|"UpdateDomainConfig") {("cdn.tencentcloudapi.com","2018-06-06")}else{("teo.tencentcloudapi.com","2022-09-01")};
     let body = serde_json::to_string(&body)?; let time = Utc::now();
     let auth = tc3_authorization(host,action,&body,creds,time);
-    let response = client.post(format!("https://{host}/")).header("content-type","application/json; charset=utf-8")
+    let response = client.post(provider_transport_url(format!("https://{host}/"))).header("content-type","application/json; charset=utf-8")
         .header("host",host).header("x-tc-action",action).header("x-tc-version",version).header("x-tc-timestamp",time.timestamp().to_string()).header("authorization",auth).body(body).send().await.map_err(transport_error)?;
     let status = response.status(); let mut v: Value = response.json().await.map_err(|_| anyhow!("腾讯云 API 返回无效的 JSON（HTTP {}）",status.as_u16()))?;
     let payload = v.get_mut("Response").ok_or_else(|| anyhow!("腾讯云 API 响应缺少 Response"))?;
@@ -68,7 +99,7 @@ async fn alibaba(client: &Client, config: &Config, creds: &Credentials, method: 
         ("x-acs-content-sha256".into(),sha(b"")),("x-acs-date".into(),Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()),("x-acs-signature-nonce".into(),uuid::Uuid::new_v4().to_string()),
     ]);
     let auth = acs3_authorization(method.as_str(),&query,&headers,creds);
-    let mut request = client.request(method,format!("https://{host}/?{query}")).header("accept","application/json").header("authorization",auth);
+    let mut request = client.request(method,provider_transport_url(format!("https://{host}/?{query}"))).header("accept","application/json").header("authorization",auth);
     for (k,v) in headers { request = request.header(k.as_str(),v); }
     let response = request.send().await.map_err(transport_error)?; let status = response.status();
     let value: Value = response.json().await.map_err(|_| anyhow!("阿里云 API 返回无效的 JSON（HTTP {}）",status.as_u16()))?;
@@ -79,6 +110,142 @@ async fn alibaba(client: &Client, config: &Config, creds: &Credentials, method: 
 }
 #[derive(Debug, Clone)]
 pub struct Observed { pub target: String, pub record_type: String, pub request_id: String, pub metadata: Value }
+
+/// Absent is a positive result from a complete scoped listing, never an API failure.
+#[derive(Debug)]
+pub enum DnsLookup {
+    Found { record_id: String, observed: Observed },
+    Absent,
+}
+
+#[derive(Debug)]
+pub struct DnsCreated {
+    pub record_id: String,
+    pub request_id: String,
+}
+
+/// Portable default for new records only. Existing records keep their TTL.
+pub const NEW_DNS_TTL_SECONDS: u64 = 600;
+
+fn compatible_dns_owner(desired: &str, present: &str, zone_apex: bool) -> bool {
+    desired == present
+        || (matches!(desired, "A" | "AAAA")
+            && (matches!(present, "A" | "AAAA" | "CAA" | "MX" | "TXT" | "SRV" | "TLSA" | "SSHFP")
+                || (zone_apex && matches!(present, "NS" | "SOA"))))
+}
+
+fn scoped_dns_identity(cfg: &Config, rows: Vec<(String, Observed)>) -> Result<DnsLookup> {
+    if rows.is_empty() {
+        return Ok(DnsLookup::Absent);
+    }
+    let mut ids = std::collections::HashSet::new();
+    for (id, _) in &rows {
+        ensure!(ids.insert(id.to_ascii_lowercase()), "供应商返回重复 DNS 记录 ID");
+    }
+    let matches_id = |id: &str| {
+        if cfg.provider == Provider::CloudflareDns {
+            id.eq_ignore_ascii_case(&cfg.record_id)
+        } else {
+            id == cfg.record_id
+        }
+    };
+    let (record_id, observed) = if rows.len() == 1 {
+        let (id, observed) = rows.into_iter().next().unwrap();
+        ensure!(cfg.record_id.is_empty() || matches_id(&id), "同名同类型记录与配置的 ID 不符");
+        (id, observed)
+    } else {
+        ensure!(!cfg.record_id.is_empty() && cfg.overwrites_selected_dns(), "同名同类型存在多条记录，不能自动选择");
+        rows.into_iter().find(|(id, _)| matches_id(id)).ok_or_else(|| anyhow!("未找到配置中指定的 DNS 记录 ID"))?
+    };
+    Ok(DnsLookup::Found { record_id, observed })
+}
+
+fn dns_lookup_type(cfg: &Config) -> Result<&'static str> {
+    ensure!(cfg.provider.dns_only(), "仅纯 DNS 供应商支持 DNS 记录查找或创建");
+    ensure!(crate::model::valid_target(&cfg.domain) && cfg.domain.parse::<std::net::IpAddr>().is_err(), "DNS 名称无效");
+    let typ = match cfg.dns_type() {
+        Some("A") => "A",
+        Some("AAAA") => "AAAA",
+        Some("CNAME") => "CNAME",
+        _ => bail!("仅支持 A、AAAA 或 CNAME"),
+    };
+    ensure!(cfg.managed_origins().all(|o| crate::model::dns_target_type(&o.target) == Some(typ) && canonical_target(&o.target) != cfg.domain), "DNS 候选值不符合所选记录类型");
+    Ok(typ)
+}
+
+fn dns_create_target(cfg: &Config, raw: &str) -> Result<(&'static str, String)> {
+    let typ = dns_lookup_type(cfg)?;
+    let target = canonical_target(raw);
+    ensure!(crate::model::dns_target_type(&target) == Some(typ) && target != cfg.domain, "DNS 新记录值不符合类型或指向自身");
+    if cfg.mode == crate::model::Mode::Ddns {
+        ensure!(cfg.ddns.as_ref().is_some_and(|d| target.parse().is_ok_and(|ip| d.accepts(ip))), "DDNS 地址不符合配置");
+    } else {
+        ensure!(cfg.by_target(&target).is_some(), "DNS 新记录目标不在已配置候选中");
+    }
+    Ok((typ, target))
+}
+
+pub async fn lookup_dns(client: &Client, cfg: &Config, creds: &Credentials) -> Result<DnsLookup> {
+    let typ = dns_lookup_type(cfg)?;
+    creds.validate_for(cfg.provider)?;
+    if cfg.provider == Provider::CloudflareDns {
+        extended::lookup_dns(client, cfg, creds, typ).await
+    } else {
+        dns::lookup_dns(client, cfg, creds, typ).await
+    }
+}
+
+/// Execute at most one create request after refreshing the absence proof.
+/// Transport errors or unparseable replies are not signals to retry writes.
+pub async fn create_dns(client: &Client, cfg: &Config, creds: &Credentials, target: &str) -> Result<DnsCreated> {
+    create_dns_if(client,cfg,creds,target,||true).await?
+        .ok_or_else(||anyhow!("DNS create deferred before sending"))
+}
+
+/// A missing result means the readiness guard declined before any mutation.
+/// Errors may have followed a write and must not automatically authorize retry.
+pub async fn create_dns_if(
+    client:&Client,cfg:&Config,creds:&Credentials,target:&str,still_ready:impl Fn()->bool,
+)->Result<Option<DnsCreated>> {
+    let (typ, target) = dns_create_target(cfg, target)?;
+    if !still_ready() {return Ok(None)}
+    after_dns_absence(lookup_dns(client, cfg, creds), || async {
+        if !still_ready() {return Ok(None)}
+        if cfg.provider == Provider::CloudflareDns {
+            extended::create_dns(client, cfg, creds, typ, &target).await.map(Some)
+        } else {
+            dns::create_dns(client, cfg, creds, typ, &target).await.map(Some)
+        }
+    }).await
+}
+
+async fn after_dns_absence<L, W, T>(lookup: L, create: impl FnOnce() -> W) -> Result<T>
+where
+    L: std::future::Future<Output = Result<DnsLookup>>,
+    W: std::future::Future<Output = Result<T>>,
+{
+    ensure!(matches!(lookup.await?, DnsLookup::Absent), "云端已有该 DNS 记录，拒绝创建重复记录");
+    create().await
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn creation_is_never_sent_with_failed_or_occupied_lookup() {
+    use std::{cell::Cell, future::ready};
+    let writes = Cell::new(0);
+    let create = || {
+        writes.set(writes.get() + 1);
+        ready(Ok(DnsCreated { record_id:"fixture".into(), request_id:"trace".into() }))
+    };
+    for cause in ["HTTP 403","timeout","incomplete listing","unknown provider response"] {
+        assert!(after_dns_absence(ready(Err(anyhow!("{cause}"))),create).await.is_err());
+    }
+    let observed=Observed { target:"192.0.2.1".into(),record_type:"A".into(),request_id:String::new(),metadata:json!({}) };
+    assert!(after_dns_absence(ready(Ok(DnsLookup::Found { record_id:"fixture".into(),observed })),create).await.is_err());
+    assert_eq!(writes.get(),0);
+    assert_eq!(after_dns_absence(ready(Ok(DnsLookup::Absent)),create).await.unwrap().record_id,"fixture");
+    assert_eq!(writes.get(),1);
+}
 
 fn esa_type_matches(rtype:&str,target:&str)->bool{
     let ip=target.parse::<std::net::IpAddr>();
@@ -207,6 +374,14 @@ fn tencent_cdn_payload(config:&Config,target:&str,observed:&Observed)->Result<Va
     if !config.origin_host.is_empty(){origin["ServerName"]=json!(config.origin_host);}
     Ok(json!({"Domain":config.domain,"Origin":origin}))
 }
+// Alibaba permits IPv6 IP origins only alongside IPv4 and with IPv6
+// origin fetch enabled. This adapter replaces a single origin.
+fn alibaba_cdn_single_target(target:&str)->Result<()> {
+    ensure!(crate::model::valid_target(target),"阿里云 CDN 源站格式无效");
+    ensure!(!target.parse::<std::net::IpAddr>().is_ok_and(|ip|ip.is_ipv6()),
+        "阿里云经典 CDN 不允许单个纯 IPv6 源站；请选择 IPv4 或域名，或在控制台配置可用 IPv4+IPv6 多源");
+    Ok(())
+}
 fn validate_alibaba_cdn(config:&Config,value:&Value)->Result<Observed>{
     let row=value.get("GetDomainDetailModel").ok_or_else(||anyhow!("阿里云 CDN 缺少域名配置"))?;
     ensure!(row.get("DomainName").and_then(Value::as_str).is_some_and(|s|canonical_target(s)==config.domain),"阿里云 CDN 域名与配置不符");
@@ -216,7 +391,8 @@ fn validate_alibaba_cdn(config:&Config,value:&Value)->Result<Observed>{
     ensure!(matches!(typ,"ipaddr"|"domain"),"阿里云 CDN 仅支持普通 IP 或域名源站");
     ensure!(src.get("Enabled").and_then(Value::as_str).is_none_or(|v|v=="online"),"阿里云 CDN 源站未启用");
     let raw=src.get("Content").and_then(Value::as_str).ok_or_else(||anyhow!("阿里云 CDN 缺少源站地址"))?;
-    ensure!(crate::model::valid_target(raw),"阿里云 CDN 源站格式无效");
+    alibaba_cdn_single_target(raw)?;
+    for candidate in config.managed_origins(){alibaba_cdn_single_target(&candidate.target)?;}
     ensure!((typ=="ipaddr")==raw.parse::<std::net::IpAddr>().is_ok(),"阿里云 CDN 源站类型与地址不符");
     alibaba_cdn_settings(src)?;
     Ok(Observed{target:canonical_target(raw),record_type:typ.into(),request_id:request_id(value)?,metadata:src.clone()})
@@ -229,6 +405,7 @@ fn alibaba_cdn_settings(src:&Value)->Result<(u64,&str,&str)>{
     Ok((port,priority,weight))
 }
 fn alibaba_cdn_sources(config:&Config,target:&str,observed:&Observed)->Result<Value>{
+    alibaba_cdn_single_target(target)?;
     let (original_port,priority,weight)=alibaba_cdn_settings(&observed.metadata)?;
     let port=config.by_target(target).and_then(|o|o.upstream_ports.port).map(u64::from).unwrap_or(original_port);
     let typ=if target.parse::<std::net::IpAddr>().is_ok(){"ipaddr"}else{"domain"};
@@ -552,3 +729,6 @@ mod tests {
         assert_eq!(got.rsplit_once('=').unwrap().1,"0b5a88062b19a2f73e789305696cdc3394997ac0db0e35cd58e5e422cfc2b571");
     }
 }
+
+#[cfg(test)]
+mod alidns_http_fixture;

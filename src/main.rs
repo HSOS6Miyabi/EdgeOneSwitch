@@ -81,7 +81,7 @@ fn environment_database()->Result<Option<(String,String)>>{
 async fn setup(State(a):State<Arc<App>>,h:HeaderMap,Json(i):Json<Setup>)->Result<Response,ApiError>{csrf(&h)?;let _g=a.setup_lock.lock().await;if a.db.read().await.is_some(){return Err(ApiError(StatusCode::CONFLICT,"已完成初始化".into()))}
     if !constant_eq(&i.token,a.setup_token.lock().await.as_str()){return Err(ApiError(StatusCode::FORBIDDEN,"初始化令牌无效".into()))}ensure!((12..=256).contains(&i.password.len()),"管理员密码须为 12–256 字节");
     let (kind,url)=if let Some(pair)=&a.env_db {pair.clone()}else{
-        let url=if i.db_kind=="sqlite"{format!("sqlite://{}?mode=rwc",a.data.join("monitor.sqlite").display())}else{i.db_url};
+        let url=if i.db_kind=="sqlite"{db::sqlite_setup_url(&a.data.join("monitor.sqlite"))?}else{i.db_url};
         (i.db_kind,url)
     };
     let prepared=a.prepared_db.lock().await.clone();
@@ -127,8 +127,12 @@ fn credentials(i:&SiteInput,old:Option<Credentials>)->Result<Credentials>{
     let c=Credentials{access_id:if i.config.provider.token_auth(){String::new()}else{i.access_id.trim().into()},secret_key:i.secret_key.clone()};
     c.validate_for(i.config.provider)?;Ok(c)
 }
-async fn save_new(State(a):State<Arc<App>>,h:HeaderMap,Json(mut i):Json<SiteInput>)->Api{let (user,_account)=authorize(&a,&h).await?;csrf(&h)?;let d=a.database().await?;let c=credentials(&i,None)?;i.config.validate(&c)?;validate_user_config(&user,&i.config)?;if matches!(i.config.mode,Mode::Automatic|Mode::Ddns) {let obs=engine::verify(&a,&i.config,&c).await?;if i.config.mode==Mode::Automatic{ensure!(i.config.by_target(&obs.target).is_some(),"云端当前源站不在优先级列表内");}}let id=id();let secret=if c.secret_key.is_empty(){String::new()}else{a.vault.encode_credentials(&id,&c)?};let s=Site{id:id.clone(),config:i.config,runtime:Runtime::default(),has_credentials:!secret.is_empty()};let _guard=a.site_creation_lock.lock().await;ensure!(user=="admin"||d.count_owned(&user).await?<16,"普通用户最多创建 16 个站点");d.create_owned(&s,&secret,&user).await?;Ok(Json(json!({"id":id})))}
-async fn save_existing(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>,Json(mut i):Json<SiteInput>)->Api{let (user,_account)=authorize(&a,&h).await?;csrf(&h)?;let d=a.database().await?;if d.owner(&id).await?.as_deref()!=Some(user.as_str()){return Err(site_not_found());}let lock=a.site_lock(&id).await;let _g=lock.lock().await;let (s,secret)=owned_site(&d,&id,&user).await?;ensure!(s.runtime.pending.is_none(),"正在确认云端切换，请稍后修改");let old=if secret.is_empty()||s.config.provider!=i.config.provider{None}else{Some(a.vault.decode_credentials(&id,&secret)?)};let c=credentials(&i,old)?;i.config.validate(&c)?;validate_user_config(&user,&i.config)?;if matches!(i.config.mode,Mode::Automatic|Mode::Ddns){let obs=engine::verify(&a,&i.config,&c).await?;if i.config.mode==Mode::Automatic{ensure!(i.config.by_target(&obs.target).is_some(),"云端当前源站不在优先级列表内");}}let secret=if c.secret_key.is_empty(){String::new()}else{a.vault.encode_credentials(&id,&c)?};d.update(&Site{id:id.clone(),config:i.config,runtime:Runtime{last_switch:s.runtime.last_switch,..Runtime::default()},has_credentials:!secret.is_empty()},&secret).await?;Ok(Json(json!({"id":id})))}
+async fn dns_scope_lock(a:&App,cfg:&Config)->Option<tokio::sync::OwnedMutexGuard<()>>{
+    let scope=cfg.dns_write_scope()?;
+    Some(a.site_lock(&format!("dns-scope:{scope}")).await.lock_owned().await)
+}
+async fn save_new(State(a):State<Arc<App>>,h:HeaderMap,Json(mut i):Json<SiteInput>)->Api{let (user,_account)=authorize(&a,&h).await?;csrf(&h)?;let d=a.database().await?;let c=credentials(&i,None)?;i.config.validate(&c)?;validate_user_config(&user,&i.config)?;let _scope=dns_scope_lock(&a,&i.config).await;let runtime=engine::verify_enrollment(&a,&i.config,&c,None).await?;let id=id();let secret=if c.secret_key.is_empty(){String::new()}else{a.vault.encode_credentials(&id,&c)?};let s=Site{id:id.clone(),config:i.config,runtime,has_credentials:!secret.is_empty()};let _guard=a.site_creation_lock.lock().await;ensure!(user=="admin"||d.count_owned(&user).await?<16,"普通用户最多创建 16 个站点");d.create_owned(&s,&secret,&user).await?;Ok(Json(json!({"id":id})))}
+async fn save_existing(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>,Json(mut i):Json<SiteInput>)->Api{let (user,_account)=authorize(&a,&h).await?;csrf(&h)?;let d=a.database().await?;if d.owner(&id).await?.as_deref()!=Some(user.as_str()){return Err(site_not_found());}let lock=a.site_lock(&id).await;let _g=lock.lock().await;let (s,secret)=owned_site(&d,&id,&user).await?;ensure!(s.runtime.pending.is_none(),"正在确认云端切换，请稍后修改");let old=if secret.is_empty()||s.config.provider!=i.config.provider{None}else{Some(a.vault.decode_credentials(&id,&secret)?)};let c=credentials(&i,old)?;i.config.validate(&c)?;validate_user_config(&user,&i.config)?;let _scope=dns_scope_lock(&a,&i.config).await;let runtime=engine::verify_enrollment(&a,&i.config,&c,Some((&s.config,&s.runtime))).await?;let secret=if c.secret_key.is_empty(){String::new()}else{a.vault.encode_credentials(&id,&c)?};d.update(&Site{id:id.clone(),config:i.config,runtime,has_credentials:!secret.is_empty()},&secret).await?;Ok(Json(json!({"id":id})))}
 #[derive(Deserialize)]struct Enable{enabled:bool}
 async fn enable(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>,Json(i):Json<Enable>)->Api{
     let (user,_account)=authorize(&a,&h).await?;csrf(&h)?;
@@ -173,7 +177,7 @@ async fn discover(State(a):State<Arc<App>>,h:HeaderMap,Json(i):Json<providers::D
     Ok(Json(providers::discover(&a.cloud_client,&i,&c).await?))
 }
 async fn remove(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>)->Api{let (user,_account)=authorize(&a,&h).await?;csrf(&h)?;let d=a.database().await?;if d.owner(&id).await?.as_deref()!=Some(user.as_str()){return Err(site_not_found());}let lock=a.site_lock(&id).await;let _g=lock.lock().await;let (s,_)=owned_site(&d,&id,&user).await?;ensure!(s.runtime.pending.is_none(),"正在确认云端切换，请稍后删除");d.delete(&id).await?;Ok(Json(json!({"ok":true})))}
-async fn verify(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>)->Api{let (user,_account)=authorize(&a,&h).await?;csrf(&h)?;let d=a.database().await?;let (s,secret)=owned_site(&d,&id,&user).await?;ensure!(!secret.is_empty(),"尚未配置云平台凭据");let c=a.vault.decode_credentials(&id,&secret)?;let obs=engine::verify(&a,&s.config,&c).await?;Ok(Json(json!({"target":obs.target,"record_type":obs.record_type,"request_id":obs.request_id,"managed":s.config.mode==Mode::Ddns||s.config.by_target(&obs.target).is_some()})))}
+async fn verify(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>)->Api{let (user,_account)=authorize(&a,&h).await?;csrf(&h)?;let d=a.database().await?;let (s,secret)=owned_site(&d,&id,&user).await?;ensure!(!secret.is_empty(),"尚未配置云平台凭据");let c=a.vault.decode_credentials(&id,&secret)?;let cfg=engine::effective_config(&s.config,&s.runtime);match engine::verify_target(&a,&cfg,&c).await?{engine::VerifiedTarget::Found{record_id,observed:obs}=>Ok(Json(json!({"exists":true,"record_id":record_id,"target":obs.target,"record_type":obs.record_type,"request_id":obs.request_id,"managed":cfg.mode==Mode::Ddns||cfg.by_target(&obs.target).is_some()}))),engine::VerifiedTarget::DnsAbsent=>Ok(Json(json!({"exists":false,"target":"","record_type":cfg.dns_type(),"request_id":"","managed":false})))}}
 #[derive(Deserialize)]struct Range{#[serde(default="default_hours")]hours:i64}fn default_hours()->i64{24}
 async fn report(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>,Query(r):Query<Range>)->Api<db::Report>{let (user,_account)=authorize(&a,&h).await?;ensure!((1..=2160).contains(&r.hours),"时间范围无效");let d=a.database().await?;if d.owner(&id).await?.as_deref()!=Some(user.as_str()){return Err(site_not_found());}Ok(Json(d.report(&id,r.hours).await?))}
 #[derive(Deserialize)]struct Retention{days:i64}
@@ -227,3 +231,10 @@ async fn shutdown(){
     let _=tokio::signal::ctrl_c().await;
 }
 #[cfg(test)] mod tests;
+
+#[cfg(test)]
+#[path = "edgeone_official_contract_test.rs"]
+mod edgeone_official_contract_test;
+
+#[cfg(test)]
+mod route53_official_contract_test;

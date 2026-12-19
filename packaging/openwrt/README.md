@@ -5,8 +5,9 @@
 在解压后的目录中，以管理员身份执行：
 
 ```sh
-install -m 0755 originpilot /usr/sbin/originpilot
-install -m 0755 openwrt/originpilot.init /etc/init.d/originpilot
+cp originpilot /usr/sbin/originpilot
+cp openwrt/originpilot.init /etc/init.d/originpilot
+chmod 0755 /usr/sbin/originpilot /etc/init.d/originpilot
 [ -e /etc/config/originpilot ] || cp openwrt/originpilot.config /etc/config/originpilot
 uci set originpilot.main.enabled=1
 uci commit originpilot
@@ -19,3 +20,52 @@ uci commit originpilot
 默认启用 DDNS、手动地址获取、云端查询、资源发现和历史报告，关闭其他运行模式、多用户和邮件通知。可编辑 disable_features，以英文逗号分隔需禁用的功能。网卡模式使用运行程序所在网络命名空间的网卡名称（如 pppoe-wan），不使用 UCI 逻辑接口名称。IPv4、IPv6 分别配置 A、AAAA 记录。
 
 升级时先停止服务、备份数据目录、替换二进制文件，再启动服务；保留已有 UCI 配置。低存储设备可将数据目录配置到持久挂载的外部存储。
+
+
+## 可选：LuCI 服务页
+
+在 LuCI 菜单 **服务 → OriginPilot** 看由 procd 报告的状态、启动、停止和重启。只显示进程状态，不等同于检测应用 HTTP 接口是否健康；DNS、设置和报告仍走现有 OriginPilot 网页界面。LuCI 动作不会修改监听地址、功能开关、UCI 启用或开机启动配置。按上面的首次安装步骤设定 `originpilot.main.enabled=1`，否则页面会提示配置已禁用；停用配置之后，仍可停止已运行的实例。
+
+### 使用路由器发行压缩包
+
+保留当前 OpenWrt 的 LuCI 和 rpcd；按固件正在使用的包管理器，只执行下面对应一组依赖安装命令。
+
+```sh
+# OpenWrt 24.10（opkg）
+opkg update
+opkg install luci-base rpcd-mod-ucode ucode-mod-fs ucode-mod-uci ucode-mod-ubus
+```
+
+```sh
+# 使用 APK 的 OpenWrt（例如 25.12）
+apk update
+apk add luci-base rpcd-mod-ucode ucode-mod-fs ucode-mod-uci ucode-mod-ubus
+```
+
+在解压后的路由器包目录中运行：
+
+```sh
+sh openwrt/luci-app-originpilot/install-files.sh /
+/etc/init.d/rpcd reload
+```
+
+重新登录 LuCI 使新菜单和会话授权生效。请勿在本机系统根目录执行上述路由器安装命令。
+
+### 使用 OpenWrt SDK 打包
+
+从 OpenWrt 官方下载**与目标固件同版本**的 SDK。在 SDK 根目录接入该软件包源码，更新并安装 LuCI feed，构建架构无关的 `luci-app-originpilot` 包：
+
+```sh
+cp -R /path/to/OriginPilot/packaging/openwrt/luci-app-originpilot package/
+./scripts/feeds update -a
+./scripts/feeds install luci-base
+make menuconfig   # LuCI → Applications → luci-app-originpilot，选择 M 后保存
+make package/luci-app-originpilot/compile V=s
+find bin/packages -name 'luci-app-originpilot*.ipk' -o -name 'luci-app-originpilot*.apk'
+```
+
+24.10 使用 `opkg install /path/to/luci-app-originpilot_…_all.ipk`。APK 固件使用从可信签名软件源取得的包；手动构建包可先由设备信任的密钥签名再安装。LuCI 包不含 Rust 二进制、配置文件、启动服务，也不会开放额外端口；二进制仍选择已支持的 x86-64、AArch64 或 ARMv7 hard-float 对应发行包。
+
+委派角色只需授予 `luci-app-originpilot` ACL 组：只读权限可以查状态，写权限仅允许固定的启停/重启。RPC 不接受服务名称、路径或命令参数，不向浏览器返回 procd 的命令行和环境。**不要**为此页额外授予通用 `file.exec`、`rc.init` 或 `service.*` 权限。
+
+实现参考：[OpenWrt procd](https://git.openwrt.org/project/procd/tree/README.md)、[OpenWrt rpcd 参数校验](https://git.openwrt.org/project/rpcd/tree/ucode.c)、[LuCI 官方应用示例](https://github.com/openwrt/luci/tree/master/applications/luci-app-example)。

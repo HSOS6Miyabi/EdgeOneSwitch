@@ -160,7 +160,7 @@ pub async fn discover(client:&Client,i:&DiscoverInput,c:&Credentials)->Result<Va
                 ensure!(i.scope.len()==32&&i.scope.bytes().all(|b|b.is_ascii_hexdigit()),"Cloudflare Zone ID 无效");
                 format!("https://api.cloudflare.com/client/v4/zones/{}/dns_records",i.scope)
             };
-            let mut req=client.get(base).bearer_auth(&c.secret_key).query(&[("page",pnum),("per_page",size)]);
+            let mut req=client.get(provider_transport_url(base)).bearer_auth(&c.secret_key).query(&[("page",pnum),("per_page",size)]);
             if !i.scope.is_empty(){req=req.query(&[("include_shadow_metadata","true")]);}
             let v=json_get(req).await?;
             ensure!(v["success"]==true,"Cloudflare 列表查询未成功");
@@ -172,7 +172,7 @@ pub async fn discover(client:&Client,i:&DiscoverInput,c:&Credentials)->Result<Va
             Ok(result(if i.scope.is_empty(){"scopes"}else{"domains"},items,next,groups,None))
         },
         Provider::Bunny=>{
-            let v=json_get(client.get("https://api.bunny.net/pullzone").header("AccessKey",&c.secret_key).query(&[("page",pnum),("perPage",PAGE)])).await?;
+            let v=json_get(client.get(provider_transport_url("https://api.bunny.net/pullzone")).header("AccessKey",&c.secret_key).query(&[("page",pnum),("perPage",PAGE)])).await?;
             let a=array(&v,"/Items")?;let mut items=Vec::new();
             for z in a{
                 let id=number_id(z,"Id");
@@ -191,7 +191,7 @@ pub async fn discover(client:&Client,i:&DiscoverInput,c:&Credentials)->Result<Va
             let path="/v1.0/cdn/domains";let host=extended::HUAWEI_HOST;
             let mut params=BTreeMap::from([("page_size".into(),PAGE.to_string()),("page_number".into(),pnum.to_string())]);if !i.scope.is_empty(){params.insert("enterprise_project_id".into(),i.scope.clone());}
             let query=encoded_query(&params);let date=Utc::now().format("%Y%m%dT%H%M%SZ").to_string();let auth=extended::huawei_signature("GET",path,&query,"",c,&date);
-            let v=json_get(client.get(format!("https://{host}{path}?{query}")).header("host",host).header("content-type","application/json").header("x-sdk-date",date).header("authorization",auth)).await?;
+            let v=json_get(client.get(provider_transport_url(format!("https://{host}{path}?{query}"))).header("host",host).header("content-type","application/json").header("x-sdk-date",date).header("authorization",auth)).await?;
             let a=array(&v,"/domains")?;
             Ok(result("domains",a.iter().filter_map(|z|domain_item(field(z,"domain_name"),&i.scope,"",field(z,"cname"),field(z,"domain_status"),"","")).collect(),numbered_page(&v,"total",offset,a.len(),size),groups,None))
         },
@@ -202,7 +202,7 @@ pub async fn discover(client:&Client,i:&DiscoverInput,c:&Credentials)->Result<Va
             let query=encoded_query(&params);let date=Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
             let headers=BTreeMap::from([("host".into(),host.into()),("x-amz-content-sha256".into(),sha(b"")),("x-amz-date".into(),date.clone())]);
             let auth=extended::aws_sign_query("GET",path,&query,&headers,"",c,&date);
-            let mut req=client.get(format!("https://{host}{path}?{query}")).header("authorization",auth);
+            let mut req=client.get(provider_transport_url(format!("https://{host}{path}?{query}"))).header("authorization",auth);
             for(k,v)in headers{req=req.header(k.as_str(),v);}
             let response=req.send().await.map_err(transport_error)?;ensure!(response.status().is_success(),"CloudFront 列表 HTTP {}",response.status().as_u16());
             let xml=response.text().await.map_err(transport_error)?;let doc=Document::parse(&xml).map_err(|_|anyhow!("CloudFront 列表 XML 无效"))?;let root=doc.root_element();

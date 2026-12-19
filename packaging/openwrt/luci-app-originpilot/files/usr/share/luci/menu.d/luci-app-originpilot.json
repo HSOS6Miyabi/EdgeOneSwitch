@@ -1,0 +1,8 @@
+{
+  "admin/services/originpilot": {
+    "title": "OriginPilot",
+    "order": 90,
+    "action": { "type": "view", "path": "originpilot/service" },
+    "depends": { "acl": ["luci-app-originpilot"] }
+  }
+}

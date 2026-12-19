@@ -1,0 +1,11 @@
+{
+  "luci-app-originpilot": {
+    "description": "Read and control only the OriginPilot service",
+    "read": {
+      "ubus": { "luci.originpilot": ["status"] }
+    },
+    "write": {
+      "ubus": { "luci.originpilot": ["start", "stop", "restart"] }
+    }
+  }
+}

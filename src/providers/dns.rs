@@ -1,4 +1,4 @@
-//! Ordinary public DNS adapters. Update a selected existing record without changing its type or TTL.
+//! Ordinary public DNS adapters. Discover existing records and provision a proved missing owner/type.
 use super::*;
 use anyhow::Context;
 use crate::model::{dns_relative_name,dns_target_type,valid_target};
@@ -107,6 +107,13 @@ fn ensure_complete(v:&Value,rows:&[Value],count_path:&str)->Result<()>{
     ensure!(total==rows.len() as u64,"DNS 记录查询结果不完整，拒绝修改");
     Ok(())
 }
+fn require_alidns_first_page(v:&Value)->Result<()> {
+    // The vendor returns PageNumber independently of TotalCount. A response
+    // for another page cannot prove this requested scope is empty.
+    ensure!(v.get("PageNumber").and_then(Value::as_u64)==Some(1),
+        "阿里云 DNS 返回的分页与请求不一致，拒绝修改");
+    Ok(())
+}
 pub(super) async fn read(client:&Client,cfg:&Config,creds:&Credentials)->Result<Observed>{
     let typ=record_type(cfg)?;
     match cfg.provider{
@@ -124,6 +131,7 @@ pub(super) async fn read(client:&Client,cfg:&Config,creds:&Credentials)->Result<
                 ("RRKeyWord".into(),rr),("Type".into(),typ.into()),("PageNumber".into(),"1".into()),("PageSize".into(),PAGE.to_string())
             ]);
             let v=alibaba(client,cfg,creds,Method::POST,"DescribeDomainRecords",params).await?;
+            require_alidns_first_page(&v)?;
             let rows=list(&v,"/DomainRecords/Record")?;
             ensure_complete(&v,rows,"/TotalCount")?;
             observed_row(cfg,rows,request_id(&v)?)
@@ -146,6 +154,87 @@ pub(super) async fn write(client:&Client,cfg:&Config,creds:&Credentials,target:&
         }
         Provider::Route53=>route53_write(client,cfg,creds,target,old).await,
         _=>bail!("不支持的 DNS 供应商")
+    }
+}
+
+fn vendor_lookup_result(cfg:&Config, typ:&str, response:&Value)->Result<DnsLookup> {
+    let (rows_path,count_path)=match cfg.provider{
+        Provider::Dnspod=>("/RecordList","/RecordCountInfo/TotalCount"),
+        Provider::AlibabaDns=>("/DomainRecords/Record","/TotalCount"),
+        _=>bail!("当前供应商不属于此 DNS 查询"),
+    };
+    let rows=list(response,rows_path)?;
+    ensure_complete(response,rows,count_path)?;
+    let trace=request_id(response)?;
+    let mut found=Vec::new();
+    for row in rows {
+        ensure!(record_name(row,cfg.provider,&cfg.zone_id).as_deref()==Some(cfg.domain.as_str()),"DNS 精确查询返回其它或无效名称");
+        let present=field(row,"Type");
+        ensure!(compatible_dns_owner(typ,present,cfg.domain==cfg.zone_id),"同名 DNS 记录与所选类型冲突，或有特殊解析配置");
+        if cfg.provider==Provider::Dnspod{
+            ensure!(field(row,"LineId")=="0"&&row.get("Weight").is_none_or(|v|v.is_null()||v.as_u64()==Some(0))&&field(row,"MonitorStatus").is_empty(),"DNSPod 同名记录存在非默认线路、权重或监控");
+        }else{
+            ensure!(field(row,"Line")=="default"&&row.get("Locked").and_then(Value::as_bool)!=Some(true)&&row.get("LbaStatus").and_then(Value::as_bool)!=Some(true),"阿里云 DNS 同名记录有特殊线路、锁定或负载均衡");
+        }
+        if present==typ {
+            let (_,id,record_type,target,_)=simple_row(row,cfg.provider,&cfg.zone_id)?;
+            found.push((id,Observed{target,record_type,request_id:trace.clone(),metadata:row.clone()}));
+        } else if matches!(present,"A"|"AAAA"){
+            simple_row(row,cfg.provider,&cfg.zone_id)?;
+        }
+    }
+    scoped_dns_identity(cfg,found)
+}
+pub(super) async fn lookup_dns(client:&Client,cfg:&Config,creds:&Credentials,typ:&str)->Result<DnsLookup>{
+    if cfg.provider==Provider::Route53 {
+        let zone=checked_zone(client,creds,&cfg.zone_id).await?;
+        ensure!(dns_relative_name(&cfg.domain,&zone).is_some(),"Route 53 域名不属于指定 Hosted Zone");
+        let params=BTreeMap::from([("name".into(),format!("{}.",cfg.domain)),("maxitems".into(),PAGE.to_string())]);
+        let (xml,trace)=route53_request(client,creds,Method::GET,&format!("{ROUTE53_PATH}/{}/rrset",cfg.zone_id),params,"").await?;
+        return route53_lookup_result(cfg,typ,&zone,&xml,trace);
+    }
+    let rr=dns_relative_name(&cfg.domain,&cfg.zone_id).ok_or_else(||anyhow!("DNS 名称不属于主域名"))?;
+    // Do not filter by type, line, or status: any can hide conflicts.
+    let v=match cfg.provider{
+        Provider::Dnspod=>tencent(client,creds,"DescribeRecordList",json!({"Domain":cfg.zone_id,"SubDomain":rr,"Offset":0,"Limit":PAGE,"ErrorOnEmpty":"no"})).await?,
+        Provider::AlibabaDns=>alibaba(client,cfg,creds,Method::POST,"DescribeDomainRecords",BTreeMap::from([
+            ("DomainName".into(),cfg.zone_id.clone()),("SearchMode".into(),"COMBINATION".into()),
+            ("RRKeyWord".into(),rr),("PageNumber".into(),"1".into()),("PageSize".into(),PAGE.to_string()),
+        ])).await?,
+        _=>bail!("不支持的 DNS 供应商"),
+    };
+    if cfg.provider==Provider::AlibabaDns {require_alidns_first_page(&v)?;}
+    vendor_lookup_result(cfg,typ,&v)
+}
+fn dnspod_create_params(cfg:&Config,typ:&str,target:&str)->Result<Value>{
+    let rr=dns_relative_name(&cfg.domain,&cfg.zone_id).ok_or_else(||anyhow!("DNSPod 名称不属于主域名"))?;
+    Ok(json!({"Domain":cfg.zone_id,"SubDomain":rr,"RecordType":typ,"RecordLine":"默认","RecordLineId":"0","Value":target,"TTL":NEW_DNS_TTL_SECONDS}))
+}
+fn alidns_create_params(cfg:&Config,typ:&str,target:&str)->Result<BTreeMap<String,String>>{
+    let rr=dns_relative_name(&cfg.domain,&cfg.zone_id).ok_or_else(||anyhow!("阿里云 DNS 名称不属于主域名"))?;
+    Ok(BTreeMap::from([("DomainName".into(),cfg.zone_id.clone()),("RR".into(),rr),("Type".into(),typ.into()),
+        ("Value".into(),target.into()),("TTL".into(),NEW_DNS_TTL_SECONDS.to_string()),("Line".into(),"default".into())]))
+}
+fn created_vendor_identity(response:&Value,provider:Provider)->Result<DnsCreated>{
+    let record_id=record_id(response,provider).ok_or_else(||anyhow!("DNS 创建未返回有效记录 ID；须先核对云端状态，不可重发"))?;
+    Ok(DnsCreated{record_id,request_id:request_id(response)?})
+}
+pub(super) async fn create_dns(client:&Client,cfg:&Config,creds:&Credentials,typ:&str,target:&str)->Result<DnsCreated>{
+    match cfg.provider{
+        Provider::Dnspod=>{
+            let v=tencent(client,creds,"CreateRecord",dnspod_create_params(cfg,typ,target)?).await?;
+            created_vendor_identity(&v,cfg.provider)
+        }
+        Provider::AlibabaDns=>{
+            let v=alibaba(client,cfg,creds,Method::POST,"AddDomainRecord",alidns_create_params(cfg,typ,target)?).await?;
+            created_vendor_identity(&v,cfg.provider)
+        }
+        Provider::Route53=>{
+            let body=route53_create_payload(cfg,typ,target);
+            let (xml,trace)=route53_request(client,creds,Method::POST,&format!("{ROUTE53_PATH}/{}/rrset",cfg.zone_id),BTreeMap::new(),&body).await?;
+            Ok(DnsCreated{record_id:typ.to_owned(),request_id:route53_change_ack(&xml,trace)?})
+        }
+        _=>bail!("不支持的 DNS 供应商"),
     }
 }
 
@@ -238,7 +327,7 @@ async fn route53_request(client:&Client,creds:&Credentials,method:Method,path:&s
     if method==Method::POST{headers.insert("content-type".into(),"application/xml".into());}
     let auth=extended::aws_sign_service("route53",method.as_str(),path,&query,&headers,body,creds,&date);
     let url=if query.is_empty(){format!("https://{ROUTE53_HOST}{path}")}else{format!("https://{ROUTE53_HOST}{path}?{query}")};
-    let mut req=client.request(method,url).header("authorization",auth);
+    let mut req=client.request(method,provider_transport_url(url)).header("authorization",auth);
     for(k,v)in headers{req=req.header(k.as_str(),v);}
     let response=req.body(body.to_owned()).send().await.map_err(transport_error)?;
     let status=response.status();
@@ -272,6 +361,45 @@ fn route53_observed(cfg:&Config,xml:&str,trace:String)->Result<Observed>{
     ensure!(name==cfg.domain&&typ==cfg.record_id&&record_type(cfg)?==typ,"Route 53 记录与配置不符");
     Ok(Observed{target,record_type:typ,request_id:trace,metadata:json!({"name":raw_name,"value":raw,"ttl":ttl,"zone":cfg.zone_id})})
 }
+fn route53_name_key(name:&str)->String {
+    // Route 53 compares labels from the root out, including separating dots.
+    format!("{}.",canonical_target(name).rsplit('.').collect::<Vec<_>>().join("."))
+}
+fn route53_lookup_result(cfg:&Config,typ:&str,zone:&str,xml:&str,trace:String)->Result<DnsLookup>{
+    let doc=Document::parse(xml)?;
+    let root=doc.root_element();
+    ensure!(root.has_tag_name("ListResourceRecordSetsResponse"),"Route 53 记录响应无效");
+    let sets=child(root,"ResourceRecordSets").ok_or_else(||anyhow!("Route 53 缺少记录集"))?;
+    let key=route53_name_key(&cfg.domain);
+    match child_text(root,"IsTruncated"){
+        Some("false")=>{},
+        Some("true")=>{
+            let next=child_text(root,"NextRecordName").filter(|s|!s.is_empty())
+                .ok_or_else(||anyhow!("Route 53 缺少下一记录名称"))?;
+            let complete_owner=route53_name_key(next)>key;
+            ensure!(complete_owner&&sets.children().any(|n|n.is_element()),"Route 53 同名查询未读完，无法判定缺失");
+        }
+        _=>bail!("Route 53 分页状态缺失或无效"),
+    }
+    let mut found=Vec::new();
+    for row in sets.children().filter(Node::is_element){
+        ensure!(row.has_tag_name("ResourceRecordSet"),"Route 53 记录结构无效");
+        let name=child_text(row,"Name").filter(|s|!s.is_empty()).ok_or_else(||anyhow!("Route 53 记录缺少名称"))?;
+        let name=canonical_target(name);
+        ensure!(route53_name_key(&name)>=key,"Route 53 返回了查询起点之前的记录");
+        if name!=cfg.domain{continue;}
+        let present=child_text(row,"Type").ok_or_else(||anyhow!("Route 53 记录缺少类型"))?;
+        ensure!(compatible_dns_owner(typ,present,cfg.domain==zone),"Route 53 同名记录类型冲突或非普通配置");
+        ensure!(row.children().filter(Node::is_element).all(|n|matches!(n.tag_name().name(),"Name"|"Type"|"TTL"|"ResourceRecords")),"Route 53 同名记录有 Alias 或特殊解析策略");
+        if present==typ||matches!(present,"A"|"AAAA"){
+            let (_,record_type,target,ttl,raw_name,raw)=parse_rrset(row)?;
+            if present==typ{
+                found.push((typ.to_owned(),Observed{target,record_type,request_id:trace.clone(),metadata:json!({"name":raw_name,"value":raw,"ttl":ttl,"zone":cfg.zone_id})}));
+            }
+        }
+    }
+    scoped_dns_identity(cfg,found)
+}
 async fn route53_read(client:&Client,cfg:&Config,creds:&Credentials)->Result<Observed>{
     let zone=checked_zone(client,creds,&cfg.zone_id).await?;
     ensure!(dns_relative_name(&cfg.domain,&zone).is_some(),"Route 53 域名不属于指定 Hosted Zone");
@@ -297,14 +425,22 @@ fn route53_payload(cfg:&Config,target:&str,old:&Observed)->Result<String>{
     let new_xml=rrset_xml(name,typ,ttl,&value);
     Ok(format!("<ChangeResourceRecordSetsRequest xmlns=\"https://route53.amazonaws.com/doc/2013-04-01/\"><ChangeBatch><Changes><Change><Action>DELETE</Action>{old_xml}</Change><Change><Action>CREATE</Action>{new_xml}</Change></Changes></ChangeBatch></ChangeResourceRecordSetsRequest>"))
 }
-async fn route53_write(client:&Client,cfg:&Config,creds:&Credentials,target:&str,old:&Observed)->Result<String>{
-    let body=route53_payload(cfg,target,old)?;
-    let (xml,trace)=route53_request(client,creds,Method::POST,&format!("{ROUTE53_PATH}/{}/rrset",cfg.zone_id),BTreeMap::new(),&body).await?;
-    let doc=Document::parse(&xml)?;
+fn route53_create_payload(cfg:&Config,typ:&str,target:&str)->String{
+    let value=if typ=="CNAME"{format!("{target}.")}else{target.to_owned()};
+    let record=rrset_xml(&format!("{}.",cfg.domain),typ,NEW_DNS_TTL_SECONDS,&value);
+    format!("<ChangeResourceRecordSetsRequest xmlns=\"https://route53.amazonaws.com/doc/2013-04-01/\"><ChangeBatch><Changes><Change><Action>CREATE</Action>{record}</Change></Changes></ChangeBatch></ChangeResourceRecordSetsRequest>")
+}
+fn route53_change_ack(xml:&str,trace:String)->Result<String>{
+    let doc=Document::parse(xml)?;
     let root=doc.root_element();
     ensure!(root.has_tag_name("ChangeResourceRecordSetsResponse"),"Route 53 变更响应无效");
     let change=child(root,"ChangeInfo").and_then(|n|child_text(n,"Id")).filter(|s|!s.is_empty()).ok_or_else(||anyhow!("Route 53 未返回变更 ID"))?;
     Ok(if trace.is_empty(){safe_code(change)}else{safe_code(&trace)})
+}
+async fn route53_write(client:&Client,cfg:&Config,creds:&Credentials,target:&str,old:&Observed)->Result<String>{
+    let body=route53_payload(cfg,target,old)?;
+    let (xml,trace)=route53_request(client,creds,Method::POST,&format!("{ROUTE53_PATH}/{}/rrset",cfg.zone_id),BTreeMap::new(),&body).await?;
+    route53_change_ack(&xml,trace)
 }
 fn route53_next(root:Node<'_,'_>,scopes:bool)->Result<Option<String>>{
     if child_text(root,"IsTruncated")!=Some("true"){return Ok(None)}
@@ -366,6 +502,78 @@ mod tests{
     }
     fn pod()->Value{json!({"RecordId":42,"Name":"www","Type":"A","Value":"192.0.2.1","Status":"ENABLE","LineId":"0","Weight":null,"MonitorStatus":"","TTL":300,"Remark":"retain"})}
     fn ali()->Value{json!({"RecordId":"42","DomainName":"example.com","RR":"www","Type":"A","Value":"192.0.2.1","Status":"Enable","Line":"default","Locked":false,"TTL":120,"LbaStatus":false,"Remark":"retain"})}
+    fn mock_exact_list(p:Provider,rows:Vec<Value>,total:u64)->Value{
+        if p==Provider::Dnspod{json!({"RequestId":"trace","RecordList":rows,"RecordCountInfo":{"TotalCount":total}})}
+        else{json!({"RequestId":"trace","DomainRecords":{"Record":rows},"TotalCount":total})}
+    }
+    #[test]
+    fn dnspod_and_alidns_prove_missing_and_bind_only_the_scoped_id(){
+        for (provider,row) in [(Provider::Dnspod,pod()),(Provider::AlibabaDns,ali())]{
+            let mut c=cfg(provider);
+            assert!(matches!(vendor_lookup_result(&c,"A",&mock_exact_list(provider,vec![],0)).unwrap(),DnsLookup::Absent));
+            assert!(vendor_lookup_result(&c,"A",&mock_exact_list(provider,vec![],1)).is_err());
+            assert!(vendor_lookup_result(&c,"A",&json!({"RequestId":"trace"})).is_err());
+            let mut other=row.clone();other["RecordId"]=if provider==Provider::Dnspod{json!(43)}else{json!("43")};
+            assert!(vendor_lookup_result(&c,"A",&mock_exact_list(provider,vec![other.clone()],1)).is_err());
+            c.record_id.clear();
+            let state=vendor_lookup_result(&c,"A",&mock_exact_list(provider,vec![other.clone()],1)).unwrap();
+            match state{DnsLookup::Found{record_id,observed}=>{
+                assert_eq!(record_id,"43");assert_eq!(observed.metadata["TTL"],row["TTL"]);
+            },DnsLookup::Absent=>panic!("existing record must not look missing")}
+            let many=mock_exact_list(provider,vec![row.clone(),other.clone()],2);
+            assert!(vendor_lookup_result(&c,"A",&many).is_err());
+            c.allow_overwrite=true;
+            assert!(vendor_lookup_result(&c,"A",&many).is_err());
+            c.record_id="42".into();
+            assert!(matches!(vendor_lookup_result(&c,"A",&many).unwrap(),DnsLookup::Found{record_id,..} if record_id=="42"));
+            let mut conflict=other;conflict["Type"]=json!("CNAME");conflict["Value"]=json!("elsewhere.example.net");
+            assert!(vendor_lookup_result(&c,"A",&mock_exact_list(provider,vec![row.clone(),conflict],2)).is_err());
+            let mut special=row.clone();special[if provider==Provider::Dnspod{"LineId"}else{"Line"}]=json!("regional");
+            assert!(vendor_lookup_result(&c,"A",&mock_exact_list(provider,vec![special],1)).is_err());
+            let mut disabled=row.clone();disabled["Status"]=json!("DISABLE");
+            assert!(vendor_lookup_result(&c,"A",&mock_exact_list(provider,vec![disabled],1)).is_err());
+        }
+    }
+    #[test]
+    fn dnspod_and_alidns_create_only_ordinary_default_line_and_validate_ack(){
+        let dn=cfg(Provider::Dnspod);
+        assert_eq!(dnspod_create_params(&dn,"A","192.0.2.8").unwrap(),json!({"Domain":"example.com","SubDomain":"www","RecordType":"A","RecordLine":"默认","RecordLineId":"0","Value":"192.0.2.8","TTL":600}));
+        assert_eq!(created_vendor_identity(&json!({"RequestId":"trace","RecordId":42}),Provider::Dnspod).unwrap().record_id,"42");
+        assert!(created_vendor_identity(&json!({"RequestId":"trace","RecordId":0}),Provider::Dnspod).is_err());
+        let ali=cfg(Provider::AlibabaDns);
+        let vals=alidns_create_params(&ali,"AAAA","2001:db8::8").unwrap();
+        assert_eq!(vals["TTL"],"600");assert_eq!(vals["Type"],"AAAA");assert_eq!(vals["Line"],"default");assert_eq!(vals["RR"],"www");
+        assert_eq!(created_vendor_identity(&json!({"RequestId":"trace","RecordId":"abc"}),Provider::AlibabaDns).unwrap().record_id,"abc");
+        assert!(created_vendor_identity(&json!({"RequestId":"trace"}),Provider::AlibabaDns).is_err());
+    }
+    #[test]
+    fn route53_does_not_treat_a_truncated_or_nonordinary_owner_as_missing(){
+        let mut c=cfg(Provider::Route53);c.zone_id="ZUNIT".into();c.record_id="A".into();
+        let wrap=|rows:&str,page:&str|format!("<ListResourceRecordSetsResponse><ResourceRecordSets>{rows}</ResourceRecordSets>{page}</ListResourceRecordSetsResponse>");
+        let no_more="<IsTruncated>false</IsTruncated>";
+        let lookup=|rows:&str,page:&str|route53_lookup_result(&c,"A","example.com",&wrap(rows,page),String::new());
+        assert!(matches!(lookup("",no_more).unwrap(),DnsLookup::Absent));
+        assert!(lookup("","").is_err());
+        let aaaa=rrset_xml("www.example.com.","AAAA",300,"2001:db8::1");
+        assert!(matches!(lookup(&aaaa,no_more).unwrap(),DnsLookup::Absent));
+        let later="<IsTruncated>true</IsTruncated><NextRecordName>zzz.example.com.</NextRecordName><NextRecordType>A</NextRecordType>";
+        assert!(matches!(lookup(&aaaa,later).unwrap(),DnsLookup::Absent));
+        let same="<IsTruncated>true</IsTruncated><NextRecordName>www.example.com.</NextRecordName><NextRecordType>A</NextRecordType>";
+        assert!(lookup(&aaaa,same).is_err());
+        assert!(lookup(&aaaa,"<IsTruncated>true</IsTruncated>").is_err());
+        let a=rrset_xml("www.example.com.","A",123,"192.0.2.1");
+        match lookup(&a,no_more).unwrap(){DnsLookup::Found{record_id,observed}=>{assert_eq!(record_id,"A");assert_eq!(observed.metadata["ttl"],123)},_=>panic!("expected Found")}
+        let weighted=a.replace("<TTL>","<Weight>20</Weight><TTL>");
+        assert!(lookup(&weighted,no_more).is_err());
+        let alias="<ResourceRecordSet><Name>www.example.com.</Name><Type>A</Type><AliasTarget/></ResourceRecordSet>";
+        assert!(lookup(alias,no_more).is_err());
+        assert!(lookup(&rrset_xml("www.example.com.","CNAME",123,"backup.example.net."),no_more).is_err());
+        let create=route53_create_payload(&c,"A","192.0.2.8");
+        assert!(create.contains("<Action>CREATE</Action>")&&create.contains("<TTL>600</TTL>"));
+        assert!(!create.contains("UPSERT")&&!create.contains("<Action>DELETE"));
+        assert!(route53_change_ack("<ChangeResourceRecordSetsResponse/>",String::new()).is_err());
+        assert!(route53_change_ack("<ChangeResourceRecordSetsResponse><ChangeInfo><Id>/change/C123</Id></ChangeInfo></ChangeResourceRecordSetsResponse>",String::new()).is_ok());
+    }
     #[test]
     fn dnspod_only_updates_value_and_rejects_unsupported_records(){
         let c=cfg(Provider::Dnspod);let row=pod();

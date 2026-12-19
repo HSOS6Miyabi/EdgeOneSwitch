@@ -228,6 +228,28 @@ fn valid_url(s: &str) -> Result<()> {
     Ok(())
 }
 impl Config {
+    pub fn automatic_dns(&self) -> bool {
+        self.mode == Mode::Automatic && self.provider.dns_only()
+    }
+    pub fn dns_write_scope(&self) -> Option<String> {
+        if !self.provider.dns_only() || !matches!(self.mode,Mode::Automatic|Mode::Ddns) {
+            return None;
+        }
+        let provider=match self.provider {
+            Provider::CloudflareDns=>"cloudflare",
+            Provider::Dnspod=>"dnspod",
+            Provider::AlibabaDns=>"alidns",
+            Provider::Route53=>"route53",
+            _=>return None,
+        };
+        Some(format!("{provider}:{}:{}:{}",self.zone_id.to_ascii_lowercase(),self.domain.trim_end_matches('.').to_ascii_lowercase(),self.dns_type()?))
+    }
+    // Overlap is deliberate only when both controllers explicitly manage
+    // different provider record IDs. A name-based lookup/create is exclusive.
+    pub fn permits_dns_overlap(&self,other:&Self)->bool {
+        self.overwrites_selected_dns() && other.overwrites_selected_dns() &&
+            !self.record_id.is_empty() && !other.record_id.is_empty() && self.record_id!=other.record_id
+    }
     pub fn resource_key(&self) -> String {
         match self.provider {
             Provider::Edgeone => format!("eo:{}:{}", self.zone_id, self.domain.to_ascii_lowercase()),
@@ -235,8 +257,12 @@ impl Config {
             Provider::TencentCdn => format!("tencent-cdn:{}", self.domain.to_ascii_lowercase()),
             Provider::AlibabaCdn => format!("alibaba-cdn:{}", self.domain.to_ascii_lowercase()),
             Provider::Cloudflare => format!("cloudflare:{}:{}",self.zone_id,self.domain),
-            Provider::CloudflareDns => format!("cloudflare-dns:{}:{}:{}",self.zone_id,self.domain,self.dns_type().unwrap_or("unknown")),
+            Provider::CloudflareDns => if self.overwrites_selected_dns() && !self.record_id.is_empty() {
+                format!("cloudflare-dns-id:{}:{}",self.zone_id,self.record_id)
+            }else{format!("cloudflare-dns:{}:{}:{}",self.zone_id,self.domain,self.dns_type().unwrap_or("unknown"))},
+            Provider::Dnspod if self.record_id.is_empty() => format!("dnspod-name:{}:{}:{}",self.zone_id,self.domain,self.dns_type().unwrap_or("unknown")),
             Provider::Dnspod => format!("dnspod:{}:{}",self.zone_id,self.record_id),
+            Provider::AlibabaDns if self.record_id.is_empty() => format!("alidns-name:{}:{}:{}",self.zone_id,self.domain,self.dns_type().unwrap_or("unknown")),
             Provider::AlibabaDns => format!("alidns:{}",self.record_id),
             Provider::Route53 => format!("route53:{}:{}:{}",self.zone_id,self.domain,self.record_id),
             Provider::Cloudfront => format!("cloudfront:{}",self.zone_id),
@@ -252,6 +278,8 @@ impl Config {
         self.domain = self.domain.trim().trim_end_matches('.').to_ascii_lowercase();
         self.zone_id = self.zone_id.trim().to_owned();
         self.record_id = self.record_id.trim().to_owned();
+        let may_resolve_dns_id=self.provider.dns_only() && matches!(self.mode,Mode::Automatic|Mode::Ddns) &&
+            self.record_id.is_empty() && !self.allow_overwrite;
         self.dns_record_type=self.dns_record_type.trim().to_ascii_uppercase();
         if !self.provider.dns_only(){self.dns_record_type.clear();self.allow_overwrite=false;}
         if self.mode==Mode::Ddns{
@@ -295,13 +323,15 @@ impl Config {
                 ensure!(self.zone_id.len()==32&&self.zone_id.bytes().all(|b|b.is_ascii_hexdigit()),"请输入 Cloudflare Zone ID（32 位十六进制）");
                 if self.provider==Provider::CloudflareDns{
                     self.record_id=self.record_id.to_ascii_lowercase();
-                    ensure!(self.record_id.len()==32&&self.record_id.bytes().all(|b|b.is_ascii_hexdigit()),"请输入 Cloudflare DNS 记录 ID（32 位十六进制）");
+                    ensure!(may_resolve_dns_id||(self.record_id.len()==32&&self.record_id.bytes().all(|b|b.is_ascii_hexdigit())),"请输入 Cloudflare DNS 记录 ID（32 位十六进制）");
                 }
             }
             Provider::Dnspod|Provider::AlibabaDns=>{
                 self.zone_id=canonical_target(&self.zone_id);
                 ensure!(dns_relative_name(&self.domain,&self.zone_id).is_some(),"请输入解析记录所属的主域名");
-                if self.provider==Provider::Dnspod{
+                if may_resolve_dns_id {
+                    // Configuration stays name-bound; the runtime stores a verified provider ID.
+                }else if self.provider==Provider::Dnspod{
                     self.record_id=self.record_id.parse::<u64>().ok().filter(|n|*n>0&&*n<=i64::MAX as u64).ok_or_else(||anyhow::anyhow!("请输入 DNSPod RecordId（正整数）"))?.to_string();
                 }else{
                     ensure!(cloud_identifier(&self.record_id,128),"请输入阿里云 DNS RecordId");
@@ -380,7 +410,7 @@ impl Config {
         if self.provider==Provider::Cloudfront {
             ensure!(self.managed_origins().all(|o|is_domain(&o.target)),"CloudFront 自定义源站必须使用域名");
         }
-        if matches!(self.provider,Provider::TencentCdn|Provider::HuaweiCdn) {
+        if matches!(self.provider,Provider::TencentCdn|Provider::HuaweiCdn|Provider::AlibabaCdn) {
             ensure!(self.managed_origins().all(|o| !o.target.parse::<IpAddr>().is_ok_and(|ip|ip.is_ipv6())),"此平台适配器目前仅支持 IPv4 或普通域名源站");
         }
         if self.provider.dns_only(){
@@ -535,10 +565,20 @@ pub struct Health {
     pub good_since: i64,
     pub last: Option<Sample>,
 }
+fn sample_window(config: &Config) -> i64 {
+    i64::try_from(config.interval.saturating_mul(3).saturating_add(config.timeout)).unwrap_or(i64::MAX)
+}
+fn sample_is_fresh(config: &Config, observed_at: i64, decision_at: i64) -> bool {
+    (0..=sample_window(config)).contains(&decision_at.saturating_sub(observed_at))
+}
 impl Health {
     pub fn observe(&mut self, sample: Sample, config: &Config) -> bool {
+        // Only distinct, forward observations count toward a consecutive streak.
+        if self.last.as_ref().is_some_and(|last| sample.ts <= last.ts) {
+            return false;
+        }
         let old = self.status;
-        if self.last.as_ref().is_some_and(|l| sample.ts.saturating_sub(l.ts) > (config.interval * 3 + config.timeout) as i64) {
+        if self.last.as_ref().is_some_and(|l| sample.ts.saturating_sub(l.ts) > sample_window(config)) {
             *self = Self::default();
         }
         if sample.ok {
@@ -558,10 +598,10 @@ impl Health {
         old != self.status
     }
     pub fn failed(&self,config:&Config,t:i64)->bool {
-        self.status==HealthStatus::Unhealthy&&self.failures>=config.failure_count&&self.last.as_ref().is_some_and(|s|!s.ok&&s.eligible&&t.saturating_sub(s.ts)<=(config.interval*3+config.timeout) as i64)
+        self.status==HealthStatus::Unhealthy&&self.failures>=config.failure_count&&self.last.as_ref().is_some_and(|s|!s.ok&&s.eligible&&sample_is_fresh(config,s.ts,t))
     }
     pub fn ready(&self, config: &Config, t: i64, stable: bool) -> bool {
-        self.status == HealthStatus::Healthy && self.successes >= config.recovery_count && self.last.as_ref().is_some_and(|l| l.ok && t.saturating_sub(l.ts) <= (config.interval * 3 + config.timeout) as i64) && (!stable || t.saturating_sub(self.good_since) >= config.recovery_seconds as i64)
+        self.status == HealthStatus::Healthy && self.successes >= config.recovery_count && self.last.as_ref().is_some_and(|l| l.ok && sample_is_fresh(config, l.ts, t)) && (!stable || t.saturating_sub(self.good_since) >= config.recovery_seconds as i64)
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -581,11 +621,20 @@ pub struct Runtime {
     pub pending: Option<Pending>,
     pub status: String,
     pub cloud_error: String,
+    pub dns_record_id: Option<String>,
+    pub pending_dns_record_id: Option<String>,
+    // A content-only update must preserve the provider's original TTL.
+    // Cloudflare's Auto value is the literal 1, not a fixed TTL.
+    pub pending_dns_ttl: Option<u64>,
+    // A scheduled creation may have reached the provider even without a reply.
+    // Keep its target after the normal confirmation window; never infer its ID.
+    pub dns_creation_target: Option<String>,
+    pub dns_missing: bool,
 }
 impl Runtime {
     pub fn reset_observations(&mut self) {
         self.health.clear(); self.public=None; self.last_cycle=0;
-        self.last_cloud=0; self.last_cloud_attempt=0; self.cloud_error.clear();
+        self.last_cloud=0; self.last_cloud_attempt=0; self.cloud_error.clear(); self.dns_missing=false;
         self.status=if self.pending.is_some(){"switching"}else{"waiting"}.into();
     }
 }
@@ -636,6 +685,23 @@ fn decide_grouped(config:&Config,runtime:&Runtime,t:i64,current:&str,rng:&mut im
         }
     }
     Decision::Stay
+}
+
+pub fn ready_for_dns_creation(config:&Config,runtime:&Runtime,origin:&str,t:i64)->bool {
+    runtime.health.get(origin).is_some_and(|h|h.ready(config,t,false)) &&
+        (config.origin_mode!=OriginMode::LocalGroup || config.group_index(origin)
+            .and_then(|index|runtime.health.get(&config.origins[index].id))
+            .is_some_and(|h|h.ready(config,t,false)))
+}
+
+pub fn initial_healthy_origin<'a>(config:&'a Config,runtime:&Runtime,t:i64)->Option<&'a Origin> {
+    if config.origin_mode==OriginMode::LocalGroup {
+        let good=|g:&Origin,_|runtime.health.get(&g.id).is_some_and(|h|h.ready(config,t,false)) &&
+            ready_member(g,config,runtime,t,false).is_some();
+        let group=config.best_group(good,&mut rand::thread_rng())?;
+        return ready_member(group,config,runtime,t,false);
+    }
+    config.origins.iter().find(|o|runtime.health.get(&o.id).is_some_and(|h|h.ready(config,t,false)))
 }
 
 pub fn decide(config: &Config, runtime: &Runtime, t: i64) -> Decision {

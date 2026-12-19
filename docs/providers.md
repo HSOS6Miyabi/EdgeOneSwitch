@@ -4,7 +4,7 @@
 
 ## 1. 通用流程
 
-OriginPilot 管理云端已经存在的加速实例和普通公网 DNS 记录。CDN 用户先在供应商控制台创建实例、绑定域名、完成证书配置并设置普通源站；DNS 用户先创建一条现有记录，然后在 OriginPilot 的站点编辑器选择相应供应商。
+OriginPilot 管理云端已经存在的加速实例和普通公网 DNS 记录。CDN 用户先在供应商控制台创建实例、绑定域名、完成证书配置并设置普通源站；普通 DNS 用户先核对目标 Zone，再在站点编辑器选择相应供应商；自动模式与 DDNS 可以管理已存在或经确证缺失的记录。
 
 同一网站可绑定多个供应商，每个实例独立保存凭据、候选源站、健康策略及运行状态。网站分组用于集中查看，不会自动修改其他实例的配置。普通 DNS 记录可作为同一网站的独立管理实例。
 
@@ -12,7 +12,7 @@ OriginPilot 管理云端已经存在的加速实例和普通公网 DNS 记录。
 2. 创建专用访问凭据，按下文的 API 动作授予最低必要权限，并尽可能将资源范围限定为目标加速实例。
 3. 在 WebUI 选择供应商，填写资源标识、域名及凭据；依次配置主源站及备用源站。
 4. 以模拟模式保存配置，在报告页面执行“查询云端”和“立即检查源站”，核对返回的源站及所有健康状态。模拟模式不会修改云端。
-5. 使用测试实例完成故障及回切演练后，再启用正式实例的自动模式。保存自动模式配置时，程序先读取云端当前源站并确认其属于候选列表。
+5. 使用测试实例完成故障及回切演练后，再启用正式实例的自动模式。保存自动模式配置时，程序先核对云端；已有源站或普通 DNS 记录的当前值须属于候选列表。普通 DNS 记录若经完整的限定范围查询确证缺失，则可按[运维说明](dns-rollout.md)登记等待自动创建。
 6. 后续编辑配置时，凭据字段均留空可保留已有加密凭据；更改供应商须重新填写对应凭据。
 
 直接源站模式面向单个实际回源地址的实例。八种加速服务及四种普通 DNS 供应商还支持 [本地源站组](origin-groups.md)，控制器根据组级健康状态与优先级选择一个实际成员，通过相同的普通源站接口写入云端。EdgeOne 另有原生源站组管理模式。直接源站模式下，每个实例可维护 2–16 个候选源站。云平台原生的源站组、按路径分流、负载均衡及其他复杂回源策略不在直接源站适配器的管理范围内。若已有复杂配置，先核实其与普通回源地址的关系，避免其他规则覆盖切换结果。不同平台对复杂配置的自动识别范围不同，操作前仍需在供应商控制台检查。
@@ -32,7 +32,7 @@ OriginPilot 管理云端已经存在的加速实例和普通公网 DNS 记录。
 
 使用 TC3 签名访问 teo.tencentcloudapi.com，API 版本为 2022-09-01。当前支持 IP_DOMAIN 类型的普通 IPv4、IPv6 和域名源站；旧版 BackupOrigin 配置会被拒绝。已有原生负载均衡、源站组或规则引擎改写回源的站点，应先确认实际回源方式；直接源站模式只修改域名的普通源站配置；组模式支持直接引用的同站点源站组，见 [源站组指南](origin-groups.md)。
 
-在腾讯云 CAM 中为专用账号授权上述动作；使用 CAM 控制台的策略生成器确认具体资源权限。切换时提交 OriginInfo，并保留读取到的 HostHeader（若填写独立回源 Host，则使用指定值）；回源协议保持原设置；在直接源站或本地源站组模式下，可为每个候选源站分别设置 HTTP 和 HTTPS 回源端口。
+在腾讯云 CAM 中为专用账号授权上述动作；使用 CAM 控制台的策略生成器确认具体资源权限。直接源站或本地源站组模式通过 `OriginInfo` 更新普通源站，并保留读取到的 `HostHeader`（若填写独立回源 Host，则使用指定值）；回源协议保持原设置，可为每个候选源站分别设置 HTTP 和 HTTPS 回源端口。原生整组切换在 `OriginInfo` 中仅提交源站类型和目标组 ID，不携带 `HostHeader`；原生组内权重切换通过 `ModifyOriginGroup` 更新完整成员列表，保留 HTTP 类型组已有的 `HostHeader`。两种原生组模式都需要 `teo:DescribeOriginGroup`，组内权重切换还需 `teo:ModifyOriginGroup`。
 
 官方文档：[查询加速域名](https://cloud.tencent.com/document/api/1552/86336)、[修改加速域名](https://cloud.tencent.com/document/api/1552/86335)、[查询源站组](https://cloud.tencent.com/document/api/1552/80594)、[修改源站组](https://cloud.tencent.com/document/api/1552/80592)。
 
@@ -83,7 +83,7 @@ API 地址为 cdn.tencentcloudapi.com，版本为 2018-06-06。普通单 IPv4 �
 | 查询动作 | cdn:DescribeCdnDomainDetail |
 | 修改动作 | cdn:ModifyCdnDomain |
 
-使用 cdn.aliyuncs.com，API 版本为 2018-05-10。支持单个启用的普通 IP 或域名源站。通过 Sources 参数修改目标地址和已指定的回源端口，保留优先级和权重。设置端口时还查询 DescribeCdnDomainConfigs，拒绝存在独立回源端口或协议规则的配置。既有多源站配置将被拒绝；OSS 和其他特殊源站不受支持。
+使用 cdn.aliyuncs.com，API 版本为 2018-05-10。本适配器只支持单个启用的普通 IPv4 或域名源站，不支持单个纯 IPv6 或 IPv4/IPv6 多源配置。通过 Sources 参数修改目标地址和已指定的回源端口，保留优先级和权重。设置端口时还查询 DescribeCdnDomainConfigs，拒绝存在独立回源端口或协议规则的配置。既有多源站配置将被拒绝；OSS 和其他特殊源站不受支持。
 
 官方文档：[DescribeCdnDomainDetail](https://help.aliyun.com/zh/cdn/developer-reference/api-cdn-2018-05-10-describecdndomaindetail)、[ModifyCdnDomain](https://help.aliyun.com/zh/cdn/developer-reference/api-cdn-2018-05-10-modifycdndomain)。
 
@@ -185,17 +185,18 @@ CloudFront 接入地址示例 d123example.cloudfront.net；EdgeOne 接入地址�
 
 ## 11. 普通公网 DNS
 
-在相同的站点编辑器中选择下表的 DNS 供应商，填写完整解析域名（例如 `www.example.com`），选择现有 DNS 记录并配置候选源站。直接修改 DNS 记录与本地源站组均使用现有健康检查、优先级和回切机制。
+在相同的站点编辑器中选择下表的 DNS 供应商，填写完整解析域名（例如 `www.example.com`），选择记录类型并配置候选源站。按名称登记、创建权限及异常处理见 [普通 DNS 与 DDNS 运维说明](dns-rollout.md)。直接修改 DNS 记录与本地源站组均使用现有健康检查、优先级和回切机制。
 
 | 供应商 | 资源标识 | 凭据 | 查询接口 | 更新接口 |
 | --- | --- | --- | --- | --- |
-| Cloudflare DNS | Zone ID、记录 ID | API Token | List Zones、List DNS Records | PATCH DNS Record |
+| Cloudflare DNS | Zone ID、记录 ID | 目标 Zone 的 DNS Edit（API: DNS Write）及 Load Balancers Read | List Zones、List DNS Records、List Zone Load Balancers | PATCH DNS Record |
 | 腾讯云 DNSPod | 主域名、RecordId | SecretId / SecretKey | DescribeDomainList、DescribeRecordList | ModifyRecordFields |
 | 阿里云云解析 DNS | 主域名、RecordId | AccessKey ID / Secret | DescribeDomains、DescribeDomainRecords | UpdateDomainRecord |
 | AWS Route 53 | Hosted Zone ID、记录类型 | IAM Access Key | ListHostedZones、GetHostedZone、ListResourceRecordSets | ChangeResourceRecordSets |
 
-- 支持单值 A、AAAA、CNAME，所有候选源站必须与所选记录类型一致。主域名本身可通过 `@` 主机记录管理，子域名使用其完整名称。
+- 支持单值 A、AAAA、CNAME，所有候选源站必须与所选记录类型一致。站点编辑器中为根域和子域都填写完整域名；需相对主机记录的接口会将根域转为 `@`。[Route 53 根域不能设普通 CNAME](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/ResourceRecordTypes.html#CNAMEFormat)，可使用普通 A 或 AAAA；本适配器不管理 AWS Alias。
 - Cloudflare DNS 只管理未开启代理的记录，允许同一名称分别管理一条 A 和一条 AAAA 记录；默认拒绝同名同类型多条记录；开启实例的 `allow_overwrite` 后，允许按指定记录 ID 更新 A/AAAA 记录，保留其他记录。任一同名地址记录开启代理或存在特殊路由时仍拒绝更新。已开启代理的记录使用原有 Cloudflare 供应商。
+- Cloudflare DNS 更新已有记录或自动创建前都会读取目标 Zone 完整的同名记录与[负载均衡列表](https://developers.cloudflare.com/api/load-balancers/account/methods/list/)。读取无权限、结果不完整、同名 Load Balancer（含灰云或停用）存在时停止自动写入。Cloudflare DNS 更新只提交 `content`，保留原 TTL（包括 `1` 即自动）；若返回 TTL 与原值不符，不判为更新确认成功。已代理 Cloudflare 供应商不受此额外权限要求影响。
 - DNSPod 和阿里云 DNS 只管理默认解析线路内的普通记录。若同名同类型存在多条启用记录，默认拒绝更新；开启 `allow_overwrite` 后，仅修改指定记录 ID 对应的普通 A/AAAA 记录。DNSPod 已配置权重或服务商健康监控的记录，以及阿里云 DNS 已锁定或启用权重负载均衡的记录不在管理范围内。
 - Route 53 仅支持 AWS 国际站的公网 Hosted Zone、简单路由和单值记录集，不支持 Alias、原生健康检查或其他路由策略。更新采用同一事务内删除原记录集、创建新记录集的方式，保留名称、类型和 TTL。
 - DNSPod 使用 TC3-HMAC-SHA256（API 2021-03-23），仅修改 `value` 字段。阿里云 DNS 使用 ACS3-HMAC-SHA256（API 2015-01-09），提交原主机记录、线路和 TTL。Cloudflare 仅提交 `content`。Route 53 使用 AWS Signature Version 4（`us-east-1/route53`）。

@@ -102,6 +102,18 @@ def main():
                 o.locator('[name=connect_ip]').fill('192.0.2.42');o.locator('[name=connect_mode]').select_option('independent');o.locator('[name=health_url]').fill('https://health-b.example.net/health');expect(o.locator('[name=connect_ip]')).to_have_count(0)
             if i==2:
                 o.locator('[name=connect_ip]').fill('192.0.2.43')
+        esa_backup=form.locator('[data-origin="1"] [data-cdn-origin-address]')
+        esa_backup.fill('2001:db8::12')
+        expect(esa_backup).to_have_attribute('aria-invalid','true')
+        expect(form.locator('#'+esa_backup.get_attribute('aria-describedby'))).to_contain_text('不能混用 IPv4、IPv6 和域名')
+        esa_backup.fill('backup.example.net')
+        expect(esa_backup).to_have_attribute('aria-invalid','true')
+        count=len(saved)
+        form.get_by_role('button',name='保存配置').click()
+        expect(form).to_be_visible()
+        assert len(saved)==count
+        esa_backup.fill('192.0.2.2')
+        expect(form.locator('[data-cdn-origin-address][aria-invalid=true]')).to_have_count(0)
         # A failed save belongs to the editor, independently of discovery feedback.
         page.evaluate("""() => { const original=window.fetch;window.fetch=async(path,options={})=>{if(path==='/api/sites'&&options.method==='POST'){window.fetch=original;return {ok:false,status:400,json:async()=>({error:'站点配置无效'})}}return original(path,options)} }""")
         form.get_by_role('button',name='保存配置').click()
@@ -145,6 +157,38 @@ def main():
                 expect(form.locator('[name=access_id]')).to_have_count(0)
                 form.locator('[name=secret_key]').fill('fixture-only-token')
             else:expect(form.locator('[name=access_id]')).to_have_count(1)
+            # Browser rejects unsupported values at the origin field, before the existing app API fixture.
+            # CDN ingress and source candidate families remain independent for platforms that permit both.
+            origin_inputs=form.locator('[data-cdn-origin-address]')
+            if provider in ('tencent_cdn','alibaba_cdn','huawei_cdn','cloudflare'):
+                second=origin_inputs.nth(1); prior=second.input_value()
+                second.fill('2001:db8::42')
+                expect(second).to_have_attribute('aria-invalid','true')
+                expect(form.locator('#'+second.get_attribute('aria-describedby'))).to_contain_text('IPv6')
+                count=len(saved)
+                form.get_by_role('button',name='保存配置').click()
+                expect(form).to_be_visible()
+                assert len(saved)==count
+                if provider=='cloudflare':
+                    second.fill('origin-v6.example.net')
+                    expect(second).to_have_attribute('aria-invalid','true')
+                    expect(form.locator('#'+second.get_attribute('aria-describedby'))).to_contain_text('不能混用')
+                    old_targets=origin_inputs.evaluate_all('xs=>xs.map(x=>x.value)')
+                    for i in range(3):
+                        origin_inputs.nth(i).fill(f'origin-v{i+4}.example.net')
+                    expect(form.locator('[data-cdn-origin-address][aria-invalid=true]')).to_have_count(0)
+                    expect(form.get_by_text('若已是 CNAME',exact=False)).to_be_visible()
+                    for i,value in enumerate(old_targets):
+                        origin_inputs.nth(i).fill(value)
+                second.fill(prior)
+                expect(form.locator('[data-cdn-origin-address][aria-invalid=true]')).to_have_count(0)
+            elif provider in ('edgeone','bunny'):
+                form.locator('[name=public_target]').fill('192.0.2.55')
+                origin_inputs.nth(1).fill('2001:db8::42')
+                expect(form.locator('[data-cdn-origin-address][aria-invalid=true]')).to_have_count(0)
+                form.locator('[name=public_target]').fill('2001:db8::55')
+                origin_inputs.nth(1).fill('192.0.2.42')
+                expect(form.locator('[data-cdn-origin-address][aria-invalid=true]')).to_have_count(0)
             form.locator('[name=public_target]').fill(provider.replace('_','-')+'.example.net');assert len({o['id'] for o in sites[0]['config']['origins']})==3
             if screenshot_dir:
                 form.locator('[name=secret_key]').fill('')
@@ -313,6 +357,7 @@ def main():
         form.get_by_role('button',name='保存配置').click()
         expect(page.get_by_role('heading',name='Home IPv6',exact=True)).to_be_visible()
         assert saved[-1]['mode']=='ddns' and saved[-1]['record_id']=='AAAA' and saved[-1]['origins']==[]
+        expect(page.locator('#modal [data-dns-record-id]')).to_have_count(0)
         assert saved[-1]['ddns']['family']=='ipv6' and saved[-1]['ddns']['interface']=='pppoe-wan'
         assert saved[-1]['ddns']['pattern']=='^2[0-9a-f:]+$'
         expect(page.locator('.site').filter(has_text='Home IPv6')).to_contain_text('2606:4700::1111')
@@ -326,6 +371,63 @@ def main():
         form.locator('[name=provider]').select_option('cloudflare_dns')
         expect(form.locator('[name=allow_overwrite]')).not_to_be_checked()
         page.locator('#modal').get_by_role('button',name='关闭',exact=True).click()
+        # Cloudflare DDNS can start name-bound; explicit overwrite must still
+        # retain a known ID and never silently clear one entered by the user.
+        page.get_by_role('button',name='＋ 添加站点').click();form=page.locator('#editor')
+        form.locator('[name=mode]').select_option('ddns')
+        form.locator('[name=provider]').select_option('cloudflare_dns')
+        form.locator('input[name=name]').fill('DDNS without ID')
+        form.locator('[name=domain]').fill('ddns-new.example.com')
+        form.locator('[name=zone_id]').fill('a'*32)
+        form.locator('[name=ddns_family]').select_option('ipv6')
+        form.locator('[name=secret_key]').fill('local-form-test')
+        record=form.locator('[name=record_id]')
+        assert not record.evaluate('e => e.required')
+        expect(form.locator('#dns-record-id-note')).to_contain_text('仅确认缺失才创建')
+        form.locator('[name=allow_overwrite]').check()
+        assert record.evaluate('e => e.required && !e.checkValidity()')
+        expect(form.locator('#dns-record-id-note')).to_contain_text('指定的已有记录 ID')
+        count=len(saved)
+        form.get_by_role('button',name='保存配置').click()
+        expect(form).to_be_visible()
+        assert len(saved)==count
+        record.fill('b'*32)
+        form.locator('[name=allow_overwrite]').uncheck()
+        assert not record.evaluate('e => e.required')
+        expect(record).to_have_value('b'*32)
+        record.clear()
+        page.once('dialog',lambda dialog:dialog.accept())
+        form.get_by_role('button',name='保存配置').click()
+        expect(page.get_by_role('heading',name='DDNS without ID',exact=True)).to_be_visible()
+        assert saved[-1]['provider']=='cloudflare_dns' and saved[-1]['record_id']=='' and saved[-1]['dns_record_type']=='AAAA'
+        assert saved[-1]['allow_overwrite'] is False
+
+        # Ordinary DNS can do the same only in automatic mode, preserving type
+        # and leaving the record ID mandatory in simulation.
+        for provider in ('dnspod','alibaba_dns'):
+            page.get_by_role('button',name='＋ 添加站点').click();form=page.locator('#editor')
+            form.locator('[name=mode]').select_option('simulation')
+            form.locator('[name=provider]').select_option(provider)
+            record=form.locator('[name=record_id]')
+            assert record.evaluate('e => e.required')
+            form.locator('[name=mode]').select_option('automatic')
+            assert not record.evaluate('e => e.required')
+            fixture_name=provider+' without ID'
+            form.locator('input[name=name]').first.fill(fixture_name)
+            form.locator('[name=domain]').fill(provider.replace('_','-')+'-new.example.com')
+            form.locator('[name=zone_id]').fill('example.com')
+            form.locator('[name=dns_record_type]').select_option('A')
+            for i in range(2):
+                row=form.locator(f'[data-origin="{i}"]')
+                row.locator('[name=target]').fill(f'192.0.2.{10+i}')
+                row.locator('[name=health_url]').fill(f'https://origin{i}.example.com/health')
+            form.locator('[name=access_id]').fill('local-form-access')
+            form.locator('[name=secret_key]').fill('local-form-secret')
+            page.once('dialog',lambda dialog:dialog.accept())
+            form.get_by_role('button',name='保存配置').click()
+            expect(page.get_by_role('heading',name=fixture_name,exact=True)).to_be_visible()
+            assert saved[-1]['provider']==provider and saved[-1]['mode']=='automatic'
+            assert saved[-1]['record_id']=='' and saved[-1]['dns_record_type']=='A' and saved[-1]['allow_overwrite'] is False
         page.get_by_role('button',name='设置',exact=True).click()
         panel=page.locator('#feature-form')
         expect(panel).to_be_visible()
