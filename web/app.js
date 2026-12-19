@@ -666,10 +666,19 @@ async function accountSettings(initialQuery=''){
     });
 }
 async function settings(){
-    modal.innerHTML='<div class="dialog-head"><h2>系统设置</h2><button data-action="close">关闭</button></div><div class="empty">正在读取设置…</div>';modal.showModal();
-    const fstate=await api('/features');if(!modal.open)return;data.features=fstate.effective;
-    const r=fstate.effective.notifications?await api('/notifications'):null;if(!modal.open)return;const c=r?.config;
-    modal.innerHTML=`<div class="dialog-head"><h2>系统设置</h2><button data-action="close">关闭</button></div>${featurePanel(fstate)}<form id="settings" class="origin-editor"><h3>数据保留</h3><div class="hint">当前数据库：${esc(data.database)}。${data.environment_database?'数据库连接由环境变量管理。':'数据库连接参数在初始化时设置。'}</div>${input('监控历史保留天数','days',data.retention_days,'number','min="1" max="90" required')}<div class="error"></div><div class="row"><button class="primary" type="submit">保存保留设置</button></div></form>${r?`<form id="smtp-form" class="origin-editor notification-settings"><div class="row between"><div><h3>SMTP 邮件通知</h3><p class="hint">同一时间窗口内多个站点和 CDN 的事件合并为一封邮件。</p></div><label class="checkline"><input name="enabled" type="checkbox" ${c.enabled?'checked':''}> 启用通知</label></div><div class="grid mail-stats">${stat('待发送事件',r.pending,'持久化队列')}${stat('最近发送',date(r.last_sent),r.retry_at?'下次重试 '+date(r.retry_at):'SMTP 受理时间')}${stat('发送状态',r.last_error?'异常':'—',r.last_error||'暂无发送错误',r.last_error?'bad':'neutral')} </div><div class="fields">${input('SMTP 服务器','host',c.host,'text','placeholder="smtp.example.com"')}${select('加密方式','security',{starttls:'STARTTLS · 通常 587',tls:'TLS · 通常 465',plain:'无加密 · 可信内部中继'},c.security)}${input('SMTP 端口','port',c.port,'number','min="1" max="65535" required')}${input('合并窗口（秒）','window_seconds',c.window_seconds,'number','min="0" max="900" required')}${input('SMTP 用户名（可选）','username',c.username,'text','autocomplete="off"')}${input('SMTP 密码 / 授权码','password','','password',`autocomplete="new-password" placeholder="${r.has_password?'留空保留已保存密码':'输入 SMTP 授权码'}"`)}${input('发件人邮箱','sender',c.sender,'text','placeholder="alerts@example.com"')}<label class="checkline"><input name="clear_password" type="checkbox"> 清除已保存的 SMTP 密码</label><label class="wide">收件人（每行一个，最多 20 个）<textarea name="recipients" rows="3" placeholder="ops@example.com">${esc(c.recipients.join('\n'))}</textarea></label></div><div><h3>接收的通知类型</h3><div class="notification-types">${r.event_types.map(t=>`<label class="checkline"><input name="event_types" type="checkbox" value="${esc(t.id)}" ${c.event_types.includes(t.id)?'checked':''}>${esc(t.label)}</label>`).join('')}</div></div><p class="hint">未加密模式只用于不需要认证的可信内部中继。停用通知或取消事件类型将清除相应待发送事件。发送测试邮件使用已保存的设置，不受通知开关影响。</p><div class="error"></div><div class="row between"><button type="button" id="smtp-test">发送测试邮件</button><button type="submit" class="primary">保存邮件设置</button></div><div id="smtp-result" class="good" role="status" aria-live="polite"></div></form>`:''} `;
+    modal.innerHTML='<div class="dialog-head"><h2>系统设置</h2><button data-action="close">关闭</button></div><div class="empty" data-settings-loading>正在读取设置…</div>';
+    const opening=modal.querySelector('[data-settings-loading]');
+    const stillLoading=()=>modal.open&&opening.parentElement===modal;
+    modal.showModal();
+    let fstate,r;
+    try{
+        fstate=await api('/features');if(!stillLoading())return;
+        r=fstate.effective.notifications?await api('/notifications'):null;
+    }catch(err){if(stillLoading())throw err;return;}
+    if(!stillLoading())return;
+    data.features=fstate.effective;
+    const c=r?.config;
+    modal.innerHTML=`<div class="dialog-head"><h2>系统设置</h2><button data-action="close">关闭</button></div>${featurePanel(fstate)}<form id="settings" class="origin-editor"><h3>数据保留</h3><div class="hint">当前数据库：${esc(data.database)}。${data.environment_database?'数据库连接由环境变量管理。':'数据库连接参数在初始化时设置。'}</div>${input('监控历史保留天数','days',data.retention_days,'number','min="1" max="90" required')}<div class="error"></div><div class="row"><button class="primary" type="submit">保存保留设置</button></div></form>${r?`<form id="smtp-form" class="origin-editor notification-settings"><div class="row between"><div><h3>SMTP 邮件通知</h3><p class="hint">同一时间窗口内多个站点和 CDN 的事件合并为一封邮件。</p></div><label class="checkline"><input name="enabled" type="checkbox" ${c.enabled?'checked':''}> 启用通知</label></div><div class="grid mail-stats">${stat('待发送事件',r.pending,'持久化队列')}${stat('最近发送',date(r.last_sent),r.retry_at?'下次重试 '+date(r.retry_at):'SMTP 受理时间')}${stat('发送状态',r.last_error?'异常':'—',r.last_error||'暂无发送错误',r.last_error?'bad':'neutral')} </div><div class="fields">${input('SMTP 服务器','host',c.host,'text','placeholder="smtp.example.com"')}${select('加密方式','security',{starttls:'STARTTLS · 通常 587',tls:'TLS · 通常 465',plain:'无加密 · 可信内部中继'},c.security)}${input('SMTP 端口','port',c.port,'number','min="1" max="65535" required')}${input('合并窗口（秒）','window_seconds',c.window_seconds,'number','min="0" max="900" required')}${input('SMTP 用户名（可选）','username',c.username,'text','autocomplete="off"')}${input('SMTP 密码 / 授权码','password','','password',`autocomplete="new-password" placeholder="${r.has_password?'留空保留已保存密码':'输入 SMTP 授权码'}"`)}${input('发件人邮箱','sender',c.sender,'text','placeholder="alerts@example.com"')}<label class="checkline"><input name="clear_password" type="checkbox"> 清除已保存的 SMTP 密码</label><label class="wide">收件人（每行一个，最多 20 个）<textarea name="recipients" rows="3" placeholder="ops@example.com">${esc(c.recipients.join('\n'))}</textarea></label></div><div><h3>接收的通知类型</h3><div class="notification-types">${r.event_types.map(t=>`<label class="checkline"><input name="event_types" type="checkbox" value="${esc(t.id)}" ${c.event_types.includes(t.id)?'checked':''}>${esc(t.label)}</label>`).join('')}</div></div><p class="hint">未加密模式只用于不需要认证的可信内部中继。停用通知或取消事件类型将清除相应待发送事件。发送测试邮件使用已保存的设置，不受通知开关影响。</p><div id="smtp-error" class="error" role="alert" tabindex="-1" hidden></div><div class="row between"><button type="button" id="smtp-test">发送测试邮件</button><button type="submit" class="primary">保存邮件设置</button></div><div class="good" role="status" aria-live="polite" id="smtp-save-result"></div><div id="smtp-result" class="good" role="status" aria-live="polite"></div></form>`:''} `;
     $('#feature-form').onsubmit=async e=>{
         e.preventDefault();const form=e.currentTarget,b=form.querySelector('[type=submit]');b.disabled=true;
         const disabled=[...form.querySelectorAll('input[name=feature]:not(:checked)')].map(el=>el.value);
@@ -678,8 +687,63 @@ async function settings(){
     };
     $('#settings').onsubmit=async e=>{e.preventDefault();try{await api('/retention','PUT',{days:Number(e.target.days.value)});toast('已更新历史保留设置');await refresh()}catch(err){setError(e.target,err)}};
     const f=$('#smtp-form');if(!f)return;
-    f.onsubmit=async e=>{e.preventDefault();const b=f.querySelector('[type=submit]');b.disabled=true;try{const fd=new FormData(f),payload=Object.fromEntries(fd);payload.enabled=fd.has('enabled');payload.clear_password=fd.has('clear_password');payload.port=Number(payload.port);payload.window_seconds=Number(payload.window_seconds);payload.recipients=payload.recipients.split(/\r?\n|[,;]/).map(s=>s.trim()).filter(Boolean);payload.event_types=fd.getAll('event_types');await api('/notifications','PUT',payload);modal.close();toast('已保存邮件通知设置');await refresh()}catch(err){setError(f,err)}finally{b.disabled=false}};
-    $('#smtp-test').onclick=async e=>{const status=$('#smtp-result');status.textContent='正在发送测试邮件…';e.target.disabled=true;setError(f,{message:''});try{await api('/notifications/test','POST',{});status.textContent='SMTP 已受理测试邮件'}catch(err){status.textContent='';setError(f,err)}finally{e.target.disabled=false}};
+    const current=()=>f.isConnected&&modal.open;
+    const error=f.querySelector('#smtp-error'),savedStatus=f.querySelector('#smtp-save-result');
+    const field=name=>f.elements.namedItem(name);
+    function smtpError(err){
+        error.textContent=err?.message??'';
+        error.hidden=!err;
+        if(err){error.focus({preventScroll:true});error.scrollIntoView({block:'nearest'});}
+    }
+    let saving=false,revision=0,passwordRevision=0,clearRevision=0;
+    f.addEventListener('input',e=>{
+        revision++;
+        if(e.target===field('password'))passwordRevision++;
+        if(e.target===field('clear_password'))clearRevision++;
+        savedStatus.textContent='';
+    });
+    f.onsubmit=async e=>{
+        e.preventDefault();
+        if(saving)return;
+        saving=true;
+        const b=f.querySelector('[type=submit]');b.disabled=true;
+        smtpError(null);savedStatus.textContent='';
+        const snapshot=revision,passwordSnapshot=passwordRevision,clearSnapshot=clearRevision;
+        try{
+            const fd=new FormData(f),payload=Object.fromEntries(fd);
+            payload.enabled=fd.has('enabled');payload.clear_password=fd.has('clear_password');
+            payload.port=Number(payload.port);payload.window_seconds=Number(payload.window_seconds);
+            payload.recipients=payload.recipients.split(/\r?\n|[,;]/).map(s=>s.trim()).filter(Boolean);
+            payload.event_types=fd.getAll('event_types');
+            const saved=await api('/notifications','PUT',payload);
+            if(!current())return;
+            if(!saved?.config||typeof saved.has_password!=='boolean')throw Error('服务未确认邮件设置已保存，请重新打开设置核对。');
+            if(revision===snapshot){
+                const config=saved.config;
+                for(const name of ['host','security','port','window_seconds','username','sender'])field(name).value=config[name];
+                field('enabled').checked=config.enabled;
+                field('recipients').value=config.recipients.join('\n');
+                for(const item of f.querySelectorAll('[name=event_types]'))item.checked=config.event_types.includes(item.value);
+            }
+            f.querySelector('.mail-stats').innerHTML=
+                stat('待发送事件',saved.pending,'持久化队列')+
+                stat('最近发送',date(saved.last_sent),saved.retry_at?'下次重试 '+date(saved.retry_at):'SMTP 受理时间')+
+                stat('发送状态',saved.last_error?'异常':'—',saved.last_error||'暂无发送错误',saved.last_error?'bad':'neutral');
+            const password=field('password');
+            if(passwordRevision===passwordSnapshot)password.value='';
+            if(clearRevision===clearSnapshot)field('clear_password').checked=false;
+            password.placeholder=saved.has_password?'留空保留已保存密码':'输入 SMTP 授权码';
+            savedStatus.textContent=revision===snapshot?'已保存邮件通知设置':'已保存本次提交；之后的编辑尚未保存。';
+        }catch(err){if(current())smtpError(err);}
+        finally{saving=false;b.disabled=false;}
+    };
+    f.querySelector('#smtp-test').onclick=async e=>{
+        const status=f.querySelector('#smtp-result'),b=e.currentTarget;
+        status.textContent='正在发送测试邮件…';b.disabled=true;smtpError(null);
+        try{await api('/notifications/test','POST',{});if(current())status.textContent='SMTP 已受理测试邮件';}
+        catch(err){if(current()){status.textContent='';smtpError(err);}}
+        finally{b.disabled=false;}
+    };
 }
 
 document.addEventListener('click',async e=>{const b=e.target.closest('[data-action]');if(!b||b.disabled)return;const act=b.dataset.action,i=Number(b.dataset.index),j=Number(b.dataset.ci),s=data.sites.find(s=>s.id===b.dataset.id);try{switch(act){case 'new':if(canCreate())showEditor();break;case 'clone':if(s&&canCreate())cloneInstance(s);break;case 'export':if(s)await exportReport(s);break;case 'edit':if(s)showEditor(s);break;case 'close':modal.close();editing=null;break;case 'view':if(s){current=s.id;await refresh()}break;case 'back':current=null;await refresh();break;case 'settings':await settings();break;case 'account':await accountSettings();break;case 'logout':await api('/logout','POST',{});clearSession();await start();break;case 'toggle':{if(s){b.disabled=true;try{await api('/sites/'+s.id+'/enable','PUT',{enabled:!s.config.enabled});toast(s.config.enabled?'已暂停监视':'已启用监视');await refresh()}finally{b.disabled=false}}break;}case 'probe':{if(!s)break;b.disabled=true;try{const result=await api('/sites/'+s.id+'/probe','POST',{});modal.innerHTML='<div class="dialog-head"><h2>独立源站检查结果</h2><button data-action="close">关闭</button></div><div class="hint">此次检查不会修改云端配置或连续检查次数。</div>'+result.origins.map(o=>'<div class="origin-editor"><div class="row between"><strong>'+esc(o.name)+'</strong>'+sampleTag(o.sample)+'</div><p>'+esc(o.sample.detail)+'</p><small>'+fmt(o.sample.latency)+'</small></div>').join('');modal.showModal()}finally{b.disabled=false}break;}case 'verify':{const v=await api('/sites/'+s.id+'/verify','POST',{});toast((dnsProvider(s.config)?'云端 DNS 记录 '+(v.record_type||dnsType(s.config))+'：':'云端源站：')+v.target+(v.managed?'（已配置）':'（未受管理）'));break;}case 'discover':{syncEditor();b.disabled=true;try{await loadDiscovery(discoveryScope(editing.config))}finally{b.disabled=false}break;}case 'discover-scope':{const scope=$('#discover-scope')?.value;if(scope)await loadDiscovery(scope);break;}case 'discover-more':{const d=validDiscovery();if(d?.next)await loadDiscovery(d.scope,d.next,true);break;}case 'discover-group-more':{const d=validDiscovery();if(d?.group_next)await loadDiscovery(d.scope,d.group_next,true);break;}case 'discover-use':useDiscoveredDomain();break;case 'discover-group-members':useDiscoveredGroup(false);break;case 'discover-group-add':useDiscoveredGroup(true);break;case 'remove':if(confirm('确认永久删除此站点及监控历史？')){await api('/sites/'+editing.id,'DELETE');modal.close();editing=null;current=null;await refresh()}break;default:if(!editing)break;syncEditor();let a=editing.config.origins,m=Number(b.closest('[data-member]')?.dataset.member),o=Number.isFinite(m)?a[i]?.members?.[m]:a[i];if(act==='origin-add'&&a.length<16){if(grouped(editing.config)){const g=newGroup(a.length);g.priority=Math.min(65535,Math.max(...a.map(priorityOf))+1);a.push(g);}else a.push(newOrigin(a.length));}if(act==='member-up'&&m>0)[a[i].members[m],a[i].members[m-1]]=[a[i].members[m-1],a[i].members[m]];if(act==='member-down'&&m<a[i].members.length-1)[a[i].members[m],a[i].members[m+1]]=[a[i].members[m+1],a[i].members[m]];if(act==='member-add'&&a[i].members.length<16)a[i].members.push(newOrigin(a[i].members.length));if(act==='member-remove'&&a[i].members.length>1&&Number.isFinite(m)){a[i].members.splice(m,1);a[i].min_healthy=Math.min(a[i].min_healthy,a[i].members.length);}if(act==='origin-remove'&&a.length>2)a.splice(i,1);if(act==='up'&&i>0)[a[i],a[i-1]]=[a[i-1],a[i]];if(act==='down'&&i<a.length-1)[a[i],a[i+1]]=[a[i+1],a[i]];if(act==='condition-add'&&o&&o.failure_conditions.length<16)o.failure_conditions.push(newCondition());if(act==='condition-remove'&&o&&o.failure_conditions.length>1)o.failure_conditions.splice(j,1);renderEditor()}}catch(err){toast(err.message)}});

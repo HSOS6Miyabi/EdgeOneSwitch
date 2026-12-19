@@ -9,11 +9,16 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     def log_message(self,*_):pass
 
 def main():
+    smtp_only=os.getenv('ORIGINPILOT_TEST_SMTP_ONLY')=='1'
     server=http.server.ThreadingHTTPServer(('127.0.0.1',0),Handler);threading.Thread(target=server.serve_forever,daemon=True).start()
     base=f'http://127.0.0.1:{server.server_port}';sites=[];events=[];state={'init':False,'auth':False,'environment_database':os.getenv('TEST_ENV_DB')};saved=[];errors=[];smtp={'enabled':False,'host':'','port':587,'security':'starttls','username':'','sender':'','recipients':[],'event_types':['origin_down','public_down'],'window_seconds':60};smtp_test=[];smtp_saved=[];feature_names='monitor simulation automatic ddns public_monitor origin_groups manual_checks cloud_verify discovery reports notifications accounts registration'.split();environment={k:True for k in feature_names};configured=environment.copy();environment['registration']=False
     def features():
         effective={k:environment[k] and configured[k] for k in feature_names};effective['registration'] &= effective['accounts'];return {'environment':environment,'configured':configured,'effective':effective}
+    smtp_has_password=False
+    def smtp_response():
+        return {'config':smtp,'has_password':smtp_has_password,'last_sent':0,'last_error':'','retry_at':0,'pending':0,'event_types':[{'id':'origin_down','label':'源站故障'},{'id':'public_down','label':'公网不可用'},{'id':'origin_up','label':'源站恢复'},{'id':'switch_confirmed','label':'云端切换确认'}]}
     def handler(route):
+        nonlocal smtp_has_password
         req=route.request;path=req.url.split('/api',1)[1];method=req.method
         if path=='/status':res={'initialized':state['init'],'authenticated':state['auth'],'version':'0.5.1','environment_database':state['environment_database']}
         elif path=='/setup':state.update(init=True,auth=True);saved.append(req.post_data_json);res={'ok':True}
@@ -23,8 +28,14 @@ def main():
             if method=='PUT':
                 for k in configured:configured[k]=k not in req.post_data_json['disabled']
             res=features()
-        elif path=='/notifications' and method=='GET':res={'config':smtp,'has_password':False,'last_sent':0,'last_error':'','retry_at':0,'pending':0,'event_types':[{'id':'origin_down','label':'源站故障'},{'id':'public_down','label':'公网不可用'},{'id':'origin_up','label':'源站恢复'},{'id':'switch_confirmed','label':'云端切换确认'}]}
-        elif path=='/notifications' and method=='PUT':smtp_saved.append(req.post_data_json.copy());smtp.update({k:v for k,v in req.post_data_json.items() if k in smtp});res={'ok':True}
+        elif path=='/notifications' and method=='GET':res=smtp_response()
+        elif path=='/notifications' and method=='PUT':
+            payload=req.post_data_json
+            if payload.get('host')=='smtp-reject.fixture.invalid':
+                return route.fulfill(status=422,content_type='application/json',body=json.dumps({'error':'夹具：邮件设置校验失败'}))
+            smtp_saved.append(payload.copy());smtp.update({k:v for k,v in payload.items() if k in smtp})
+            smtp_has_password=not payload.get('clear_password') and (smtp_has_password or bool(payload.get('password')))
+            res=smtp_response()
         elif path=='/notifications/test':smtp_test.append(True);res={'ok':True}
         elif path=='/ddns/interfaces':res={'scope':'process','interfaces':[{'name':'fixture-wan','ipv4':['192.0.2.10'],'ipv6':['2001:db8::10']}]}
         elif path=='/discover':
@@ -73,10 +84,30 @@ def main():
         page.locator('#modal').screenshot(path=str(pathlib.Path(screenshot_dir)/name))
     def capture_page(page,name):
         if screenshot_dir:page.screenshot(path=str(pathlib.Path(screenshot_dir)/name),full_page=True)
+    def smtp_flow(page):
+        page.get_by_role('button',name='设置',exact=True).click();expect(page.get_by_role('heading',name='SMTP 邮件通知')).to_be_visible();mail=page.locator('#smtp-form')
+        retention=page.locator('#settings [name=days]');feature=page.locator('#feature-form [name=feature][value=manual_checks]')
+        retention.fill('44');feature.uncheck()
+        mail.locator('[name=enabled]').check();mail.locator('[name=host]').fill('smtp.example.com');mail.locator('[name=username]').fill('alerts');mail.locator('[name=password]').fill('fixture-password');mail.locator('[name=sender]').fill('alerts@example.com');mail.locator('[name=recipients]').fill('ops@example.com\nadmin@example.com');mail.locator('[name=window_seconds]').fill('90');mail.locator('[name=event_types][value=origin_up]').check();mail.locator('[name=event_types][value=public_down]').uncheck()
+        capture_modal(page,'settings-retention.png');capture_modal(page,'smtp-settings.png',100000)
+        save=mail.get_by_role('button',name='保存邮件设置')
+        save.click();expect(mail.locator('#smtp-save-result')).to_have_text('已保存邮件通知设置')
+        expect(page.locator('#modal')).to_be_visible();expect(retention).to_have_value('44');expect(feature).not_to_be_checked()
+        password=mail.locator('[name=password]')
+        expect(password).to_have_value('');expect(password).to_have_attribute('placeholder','留空保留已保存密码')
+        assert smtp_saved[-1]['recipients']==['ops@example.com','admin@example.com'] and smtp_saved[-1]['window_seconds']==90
+        assert set(smtp_saved[-1]['event_types'])=={'origin_down','origin_up'}
+        count=len(smtp_saved);host=mail.locator('[name=host]');host.fill('smtp-reject.fixture.invalid');password.fill('fixture-retry-draft')
+        save.click();error=mail.locator('#smtp-error[role=alert]')
+        expect(error).to_be_visible();expect(error).to_have_text('夹具：邮件设置校验失败');expect(error).to_be_focused();expect(mail.locator('#smtp-save-result')).to_have_text('')
+        expect(host).to_have_value('smtp-reject.fixture.invalid');expect(password).to_have_value('fixture-retry-draft')
+        expect(retention).to_have_value('44');expect(feature).not_to_be_checked();assert len(smtp_saved)==count
+        page.locator('#smtp-test').click();expect(page.get_by_text('SMTP 已受理测试邮件')).to_be_visible();expect(error).to_have_text('');assert smtp_test
+        page.locator('#modal').get_by_role('button',name='关闭').click()
     with sync_playwright() as p:
         exe=os.getenv('CHROMIUM_PATH') or ('/usr/bin/chromium' if pathlib.Path('/usr/bin/chromium').exists() else None)
         browser=p.chromium.launch(executable_path=exe,headless=True,args=['--no-sandbox'])
-        verify_theme(browser, base, os.getenv('THEME_SCREENSHOT_DIR'))
+        if not smtp_only:verify_theme(browser, base, os.getenv('THEME_SCREENSHOT_DIR'))
         page=browser.new_page(viewport={'width':1440,'height':1000});page.on('pageerror',lambda e:errors.append(str(e)))
         # Run an isolated page with local source and a fixture fetch implementation.
         # No navigation or actual network request is required.
@@ -86,11 +117,14 @@ def main():
             def __init__(self,path,method,body): self.url=base+path;self.method=method;self.post_data_json=body
         class FixtureRoute:
             def __init__(self,path,method,body):self.request=FixtureRequest(path,method,body);self.result=None
-            def fulfill(self,**kwargs):self.result=json.loads(kwargs['body'])
+            def fulfill(self,**kwargs):self.result={'status':kwargs['status'],'body':json.loads(kwargs['body'])}
         def fixture(path,method,body):
             route=FixtureRoute(path,method,body);handler(route);return route.result
         page.expose_function('fixture',fixture)
-        page.evaluate("""() => { window.fetch=async(path,options={})=>({ok:true,status:200,json:()=>window.fixture(path,options.method||'GET',options.body?JSON.parse(options.body):null)}); }""")
+        page.evaluate("""() => { window.fetch=async(path,options={})=>{
+            const r=await window.fixture(path,options.method||'GET',options.body?JSON.parse(options.body):null);
+            return {ok:r.status>=200&&r.status<300,status:r.status,json:async()=>r.body};
+        }; }""")
         page.add_script_tag(content=(ROOT/'web/app.js').read_text(encoding='utf-8'))
         expect(page.get_by_role('heading',name='初始化服务')).to_be_visible();capture_page(page,'setup.png');page.locator('[name=token]').fill('test-token');page.locator('[name=password]').fill('long-test-password')
         if state['environment_database']:
@@ -98,6 +132,10 @@ def main():
         else:
             page.locator('[name=db_kind]').select_option('postgresql');capture_page(page,'setup-postgresql.png');page.locator('[name=db_url]').fill('postgresql://test:pass@localhost/test')
         page.get_by_role('button',name='初始化并登录').click();expect(page.get_by_role('heading',name='源站运行总览')).to_be_visible();capture_page(page,'overview-empty.png');assert saved[-1].get('db_kind')==(None if state['environment_database'] else 'postgresql')
+        if smtp_only:
+            smtp_flow(page);assert not errors,errors;browser.close();server.shutdown()
+            print('SMTP-only browser fixture passed: retained drafts, no password refill, focused 422')
+            return
         page.get_by_role('button',name='＋ 添加站点').click();form=page.locator('#editor');form.locator('input[name=name]').first.fill('Production web');form.locator('input[name=website]').fill('Production website');form.locator('input[name=domain]').fill('www.example.com');form.locator('[name=provider]').select_option('esa');form.locator('[name=record_id]').fill('123456');form.locator('[name=region]').select_option('ap-southeast-1');form.locator('[name=public_url]').fill('https://www.example.com/health');form.locator('[name=public_target]').fill('esa.example.net');form.get_by_role('button',name='＋ 添加备用源站').click();
         for i in range(3):
             o=form.locator(f'[data-origin="{i}"]');o.locator('[name=target]').fill(f'192.0.2.{i+1}');o.locator('[name=health_url]').fill('https://www.example.com/health');expect(o.locator('[name=connect_mode]')).to_have_value('direct')
@@ -207,14 +245,7 @@ def main():
         if screenshot_dir:page.screenshot(path=str(pathlib.Path(screenshot_dir)/'report-mobile.png'),full_page=True)
         page.get_by_role('button',name='← 总览').click();expect(page.get_by_role('heading',name='源站运行总览')).to_be_visible()
         page.set_viewport_size({'width':1440,'height':1000})
-        page.get_by_role('button',name='设置',exact=True).click();expect(page.get_by_role('heading',name='SMTP 邮件通知')).to_be_visible();mail=page.locator('#smtp-form')
-        mail.locator('[name=enabled]').check();mail.locator('[name=host]').fill('smtp.example.com');mail.locator('[name=username]').fill('alerts');mail.locator('[name=password]').fill('fixture-password');mail.locator('[name=sender]').fill('alerts@example.com');mail.locator('[name=recipients]').fill('ops@example.com\nadmin@example.com');mail.locator('[name=window_seconds]').fill('90');mail.locator('[name=event_types][value=origin_up]').check();mail.locator('[name=event_types][value=public_down]').uncheck()
-        capture_modal(page,'settings-retention.png');capture_modal(page,'smtp-settings.png',100000)
-        mail.get_by_role('button',name='保存邮件设置').click();expect(page.locator('#modal')).not_to_be_visible()
-        assert smtp_saved[-1]['recipients']==['ops@example.com','admin@example.com'] and smtp_saved[-1]['window_seconds']==90
-        assert set(smtp_saved[-1]['event_types'])=={'origin_down','origin_up'}
-        page.get_by_role('button',name='设置',exact=True).click();expect(page.locator('#smtp-form')).to_be_visible();page.locator('#smtp-test').click();expect(page.get_by_text('SMTP 已受理测试邮件')).to_be_visible();expect(page.locator('#smtp-form .error')).to_have_text('');assert smtp_test
-        page.locator('#modal').get_by_role('button',name='关闭').click()
+        smtp_flow(page)
         page.get_by_role('button',name='＋ 添加站点').click();form=page.locator('#editor');form.get_by_role('button',name='拉取云端资源').click();expect(page.locator('#discover-scope')).to_be_visible();page.locator('#discover-scope').select_option('zone-demo');form.get_by_role('button',name='读取该站点资源').click()
         expect(page.locator('#discover-domain')).to_be_visible();form.locator('[name=access_id]').fill('changed-fixture-id');expect(page.locator('#discover-domain')).to_have_count(0);form.locator('[name=access_id]').fill('');form.get_by_role('button',name='拉取云端资源').click();expect(page.locator('#discover-scope')).to_be_visible();page.locator('#discover-scope').select_option('zone-demo');form.get_by_role('button',name='读取该站点资源').click();expect(page.locator('#discover-domain')).to_be_visible();page.locator('#discover-domain').select_option('0');form.get_by_role('button',name='使用所选加速实例').click();expect(form.locator('[name=domain]')).to_have_value('group.example.com')
         expect(form.locator('[name=public_target]')).to_have_value('cdn.example.net')
@@ -452,6 +483,7 @@ def main():
         page.get_by_role('button',name='退出',exact=True).click();expect(page.get_by_role('heading',name='用户登录')).to_be_visible();assert not page.locator('#toast').evaluate("el=>el.classList.contains('visible')");assert page.evaluate("document.body.getBoundingClientRect().height>=innerHeight");capture_page(page,'login-desktop.png');page.set_viewport_size({'width':390,'height':844});capture_page(page,'login-mobile.png');assert not errors,errors;browser.close()
     server.shutdown();print('Chromium UI: initialization, eight CDN and four DNS providers, cloud resource discovery, native group editing, SMTP settings, two website groups, clone, filter, AND conditions, pause/resume, independent check, CSV export, charts and mobile layout passed')
 if __name__=='__main__':
-    from ddns_frontend import main as test_ddns_frontend
     main()
-    test_ddns_frontend()
+    if os.getenv('ORIGINPILOT_TEST_SMTP_ONLY')!='1':
+        from ddns_frontend import main as test_ddns_frontend
+        test_ddns_frontend()
